@@ -186,6 +186,7 @@ impl DetailsPanel {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .font_semibold()
                                     .text_color(palette.text_strong)
                                     .child(commit.summary.clone()),
@@ -206,6 +207,7 @@ impl DetailsPanel {
                     .when(!commit.body.is_empty(), |message| {
                         message.child(
                             div()
+                                .min_w_0()
                                 .text_sm()
                                 .text_color(palette.text)
                                 .child(commit.body.clone()),
