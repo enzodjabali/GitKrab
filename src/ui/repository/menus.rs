@@ -1,0 +1,310 @@
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::{App, ClipboardItem, Context, Entity, SharedString, Window};
+
+use crate::git::{Branch, Commit, Head, Remote, RemoteBranch, ResetMode, Stash, Tag, short_id};
+use crate::ui::repository::dialogs::{
+    confirm, open_create_branch_dialog, open_create_tag_dialog, open_remote_url_dialog,
+    open_rename_branch_dialog, open_rename_remote_dialog,
+};
+use crate::ui::repository::store::RepositoryStore;
+
+type Store = Entity<RepositoryStore>;
+
+fn run(
+    label: impl Into<SharedString>,
+    store: &Store,
+    action: impl Fn(&mut RepositoryStore, &mut Context<RepositoryStore>) + 'static,
+) -> PopupMenuItem {
+    let store = store.clone();
+    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+        store.update(cx, |store, cx| action(store, cx));
+    })
+}
+
+fn open(
+    label: impl Into<SharedString>,
+    store: &Store,
+    dialog: impl Fn(Store, &mut Window, &mut App) + 'static,
+) -> PopupMenuItem {
+    let store = store.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| dialog(store.clone(), window, cx))
+}
+
+fn copy(label: &'static str, text: String) -> PopupMenuItem {
+    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    })
+}
+
+fn current_name(store: &Store, cx: &App) -> String {
+    match &store.read(cx).snapshot().head {
+        Some(Head::Branch(name)) | Some(Head::Unborn(name)) => name.clone(),
+        Some(Head::Detached(id)) => short_id(id).to_string(),
+        None => "HEAD".to_string(),
+    }
+}
+
+fn integration_items(menu: PopupMenu, store: &Store, reference: &str, cx: &App) -> PopupMenu {
+    let current = current_name(store, cx);
+    let merged = reference.to_string();
+    let rebased = reference.to_string();
+    menu.item(run(
+        format!("Merge {reference} into {current}"),
+        store,
+        move |store, cx| store.merge(merged.clone(), cx),
+    ))
+    .item(run(
+        format!("Rebase {current} onto {reference}"),
+        store,
+        move |store, cx| store.rebase(rebased.clone(), cx),
+    ))
+}
+
+pub fn branch_menu(menu: PopupMenu, store: &Store, branch: &Branch, cx: &App) -> PopupMenu {
+    let name = branch.name.clone();
+    let mut menu = menu;
+    if !branch.is_head {
+        let checked_out = name.clone();
+        menu = menu.item(run("Checkout", store, move |store, cx| {
+            store.checkout_branch(checked_out.clone(), cx)
+        }));
+        menu = integration_items(menu, store, &name, cx).separator();
+    }
+    let start_point = name.clone();
+    let renamed = name.clone();
+    menu = menu
+        .item(open(
+            "Create branch here...",
+            store,
+            move |store, window, cx| {
+                open_create_branch_dialog(store, start_point.clone(), window, cx)
+            },
+        ))
+        .item(open("Rename...", store, move |store, window, cx| {
+            open_rename_branch_dialog(store, renamed.clone(), window, cx)
+        }));
+    if !branch.is_head {
+        let deleted = branch.clone();
+        menu = menu.item(open(
+            format!("Delete {name}"),
+            store,
+            move |store, window, cx| {
+                let deleted = deleted.clone();
+                confirm(
+                    "Delete the branch",
+                    format!("Delete the local branch {}?", deleted.name),
+                    "Delete",
+                    window,
+                    cx,
+                    move |cx| {
+                        let deleted = deleted.clone();
+                        store.update(cx, |store, cx| store.delete_branch(deleted, cx));
+                    },
+                );
+            },
+        ));
+    }
+    menu.separator().item(copy("Copy branch name", name))
+}
+
+pub fn remote_branch_menu(
+    menu: PopupMenu,
+    store: &Store,
+    branch: &RemoteBranch,
+    cx: &App,
+) -> PopupMenu {
+    let full_name = branch.full_name();
+    let checked_out = branch.clone();
+    let deleted = branch.clone();
+    let menu = menu.item(run("Checkout", store, move |store, cx| {
+        store.checkout_remote_branch(checked_out.clone(), cx)
+    }));
+    integration_items(menu, store, &full_name, cx)
+        .separator()
+        .item(open(
+            format!("Delete {full_name}"),
+            store,
+            move |store, window, cx| {
+                let deleted = deleted.clone();
+                confirm(
+                    "Delete the remote branch",
+                    format!(
+                        "Delete {} from {}? This cannot be undone.",
+                        deleted.name, deleted.remote
+                    ),
+                    "Delete",
+                    window,
+                    cx,
+                    move |cx| {
+                        let deleted = deleted.clone();
+                        store.update(cx, |store, cx| store.delete_remote_branch(deleted, cx));
+                    },
+                );
+            },
+        ))
+        .separator()
+        .item(copy("Copy branch name", full_name))
+}
+
+pub fn tag_menu(menu: PopupMenu, store: &Store, tag: &Tag, cx: &App) -> PopupMenu {
+    let remotes: Vec<String> = store
+        .read(cx)
+        .snapshot()
+        .remotes
+        .iter()
+        .map(|remote| remote.name.clone())
+        .collect();
+    let target = tag.target.clone();
+    let mut menu = menu.item(run("Checkout this commit", store, move |store, cx| {
+        store.checkout_commit(target.clone(), cx)
+    }));
+    for remote in &remotes {
+        let remote_name = remote.clone();
+        let name = tag.name.clone();
+        menu = menu.item(run(
+            format!("Push {} to {remote}", tag.name),
+            store,
+            move |store, cx| store.push_tag(remote_name.clone(), name.clone(), cx),
+        ));
+    }
+    menu = menu.separator();
+    let deleted = tag.name.clone();
+    menu = menu.item(run(
+        format!("Delete {} locally", tag.name),
+        store,
+        move |store, cx| store.delete_tag(deleted.clone(), cx),
+    ));
+    for remote in remotes {
+        let name = tag.name.clone();
+        let label = format!("Delete {} from {remote}", tag.name);
+        menu = menu.item(run(label, store, move |store, cx| {
+            store.delete_remote_tag(remote.clone(), name.clone(), cx)
+        }));
+    }
+    menu.separator()
+        .item(copy("Copy tag name", tag.name.clone()))
+}
+
+pub fn stash_menu(menu: PopupMenu, store: &Store, stash: &Stash) -> PopupMenu {
+    let applied = stash.reference();
+    let popped = stash.reference();
+    let dropped = stash.reference();
+    let message = stash.message.clone();
+    menu.item(run("Apply stash", store, move |store, cx| {
+        store.apply_stash(applied.clone(), cx)
+    }))
+    .item(run("Pop stash", store, move |store, cx| {
+        store.pop_stash(popped.clone(), cx)
+    }))
+    .separator()
+    .item(open("Delete stash", store, move |store, window, cx| {
+        let dropped = dropped.clone();
+        confirm(
+            "Delete the stash",
+            format!("Delete the stash \"{message}\"? This cannot be undone."),
+            "Delete",
+            window,
+            cx,
+            move |cx| {
+                let dropped = dropped.clone();
+                store.update(cx, |store, cx| store.drop_stash(dropped, cx));
+            },
+        );
+    }))
+}
+
+pub fn remote_menu(menu: PopupMenu, store: &Store, remote: &Remote) -> PopupMenu {
+    let fetched = remote.name.clone();
+    let renamed = remote.name.clone();
+    let edited = remote.clone();
+    let removed = remote.clone();
+    menu.item(run(
+        format!("Fetch {}", remote.name),
+        store,
+        move |store, cx| store.fetch_remote(fetched.clone(), cx),
+    ))
+    .separator()
+    .item(open("Rename...", store, move |store, window, cx| {
+        open_rename_remote_dialog(store, renamed.clone(), window, cx)
+    }))
+    .item(open(
+        "Change the URL...",
+        store,
+        move |store, window, cx| open_remote_url_dialog(store, edited.clone(), window, cx),
+    ))
+    .item(run(
+        format!("Remove {}", remote.name),
+        store,
+        move |store, cx| store.remove_remote(removed.clone(), cx),
+    ))
+    .separator()
+    .item(copy("Copy the URL", remote.url.clone()))
+}
+
+pub fn commit_menu(
+    menu: PopupMenu,
+    store: &Store,
+    commit: &Commit,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let id = commit.id.clone();
+    let current = current_name(store, cx);
+    let checked_out = id.clone();
+    let branched = id.clone();
+    let tagged = id.clone();
+    let picked = id.clone();
+    let reverted = id.clone();
+    let reset_store = store.clone();
+    let reset_target = id.clone();
+    menu.item(run("Checkout this commit", store, move |store, cx| {
+        store.checkout_commit(checked_out.clone(), cx)
+    }))
+    .separator()
+    .item(open(
+        "Create branch here...",
+        store,
+        move |store, window, cx| open_create_branch_dialog(store, branched.clone(), window, cx),
+    ))
+    .item(open(
+        "Create tag here...",
+        store,
+        move |store, window, cx| open_create_tag_dialog(store, tagged.clone(), window, cx),
+    ))
+    .separator()
+    .item(run("Cherry pick commit", store, move |store, cx| {
+        store.cherry_pick(picked.clone(), cx)
+    }))
+    .item(run("Revert commit", store, move |store, cx| {
+        store.revert(reverted.clone(), cx)
+    }))
+    .submenu(
+        format!("Reset {current} to this commit"),
+        window,
+        cx,
+        move |menu, _, _| {
+            [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard]
+                .into_iter()
+                .fold(menu, |menu, mode| {
+                    let target = reset_target.clone();
+                    let description = match mode {
+                        ResetMode::Soft => "Soft, keep every change staged",
+                        ResetMode::Mixed => "Mixed, keep every change unstaged",
+                        ResetMode::Hard => "Hard, discard every change",
+                    };
+                    menu.item(run(description, &reset_store, move |store, cx| {
+                        store.reset(target.clone(), mode, cx)
+                    }))
+                })
+        },
+    )
+    .separator()
+    .item(copy("Copy commit sha", id))
+}
+
+pub fn working_tree_menu(menu: PopupMenu, store: &Store) -> PopupMenu {
+    menu.item(run("Stage all changes", store, |store, cx| {
+        store.stage_all(cx)
+    }))
+    .item(run("Stash all changes", store, |store, cx| store.stash(cx)))
+}

@@ -11,6 +11,7 @@ mod remote;
 mod repository;
 mod stash;
 mod status;
+mod tag;
 #[cfg(test)]
 pub mod test_support;
 

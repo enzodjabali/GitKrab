@@ -2,17 +2,23 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    AnyElement, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::theme::Palette;
+use crate::ui::repository::dialogs::open_add_remote_dialog;
+use crate::ui::repository::menus::{
+    branch_menu, remote_branch_menu, remote_menu, stash_menu, tag_menu,
+};
 use crate::ui::repository::sidebar_rows::{
     Section, SidebarReference, SidebarRow, SidebarSource, build_rows,
 };
@@ -80,6 +86,18 @@ impl Sidebar {
     fn reveal(&mut self, reference: &SidebarReference, cx: &mut Context<Self>) {
         let target = reference.target().to_string();
         self.store.update(cx, |store, cx| store.reveal(&target, cx));
+    }
+
+    fn activate(&mut self, reference: &SidebarReference, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| match reference {
+            SidebarReference::Branch(branch) if !branch.is_head => {
+                store.checkout_branch(branch.name.clone(), cx)
+            }
+            SidebarReference::RemoteBranch(branch) => {
+                store.checkout_remote_branch(branch.clone(), cx)
+            }
+            _ => {}
+        });
     }
 
     fn render_rows(
@@ -163,6 +181,20 @@ impl Sidebar {
             .text_color(palette.text)
             .child(Icon::new(icon).small().text_color(palette.text_muted))
             .child(div().flex_1().child(section.title()))
+            .when(section == Section::Remote, |header| {
+                let store = self.store.clone();
+                header.child(
+                    Button::new("add-remote")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .tooltip("Add a remote")
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            open_add_remote_dialog(store.clone(), window, cx);
+                        }),
+                )
+            })
             .child(
                 div()
                     .font_normal()
@@ -192,12 +224,27 @@ impl Sidebar {
             (false, false) => IconName::Folder,
         };
         let key = key.to_string();
-        row_frame(("sidebar-group", index), depth, palette)
+        let row = row_frame(("sidebar-group", index), depth, palette)
             .child(chevron(expanded, palette))
             .child(Icon::new(icon).small().text_color(palette.text_muted))
             .child(div().flex_1().truncate().child(label.to_string()))
-            .on_click(cx.listener(move |sidebar, _, _, cx| sidebar.toggle(&key, cx)))
-            .into_any_element()
+            .on_click(cx.listener(move |sidebar, _, _, cx| sidebar.toggle(&key, cx)));
+        let remote = self
+            .store
+            .read(cx)
+            .snapshot()
+            .remotes
+            .iter()
+            .find(|remote| is_remote && remote.name == label)
+            .cloned();
+        match remote {
+            Some(remote) => {
+                let store = self.store.clone();
+                row.context_menu(move |menu, _, _| remote_menu(menu, &store, &remote))
+                    .into_any_element()
+            }
+            None => row.into_any_element(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -226,6 +273,9 @@ impl Sidebar {
             SidebarReference::Tag(_) => (IconName::Tag, false, None),
         };
         let revealed = reference.clone();
+        let activated = reference.clone();
+        let menu_reference = reference.clone();
+        let store = self.store.clone();
         row_frame(("sidebar-reference", index), depth + 1, palette)
             .when(is_current, |row| {
                 row.bg(palette.current_branch)
@@ -241,7 +291,21 @@ impl Sidebar {
                     .text_color(palette.text_muted)
                     .child(tracking)
             }))
-            .on_click(cx.listener(move |sidebar, _, _, cx| sidebar.reveal(&revealed, cx)))
+            .on_click(cx.listener(move |sidebar, event: &ClickEvent, _, cx| {
+                if event.click_count() > 1 {
+                    sidebar.activate(&activated, cx);
+                } else {
+                    sidebar.reveal(&revealed, cx);
+                }
+            }))
+            .context_menu(move |menu, _, cx| match &menu_reference {
+                SidebarReference::Branch(branch) => branch_menu(menu, &store, branch, cx),
+                SidebarReference::RemoteBranch(branch) => {
+                    remote_branch_menu(menu, &store, branch, cx)
+                }
+                SidebarReference::Stash(stash) => stash_menu(menu, &store, stash),
+                SidebarReference::Tag(tag) => tag_menu(menu, &store, tag, cx),
+            })
             .into_any_element()
     }
 }

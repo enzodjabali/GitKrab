@@ -1,12 +1,13 @@
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
+    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, canvas, div,
     px, uniform_list,
@@ -18,6 +19,9 @@ use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
 use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
 use crate::ui::repository::graph_canvas::{NodeKind, ROW_HEIGHT, RowPainter, graph_width};
+use crate::ui::repository::menus::{
+    branch_menu, commit_menu, remote_branch_menu, stash_menu, tag_menu, working_tree_menu,
+};
 use crate::ui::repository::store::{RepositoryStore, StoreEvent};
 
 const LABELS_WIDTH: f32 = 200.;
@@ -143,6 +147,8 @@ impl GraphView {
             connector_left: (!content.labels.is_empty()).then_some(px(8.)),
             selected,
         };
+        let menu_row = row.clone();
+        let menu_store = self.store.clone();
         let message_color = match row {
             HistoryRow::Commit { .. } if selected => palette.text_strong,
             HistoryRow::Commit { .. } => palette.text,
@@ -170,7 +176,13 @@ impl GraphView {
                 .h_full()
                 .w(px(LABELS_WIDTH) + graph_width),
             )
-            .child(render_labels(index, &content.labels, lane_color, palette))
+            .child(render_labels(
+                index,
+                &content.labels,
+                lane_color,
+                palette,
+                &self.store,
+            ))
             .child(div().w(graph_width).h_full().flex_shrink_0())
             .child(
                 h_flex()
@@ -204,6 +216,13 @@ impl GraphView {
                     ),
             )
             .on_click(cx.listener(move |view, _, window, cx| view.select_row(index, window, cx)))
+            .context_menu(move |menu, window, cx| match &menu_row {
+                HistoryRow::WorkingTree => working_tree_menu(menu, &menu_store),
+                HistoryRow::Commit { commit, .. } => {
+                    commit_menu(menu, &menu_store, commit, window, cx)
+                }
+                HistoryRow::Stash { stash, .. } => stash_menu(menu, &menu_store, stash),
+            })
             .into_any_element()
     }
 }
@@ -351,6 +370,7 @@ fn render_labels(
     labels: &[RefLabel],
     lane_color: Hsla,
     palette: &Palette,
+    store: &Entity<RepositoryStore>,
 ) -> impl IntoElement + use<> {
     let others: Vec<&str> = labels
         .iter()
@@ -368,7 +388,7 @@ fn render_labels(
         .children(
             labels
                 .first()
-                .map(|label| render_label(label, lane_color, palette)),
+                .map(|label| render_label(index, label, lane_color, palette, store)),
         )
         .when(!others.is_empty(), |cell| {
             cell.child(
@@ -387,7 +407,13 @@ fn render_labels(
         })
 }
 
-fn render_label(label: &RefLabel, lane_color: Hsla, palette: &Palette) -> impl IntoElement + use<> {
+fn render_label(
+    index: usize,
+    label: &RefLabel,
+    lane_color: Hsla,
+    palette: &Palette,
+    store: &Entity<RepositoryStore>,
+) -> impl IntoElement + use<> {
     let amount = if label.is_current { 0.5 } else { 0.25 };
     let text_color = if label.is_current {
         palette.text_strong
@@ -401,7 +427,12 @@ fn render_label(label: &RefLabel, lane_color: Hsla, palette: &Palette) -> impl I
         }
         _ => None,
     };
+    let activated_store = store.clone();
+    let activated_label = label.clone();
+    let menu_store = store.clone();
+    let menu_label = label.clone();
     h_flex()
+        .id(("label", index))
         .h(px(LABEL_HEIGHT))
         .max_w(px(LABEL_MAX_WIDTH))
         .px_1p5()
@@ -419,6 +450,68 @@ fn render_label(label: &RefLabel, lane_color: Hsla, palette: &Palette) -> impl I
         .when(!label.remotes.is_empty(), |chip| {
             chip.child(Icon::new(IconName::Cloud).xsmall())
         })
+        .on_click(move |event: &ClickEvent, _, cx| {
+            if event.click_count() > 1 {
+                activate_label(&activated_store, &activated_label, cx);
+            }
+        })
+        .context_menu(move |menu, _, cx| label_menu(menu, &menu_store, &menu_label, cx))
+}
+
+fn activate_label(store: &Entity<RepositoryStore>, label: &RefLabel, cx: &mut App) {
+    let references = store.read(cx).snapshot().references.clone();
+    store.update(cx, |store, cx| match label.kind {
+        RefLabelKind::Branch if !label.is_current => store.checkout_branch(label.name.clone(), cx),
+        RefLabelKind::RemoteBranch => {
+            if let Some(branch) = references
+                .remote_branches
+                .into_iter()
+                .find(|branch| branch.full_name() == label.name)
+            {
+                store.checkout_remote_branch(branch, cx);
+            }
+        }
+        _ => {}
+    });
+}
+
+fn label_menu(
+    menu: PopupMenu,
+    store: &Entity<RepositoryStore>,
+    label: &RefLabel,
+    cx: &App,
+) -> PopupMenu {
+    let references = &store.read(cx).snapshot().references;
+    match label.kind {
+        RefLabelKind::Branch => {
+            let branch = references
+                .branches
+                .iter()
+                .find(|branch| branch.name == label.name);
+            match branch {
+                Some(branch) => branch_menu(menu, store, branch, cx),
+                None => menu,
+            }
+        }
+        RefLabelKind::RemoteBranch => {
+            let branch = references
+                .remote_branches
+                .iter()
+                .find(|branch| branch.full_name() == label.name);
+            match branch {
+                Some(branch) => remote_branch_menu(menu, store, branch, cx),
+                None => menu,
+            }
+        }
+        RefLabelKind::Tag => {
+            let tag = references.tags.iter().find(|tag| tag.name == label.name);
+            match tag {
+                Some(tag) => tag_menu(menu, store, tag, cx),
+                None => menu,
+            }
+        }
+        RefLabelKind::DetachedHead => menu,
+    }
 }
 
 fn render_change_counts(changes: ChangeCounts, palette: &Palette) -> impl IntoElement + use<> {

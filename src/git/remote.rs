@@ -33,6 +33,12 @@ impl Repository {
             .run()
     }
 
+    pub fn fetch_remote(&self, remote: &str) -> GitResult<()> {
+        self.git()
+            .args(["fetch", "--prune", "--quiet", "--", remote])
+            .run()
+    }
+
     pub fn pull(&self, mode: PullMode) -> GitResult<()> {
         self.git()
             .args(["pull", "--no-edit", "--quiet", mode.flag()])
