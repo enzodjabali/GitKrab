@@ -101,6 +101,10 @@ impl Repository {
         self.git().args(["rebase", onto]).run()
     }
 
+    pub fn rebase_branch(&self, branch: &str, onto: &str) -> GitResult<()> {
+        self.git().args(["rebase", onto, branch]).run()
+    }
+
     pub fn cherry_pick(&self, commit: &str) -> GitResult<()> {
         self.git().args(["cherry-pick", commit]).run()
     }
@@ -214,6 +218,27 @@ mod tests {
             test.git(&["merge-base", "feature", "main"]).trim(),
             test.repository.resolve("main").unwrap()
         );
+    }
+
+    #[test]
+    fn rebases_a_branch_that_is_not_checked_out() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        test.commit_file("b.txt", "b\n", "Feature");
+        test.repository.checkout("main").unwrap();
+        let main = test.commit_file("c.txt", "c\n", "Main work");
+
+        test.repository.rebase_branch("feature", "main").unwrap();
+
+        assert_eq!(test.git(&["merge-base", "feature", "main"]).trim(), main);
+        assert_eq!(
+            test.git(&["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+            "feature"
+        );
+        assert_eq!(test.read("b.txt"), "b\n");
     }
 
     #[test]
