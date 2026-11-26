@@ -1,0 +1,254 @@
+use super::error::GitResult;
+use super::repository::Repository;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullMode {
+    FastForwardIfPossible,
+    FastForwardOnly,
+    Rebase,
+}
+
+impl PullMode {
+    fn flag(&self) -> &'static str {
+        match self {
+            PullMode::FastForwardIfPossible => "--ff",
+            PullMode::FastForwardOnly => "--ff-only",
+            PullMode::Rebase => "--rebase",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            PullMode::FastForwardIfPossible => "Pull (fast-forward if possible)",
+            PullMode::FastForwardOnly => "Pull (fast-forward only)",
+            PullMode::Rebase => "Pull (rebase)",
+        }
+    }
+}
+
+impl Repository {
+    pub fn fetch_all(&self) -> GitResult<()> {
+        self.git()
+            .args(["fetch", "--all", "--prune", "--quiet"])
+            .run()
+    }
+
+    pub fn pull(&self, mode: PullMode) -> GitResult<()> {
+        self.git()
+            .args(["pull", "--no-edit", "--quiet", mode.flag()])
+            .run()
+    }
+
+    pub fn push_branch(
+        &self,
+        remote: &str,
+        branch: &str,
+        remote_branch: &str,
+        set_upstream: bool,
+        force: bool,
+    ) -> GitResult<()> {
+        let mut command = self.git().args(["push", "--quiet"]);
+        if set_upstream {
+            command = command.arg("--set-upstream");
+        }
+        if force {
+            command = command.arg("--force-with-lease");
+        }
+        command
+            .arg(remote)
+            .arg(format!("refs/heads/{branch}:refs/heads/{remote_branch}"))
+            .run()
+    }
+
+    pub fn delete_remote_branch(&self, remote: &str, branch: &str) -> GitResult<()> {
+        self.git()
+            .args(["push", "--quiet", remote, "--delete"])
+            .arg(format!("refs/heads/{branch}"))
+            .run()
+    }
+
+    pub fn push_tag(&self, remote: &str, tag: &str) -> GitResult<()> {
+        self.git()
+            .args(["push", "--quiet", remote])
+            .arg(format!("refs/tags/{tag}"))
+            .run()
+    }
+
+    pub fn delete_remote_tag(&self, remote: &str, tag: &str) -> GitResult<()> {
+        self.git()
+            .args(["push", "--quiet", remote, "--delete"])
+            .arg(format!("refs/tags/{tag}"))
+            .run()
+    }
+
+    pub fn add_remote(&self, name: &str, url: &str) -> GitResult<()> {
+        self.git().args(["remote", "add", "--", name, url]).run()
+    }
+
+    pub fn remove_remote(&self, name: &str) -> GitResult<()> {
+        self.git().args(["remote", "remove", "--", name]).run()
+    }
+
+    pub fn rename_remote(&self, old_name: &str, new_name: &str) -> GitResult<()> {
+        self.git()
+            .args(["remote", "rename", "--", old_name, new_name])
+            .run()
+    }
+
+    pub fn set_remote_url(&self, name: &str, url: &str) -> GitResult<()> {
+        self.git()
+            .args(["remote", "set-url", "--", name, url])
+            .run()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::test_support::TestRepository;
+    use crate::git::{Branch, RemoteBranch};
+
+    fn branch(test: &TestRepository, name: &str) -> Branch {
+        let remotes = test.repository.remotes().unwrap();
+        let references = test.repository.references(&remotes).unwrap();
+        references
+            .branches
+            .into_iter()
+            .find(|branch| branch.name == name)
+            .unwrap()
+    }
+
+    fn remote_branches(test: &TestRepository) -> Vec<RemoteBranch> {
+        let remotes = test.repository.remotes().unwrap();
+        test.repository
+            .references(&remotes)
+            .unwrap()
+            .remote_branches
+    }
+
+    #[test]
+    fn pushes_and_tracks_a_branch() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+
+        assert_eq!(
+            branch(&test, "main").upstream.as_deref(),
+            Some("origin/main")
+        );
+        test.commit_file("a.txt", "b\n", "Second");
+        assert_eq!(branch(&test, "main").ahead, 1);
+        test.repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+        assert_eq!(branch(&test, "main").ahead, 0);
+    }
+
+    #[test]
+    fn fetches_and_pulls_what_others_pushed() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let other = test.clone_remote();
+        other.commit_file("b.txt", "b\n", "From a colleague");
+        other
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+
+        test.repository.fetch_all().unwrap();
+        assert_eq!(branch(&test, "main").behind, 1);
+
+        test.repository.pull(PullMode::FastForwardOnly).unwrap();
+        assert_eq!(branch(&test, "main").behind, 0);
+        assert_eq!(test.read("b.txt"), "b\n");
+    }
+
+    #[test]
+    fn rejects_a_diverged_push_unless_forced() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let other = test.clone_remote();
+        other.commit_file("b.txt", "b\n", "From a colleague");
+        other
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+        test.commit_file("c.txt", "c\n", "Mine");
+
+        let rejected = test
+            .repository
+            .push_branch("origin", "main", "main", false, false);
+        assert!(rejected.is_err());
+
+        test.repository.fetch_all().unwrap();
+        test.repository
+            .push_branch("origin", "main", "main", false, true)
+            .unwrap();
+        assert_eq!(branch(&test, "main").ahead, 0);
+    }
+
+    #[test]
+    fn rebases_when_pulling_with_rebase() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let other = test.clone_remote();
+        other.commit_file("b.txt", "b\n", "From a colleague");
+        other
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+        test.commit_file("c.txt", "c\n", "Mine");
+
+        test.repository.pull(PullMode::Rebase).unwrap();
+
+        assert_eq!(
+            test.git(&["rev-list", "--count", "--merges", "HEAD"])
+                .trim(),
+            "0"
+        );
+        assert_eq!(branch(&test, "main").ahead, 1);
+    }
+
+    #[test]
+    fn manages_remotes_and_remote_branches() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "topic", false, false)
+            .unwrap();
+        assert_eq!(remote_branches(&test)[0].full_name(), "origin/topic");
+
+        test.repository
+            .delete_remote_branch("origin", "topic")
+            .unwrap();
+        assert!(remote_branches(&test).is_empty());
+
+        test.repository.rename_remote("origin", "upstream").unwrap();
+        test.repository
+            .set_remote_url("upstream", "/somewhere/else")
+            .unwrap();
+        test.repository.add_remote("fork", "/a/fork").unwrap();
+        let remotes = test.repository.remotes().unwrap();
+        assert_eq!(remotes.len(), 2);
+        assert!(
+            remotes
+                .iter()
+                .any(|remote| remote.name == "upstream" && remote.url == "/somewhere/else")
+        );
+
+        test.repository.remove_remote("fork").unwrap();
+        assert_eq!(test.repository.remotes().unwrap().len(), 1);
+    }
+}

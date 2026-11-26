@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::command::GitCommand;
 use super::identity::Identity;
 use super::repository::Repository;
 
@@ -9,21 +10,49 @@ static NEXT_REPOSITORY: AtomicUsize = AtomicUsize::new(0);
 pub struct TestRepository {
     pub repository: Repository,
     root: PathBuf,
+    remote: Option<PathBuf>,
 }
 
 impl TestRepository {
     pub fn new() -> Self {
-        let number = NEXT_REPOSITORY.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("gitrsui-test-{}-{number}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = unique_directory();
         let repository = Repository::init(&root, "main")
             .expect("git must be installed to run the tests")
-            .with_identity(Some(Identity {
-                name: "Ada Lovelace".to_string(),
-                email: "ada@example.com".to_string(),
-            }));
-        Self { repository, root }
+            .with_identity(Some(test_identity()));
+        Self {
+            repository,
+            root,
+            remote: None,
+        }
+    }
+
+    pub fn with_remote() -> Self {
+        let mut test = Self::new();
+        let remote = unique_directory();
+        std::fs::create_dir_all(&remote).unwrap();
+        GitCommand::new()
+            .directory(&remote)
+            .args(["init", "--quiet", "--bare", "--initial-branch", "main"])
+            .run()
+            .unwrap();
+        test.repository
+            .add_remote("origin", &remote.display().to_string())
+            .unwrap();
+        test.remote = Some(remote);
+        test
+    }
+
+    pub fn clone_remote(&self) -> Self {
+        let remote = self.remote.as_ref().expect("the repository has no remote");
+        let root = unique_directory();
+        let repository = Repository::clone_from(&remote.display().to_string(), &root)
+            .unwrap()
+            .with_identity(Some(test_identity()));
+        Self {
+            repository,
+            root,
+            remote: None,
+        }
     }
 
     pub fn git(&self, arguments: &[&str]) -> String {
@@ -57,5 +86,23 @@ impl TestRepository {
 impl Drop for TestRepository {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
+        if let Some(remote) = &self.remote {
+            let _ = std::fs::remove_dir_all(remote);
+        }
+    }
+}
+
+fn unique_directory() -> PathBuf {
+    let number = NEXT_REPOSITORY.fetch_add(1, Ordering::Relaxed);
+    let directory =
+        std::env::temp_dir().join(format!("gitrsui-test-{}-{number}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    directory
+}
+
+fn test_identity() -> Identity {
+    Identity {
+        name: "Ada Lovelace".to_string(),
+        email: "ada@example.com".to_string(),
     }
 }

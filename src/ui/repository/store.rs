@@ -2,9 +2,10 @@ use std::collections::VecDeque;
 
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
-use crate::git::{Commit, FileChange, GitResult, Repository};
+use crate::git::{Branch, Commit, FileChange, GitError, GitResult, Head, PullMode, Repository};
 use crate::history::{HistoryRow, Snapshot};
 use crate::settings::SettingsStore;
+use crate::undo::{CheckoutTarget, UndoableAction};
 
 const INITIAL_COMMIT_LIMIT: usize = 2000;
 const COMMIT_PAGE: usize = 2000;
@@ -19,17 +20,38 @@ pub enum Selection {
 
 pub enum StoreEvent {
     Failed(SharedString),
+    Succeeded(SharedString),
     Revealed,
     Committed,
+    UpstreamNeeded(String),
+    PushRejected(PushTarget),
 }
 
-type Work = Box<dyn FnOnce(&Repository) -> GitResult<()> + Send>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushTarget {
+    pub branch: String,
+    pub remote: String,
+    pub remote_branch: String,
+}
+
+enum Effect {
+    Nothing,
+    Recorded(UndoableAction),
+    Undone(UndoableAction),
+    Redone(UndoableAction),
+    HistoryChanged,
+}
+
+type Work = Box<dyn FnOnce(&Repository) -> GitResult<Effect> + Send>;
 type Completion = Box<dyn FnOnce(&mut RepositoryStore, &mut Context<RepositoryStore>)>;
+type FailureHandler =
+    Box<dyn FnOnce(&mut RepositoryStore, &GitError, &mut Context<RepositoryStore>)>;
 
 struct Operation {
     label: &'static str,
     work: Work,
-    completion: Completion,
+    on_success: Completion,
+    on_failure: Option<FailureHandler>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +85,8 @@ pub struct RepositoryStore {
     operations: VecDeque<Operation>,
     activity: Option<&'static str>,
     select_head_after_refresh: bool,
+    undo_stack: Vec<UndoableAction>,
+    redo_stack: Vec<UndoableAction>,
 }
 
 impl EventEmitter<StoreEvent> for RepositoryStore {}
@@ -82,6 +106,8 @@ impl RepositoryStore {
             operations: VecDeque::new(),
             activity: None,
             select_head_after_refresh: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         };
         store.refresh(cx);
         store
@@ -163,21 +189,29 @@ impl RepositoryStore {
         self.enqueue("Unstaging", cx, |repository| repository.unstage_all());
     }
 
+    pub fn ignore(&mut self, pattern: String, cx: &mut Context<Self>) {
+        self.enqueue("Ignoring", cx, move |repository| {
+            repository.ignore(&pattern)
+        });
+    }
+
     pub fn discard(&mut self, changes: Vec<FileChange>, cx: &mut Context<Self>) {
-        self.enqueue("Discarding", cx, move |repository| {
-            repository.discard(&changes).map(|_| ())
+        self.enqueue_recorded("Discarding", cx, move |repository| {
+            let snapshots = repository.discard(&changes)?;
+            Ok(UndoableAction::Discard {
+                changes: Some(changes),
+                snapshots,
+            })
         });
     }
 
     pub fn discard_all(&mut self, cx: &mut Context<Self>) {
-        self.enqueue("Discarding", cx, |repository| {
-            repository.discard_all().map(|_| ())
-        });
-    }
-
-    pub fn ignore(&mut self, pattern: String, cx: &mut Context<Self>) {
-        self.enqueue("Ignoring", cx, move |repository| {
-            repository.ignore(&pattern)
+        self.enqueue_recorded("Discarding", cx, |repository| {
+            let snapshots = repository.discard_all()?;
+            Ok(UndoableAction::Discard {
+                changes: None,
+                snapshots,
+            })
         });
     }
 
@@ -188,26 +222,216 @@ impl RepositoryStore {
         stage_everything: bool,
         cx: &mut Context<Self>,
     ) {
-        self.enqueue_then(
-            "Committing",
-            cx,
-            move |repository| {
-                if stage_everything {
-                    repository.stage_all()?;
-                }
-                repository.commit(&message, amend)
+        self.enqueue_operation(
+            Operation {
+                label: "Committing",
+                work: Box::new(move |repository| {
+                    let before = repository.head_id();
+                    if stage_everything {
+                        repository.stage_all()?;
+                    }
+                    repository.commit(&message, amend)?;
+                    let after = repository.head_id().unwrap_or_default();
+                    Ok(Effect::Recorded(UndoableAction::Commit { before, after }))
+                }),
+                on_success: Box::new(|_, cx| cx.emit(StoreEvent::Committed)),
+                on_failure: None,
             },
-            |_, cx| cx.emit(StoreEvent::Committed),
+            cx,
         );
     }
 
     pub fn update_message(&mut self, message: String, cx: &mut Context<Self>) {
-        self.enqueue_then(
-            "Updating the message",
+        self.enqueue_operation(
+            Operation {
+                label: "Updating the message",
+                work: Box::new(move |repository| {
+                    repository.amend_message(&message)?;
+                    Ok(Effect::HistoryChanged)
+                }),
+                on_success: Box::new(|store, _| store.select_head_after_refresh = true),
+                on_failure: None,
+            },
             cx,
-            move |repository| repository.amend_message(&message),
-            |store, _| store.select_head_after_refresh = true,
         );
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_label(&self) -> Option<&'static str> {
+        self.undo_stack.last().map(UndoableAction::label)
+    }
+
+    pub fn redo_label(&self) -> Option<&'static str> {
+        self.redo_stack.last().map(UndoableAction::label)
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(action) = self.undo_stack.pop() {
+            self.enqueue_effect("Undoing", cx, move |repository| {
+                action.undo(repository).map(Effect::Undone)
+            });
+        }
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(action) = self.redo_stack.pop() {
+            self.enqueue_effect("Redoing", cx, move |repository| {
+                action.redo(repository).map(Effect::Redone)
+            });
+        }
+    }
+
+    pub fn fetch(&mut self, cx: &mut Context<Self>) {
+        self.enqueue_announced("Fetching", "Fetched every remote", cx, |repository| {
+            repository.fetch_all()?;
+            Ok(Effect::Nothing)
+        });
+    }
+
+    pub fn pull(&mut self, mode: PullMode, cx: &mut Context<Self>) {
+        self.enqueue_announced(
+            "Pulling",
+            "Pulled the latest changes",
+            cx,
+            move |repository| {
+                repository.pull(mode)?;
+                Ok(Effect::HistoryChanged)
+            },
+        );
+    }
+
+    pub fn push(&mut self, cx: &mut Context<Self>) {
+        let Some(branch) = self.current_branch() else {
+            cx.emit(StoreEvent::Failed(
+                "Check out a branch before pushing".into(),
+            ));
+            return;
+        };
+        let remotes: Vec<&str> = self
+            .snapshot
+            .remotes
+            .iter()
+            .map(|remote| remote.name.as_str())
+            .collect();
+        if remotes.is_empty() {
+            cx.emit(StoreEvent::Failed("Add a remote before pushing".into()));
+            return;
+        }
+        let upstream = branch.upstream.as_deref().and_then(|upstream| {
+            remotes
+                .iter()
+                .filter(|remote| {
+                    upstream
+                        .strip_prefix(**remote)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .max_by_key(|remote| remote.len())
+                .map(|remote| (remote.to_string(), upstream[remote.len() + 1..].to_string()))
+        });
+        match upstream {
+            Some((remote, remote_branch)) => {
+                let target = PushTarget {
+                    branch: branch.name.clone(),
+                    remote,
+                    remote_branch,
+                };
+                self.push_to(target, false, false, cx);
+            }
+            None => cx.emit(StoreEvent::UpstreamNeeded(branch.name.clone())),
+        }
+    }
+
+    pub fn push_to(
+        &mut self,
+        target: PushTarget,
+        set_upstream: bool,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let message: SharedString = format!("Pushed {} to {}", target.branch, target.remote).into();
+        let pushed = target.clone();
+        self.enqueue_operation(
+            Operation {
+                label: "Pushing",
+                work: Box::new(move |repository| {
+                    repository.push_branch(
+                        &pushed.remote,
+                        &pushed.branch,
+                        &pushed.remote_branch,
+                        set_upstream,
+                        force,
+                    )?;
+                    Ok(Effect::Nothing)
+                }),
+                on_success: Box::new(move |_, cx| cx.emit(StoreEvent::Succeeded(message))),
+                on_failure: Some(Box::new(move |_, error, cx| {
+                    let text = error.to_string();
+                    let rejected = ["rejected", "non-fast-forward", "fetch first"]
+                        .iter()
+                        .any(|hint| text.contains(hint));
+                    if rejected && !force {
+                        cx.emit(StoreEvent::PushRejected(target));
+                    } else {
+                        cx.emit(StoreEvent::Failed(text.into()));
+                    }
+                })),
+            },
+            cx,
+        );
+    }
+
+    pub fn create_branch(&mut self, name: String, start_point: String, cx: &mut Context<Self>) {
+        self.enqueue("Creating the branch", cx, move |repository| {
+            repository.create_branch(&name, &start_point, true)
+        });
+    }
+
+    pub fn checkout_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(from) = self.checkout_target() else {
+            return;
+        };
+        self.enqueue_recorded("Checking out", cx, move |repository| {
+            repository.checkout(&name)?;
+            Ok(UndoableAction::Checkout {
+                from,
+                to: CheckoutTarget::Branch(name),
+            })
+        });
+    }
+
+    pub fn stash(&mut self, cx: &mut Context<Self>) {
+        self.enqueue("Stashing", cx, |repository| repository.stash_push(""));
+    }
+
+    pub fn pop_stash(&mut self, reference: String, cx: &mut Context<Self>) {
+        self.enqueue("Applying the stash", cx, move |repository| {
+            repository.stash_pop(&reference)
+        });
+    }
+
+    pub fn current_branch(&self) -> Option<&Branch> {
+        let Some(Head::Branch(name)) = &self.snapshot.head else {
+            return None;
+        };
+        self.snapshot
+            .references
+            .branches
+            .iter()
+            .find(|branch| &branch.name == name)
+    }
+
+    fn checkout_target(&self) -> Option<CheckoutTarget> {
+        match self.snapshot.head.as_ref()? {
+            Head::Branch(name) | Head::Unborn(name) => Some(CheckoutTarget::Branch(name.clone())),
+            Head::Detached(id) => Some(CheckoutTarget::Commit(id.clone())),
+        }
     }
 
     fn enqueue(
@@ -216,21 +440,61 @@ impl RepositoryStore {
         cx: &mut Context<Self>,
         work: impl FnOnce(&Repository) -> GitResult<()> + Send + 'static,
     ) {
-        self.enqueue_then(label, cx, work, |_, _| {});
+        self.enqueue_effect(label, cx, move |repository| {
+            work(repository).map(|_| Effect::Nothing)
+        });
     }
 
-    fn enqueue_then(
+    fn enqueue_recorded(
         &mut self,
         label: &'static str,
         cx: &mut Context<Self>,
-        work: impl FnOnce(&Repository) -> GitResult<()> + Send + 'static,
-        completion: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        work: impl FnOnce(&Repository) -> GitResult<UndoableAction> + Send + 'static,
     ) {
-        self.operations.push_back(Operation {
-            label,
-            work: Box::new(work),
-            completion: Box::new(completion),
+        self.enqueue_effect(label, cx, move |repository| {
+            work(repository).map(Effect::Recorded)
         });
+    }
+
+    fn enqueue_announced(
+        &mut self,
+        label: &'static str,
+        announcement: &'static str,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Repository) -> GitResult<Effect> + Send + 'static,
+    ) {
+        self.enqueue_operation(
+            Operation {
+                label,
+                work: Box::new(work),
+                on_success: Box::new(move |_, cx| {
+                    cx.emit(StoreEvent::Succeeded(announcement.into()))
+                }),
+                on_failure: None,
+            },
+            cx,
+        );
+    }
+
+    fn enqueue_effect(
+        &mut self,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Repository) -> GitResult<Effect> + Send + 'static,
+    ) {
+        self.enqueue_operation(
+            Operation {
+                label,
+                work: Box::new(work),
+                on_success: Box::new(|_, _| {}),
+                on_failure: None,
+            },
+            cx,
+        );
+    }
+
+    fn enqueue_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        self.operations.push_back(operation);
         self.run_next_operation(cx);
     }
 
@@ -248,7 +512,10 @@ impl RepositoryStore {
         let identity = SettingsStore::active_profile(cx).map(|profile| profile.identity());
         let repository = self.repository.clone().with_identity(identity);
         let Operation {
-            work, completion, ..
+            work,
+            on_success,
+            on_failure,
+            ..
         } = operation;
         cx.spawn(async move |store, cx| {
             let outcome = cx.background_spawn(async move { work(&repository) }).await;
@@ -256,8 +523,14 @@ impl RepositoryStore {
                 .update(cx, |store, cx| {
                     store.activity = None;
                     match outcome {
-                        Ok(()) => completion(store, cx),
-                        Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
+                        Ok(effect) => {
+                            store.apply_effect(effect);
+                            on_success(store, cx);
+                        }
+                        Err(error) => match on_failure {
+                            Some(on_failure) => on_failure(store, &error, cx),
+                            None => cx.emit(StoreEvent::Failed(error.to_string().into())),
+                        },
                     }
                     store.run_next_operation(cx);
                     cx.notify();
@@ -265,6 +538,22 @@ impl RepositoryStore {
                 .ok();
         })
         .detach();
+    }
+
+    fn apply_effect(&mut self, effect: Effect) {
+        match effect {
+            Effect::Nothing => {}
+            Effect::Recorded(action) => {
+                self.undo_stack.push(action);
+                self.redo_stack.clear();
+            }
+            Effect::Undone(action) => self.redo_stack.push(action),
+            Effect::Redone(action) => self.undo_stack.push(action),
+            Effect::HistoryChanged => {
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+            }
+        }
     }
 
     pub fn load_more(&mut self, cx: &mut Context<Self>) {
