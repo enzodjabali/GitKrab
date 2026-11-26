@@ -3,6 +3,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::askpass;
 use super::error::{GitError, GitResult};
 
 const GIT_PROGRAM: &str = "git";
@@ -21,6 +22,7 @@ pub struct GitCommand {
     environment: Vec<(String, String)>,
     input: Option<Vec<u8>>,
     accepted_exit_codes: Vec<i32>,
+    prompts_allowed: bool,
 }
 
 impl GitCommand {
@@ -31,6 +33,7 @@ impl GitCommand {
             environment: Vec::new(),
             input: None,
             accepted_exit_codes: vec![0],
+            prompts_allowed: true,
         }
     }
 
@@ -67,6 +70,11 @@ impl GitCommand {
 
     pub fn accept_exit_code(mut self, code: i32) -> Self {
         self.accepted_exit_codes.push(code);
+        self
+    }
+
+    pub fn without_prompts(mut self) -> Self {
+        self.prompts_allowed = false;
         self
     }
 
@@ -132,6 +140,11 @@ impl GitCommand {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if self.prompts_allowed {
+            askpass::allow_prompts(&mut command);
+        } else {
+            askpass::forbid_prompts(&mut command);
+        }
         hide_console_window(&mut command);
         command
     }

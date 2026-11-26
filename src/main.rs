@@ -21,12 +21,18 @@ use ui::workspace::Workspace;
 const APP_ID: &str = "gitrsui";
 
 fn main() {
+    if let Some(exit_code) = git::askpass::run_as_helper() {
+        std::process::exit(exit_code);
+    }
     gpui_kit::application().with_assets(AllAssets).run(|cx| {
         gpui_kit::init(cx);
         theme::init(cx);
         SettingsStore::init(cx);
         theme::set_appearance(SettingsStore::preferences(cx).appearance, cx);
         actions::init(cx);
+        if let Some(prompts) = git::askpass::start() {
+            ui::credential_dialog::watch(prompts, cx);
+        }
         open_main_window(cx);
         cx.activate(true);
     });
