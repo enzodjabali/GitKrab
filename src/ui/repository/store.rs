@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
 use crate::git::{
-    Branch, Commit, ConflictSide, FileChange, GitError, GitResult, Head, PullMode, Remote,
-    RemoteBranch, Repository, ResetMode,
+    Branch, Commit, ConflictSide, FileChange, GitError, GitResult, Head, Hunk, PatchTarget,
+    PullMode, Remote, RemoteBranch, Repository, ResetMode,
 };
 use crate::history::{HistoryRow, Snapshot};
 use crate::settings::SettingsStore;
@@ -69,6 +69,7 @@ pub struct OpenedDiff {
     pub change: FileChange,
     pub source: DiffSource,
     pub patch: Option<String>,
+    pub hunks: Vec<Hunk>,
 }
 
 struct CommitChanges {
@@ -613,6 +614,46 @@ impl RepositoryStore {
         });
     }
 
+    pub fn stage_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.apply_hunk("Staging", index, PatchTarget::Index, false, cx);
+    }
+
+    pub fn unstage_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.apply_hunk("Unstaging", index, PatchTarget::Index, true, cx);
+    }
+
+    pub fn discard_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(patch) = self.hunk_patch(index) else {
+            return;
+        };
+        self.enqueue_recorded("Discarding", cx, move |repository| {
+            repository.apply_patch(&patch, PatchTarget::WorkingTree, true)?;
+            Ok(UndoableAction::DiscardHunk { patch })
+        });
+    }
+
+    fn apply_hunk(
+        &mut self,
+        label: &'static str,
+        index: usize,
+        target: PatchTarget,
+        reverse: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(patch) = self.hunk_patch(index) {
+            self.enqueue(label, cx, move |repository| {
+                repository.apply_patch(&patch, target, reverse)
+            });
+        }
+    }
+
+    fn hunk_patch(&self, index: usize) -> Option<String> {
+        self.opened_diff
+            .as_ref()
+            .and_then(|opened| opened.hunks.get(index))
+            .map(|hunk| hunk.patch.clone())
+    }
+
     pub fn current_branch(&self) -> Option<&Branch> {
         let Some(Head::Branch(name)) = &self.snapshot.head else {
             return None;
@@ -811,6 +852,7 @@ impl RepositoryStore {
             change,
             source,
             patch: None,
+            hunks: Vec::new(),
         });
         self.diff_revision += 1;
         self.load_patch(cx);
@@ -910,17 +952,25 @@ impl RepositoryStore {
             _ => None,
         };
         cx.spawn(async move |store, cx| {
-            let loaded: GitResult<String> = cx
+            let loaded: GitResult<(String, Vec<Hunk>)> = cx
                 .background_spawn(async move {
                     match (&source, &commit) {
-                        (DiffSource::Commit(_), Some(commit)) => {
-                            repository.commit_file_patch(commit, &change, DIFF_CONTEXT_LINES)
+                        (DiffSource::Commit(_), Some(commit)) => repository
+                            .commit_file_patch(commit, &change, DIFF_CONTEXT_LINES)
+                            .map(|patch| (patch, Vec::new())),
+                        (DiffSource::Conflict, _) => repository
+                            .working_file(&change.path)
+                            .map(|content| (content, Vec::new())),
+                        _ => {
+                            let staged = source == DiffSource::Staged;
+                            let patch = repository.working_file_patch(
+                                &change,
+                                staged,
+                                DIFF_CONTEXT_LINES,
+                            )?;
+                            let hunks = repository.working_hunks(&change, staged)?;
+                            Ok((patch, hunks))
                         }
-                        (DiffSource::Conflict, _) => repository.working_file(&change.path),
-                        (DiffSource::Staged, _) => {
-                            repository.working_file_patch(&change, true, DIFF_CONTEXT_LINES)
-                        }
-                        _ => repository.working_file_patch(&change, false, DIFF_CONTEXT_LINES),
                     }
                 })
                 .await;
@@ -930,8 +980,9 @@ impl RepositoryStore {
                         return;
                     }
                     match (loaded, &mut store.opened_diff) {
-                        (Ok(patch), Some(opened)) => {
+                        (Ok((patch, hunks)), Some(opened)) => {
                             opened.patch = Some(patch);
+                            opened.hunks = hunks;
                             store.diff_revision += 1;
                         }
                         (Err(error), _) => {

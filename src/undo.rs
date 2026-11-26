@@ -1,4 +1,4 @@
-use crate::git::{FileChange, GitError, GitResult, Repository, ResetMode};
+use crate::git::{FileChange, GitError, GitResult, PatchTarget, Repository, ResetMode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckoutTarget {
@@ -19,6 +19,9 @@ pub enum UndoableAction {
     Discard {
         changes: Option<Vec<FileChange>>,
         snapshots: Vec<String>,
+    },
+    DiscardHunk {
+        patch: String,
     },
     DeleteBranch {
         name: String,
@@ -42,7 +45,7 @@ impl UndoableAction {
         match self {
             UndoableAction::Commit { .. } => "commit",
             UndoableAction::Checkout { .. } => "checkout",
-            UndoableAction::Discard { .. } => "discard",
+            UndoableAction::Discard { .. } | UndoableAction::DiscardHunk { .. } => "discard",
             UndoableAction::DeleteBranch { .. } => "branch deletion",
             UndoableAction::Reset { .. } => "reset",
             UndoableAction::RemoveRemote { .. } => "remote removal",
@@ -61,6 +64,9 @@ impl UndoableAction {
             UndoableAction::Checkout { from, .. } => checkout(repository, from)?,
             UndoableAction::Discard { changes, snapshots } => {
                 repository.restore_snapshots(snapshots, changes.is_none())?;
+            }
+            UndoableAction::DiscardHunk { patch } => {
+                repository.apply_patch(patch, PatchTarget::WorkingTree, false)?;
             }
             UndoableAction::DeleteBranch {
                 name,
@@ -106,6 +112,10 @@ impl UndoableAction {
                     None => repository.discard_all()?,
                 };
                 Ok(UndoableAction::Discard { changes, snapshots })
+            }
+            UndoableAction::DiscardHunk { patch } => {
+                repository.apply_patch(&patch, PatchTarget::WorkingTree, true)?;
+                Ok(UndoableAction::DiscardHunk { patch })
             }
             UndoableAction::DeleteBranch {
                 name,
