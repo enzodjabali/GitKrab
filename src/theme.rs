@@ -1,9 +1,13 @@
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Global, Hsla, rgb};
+use gpui_kit::{App, Global, Hsla, Rgba, rgb};
 
 const THEME_FILE: &str = include_str!("../assets/themes/gitrsui.json");
 const DARK_THEME: &str = "Gitrsui Dark";
 const LIGHT_THEME: &str = "Gitrsui Light";
+const LANE_COLORS: [u32; 10] = [
+    0x15a0bf, 0x0669f7, 0x8e00c2, 0xc517b6, 0xd90171, 0xcd0101, 0xf25d2e, 0xf2ca33, 0x7bd938,
+    0x2ece9d,
+];
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -14,13 +18,17 @@ pub struct Palette {
     pub toolbar: Hsla,
     pub separator: Hsla,
     pub hover: Hsla,
+    pub selection: Hsla,
     pub drop_target: Hsla,
     pub accent: Hsla,
     pub avatar: Hsla,
     pub danger: Hsla,
+    pub added: Hsla,
+    pub modified: Hsla,
     pub text: Hsla,
     pub text_strong: Hsla,
     pub text_muted: Hsla,
+    pub lanes: [Hsla; LANE_COLORS.len()],
 }
 
 impl Global for Palette {}
@@ -28,6 +36,10 @@ impl Global for Palette {}
 impl Palette {
     pub fn of(cx: &App) -> Palette {
         *cx.global::<Palette>()
+    }
+
+    pub fn lane(&self, lane: usize) -> Hsla {
+        self.lanes[lane % self.lanes.len()]
     }
 
     fn dark() -> Self {
@@ -39,13 +51,17 @@ impl Palette {
             toolbar: rgb(0x313641).into(),
             separator: rgb(0x131418).into(),
             hover: rgb(0x2f323b).into(),
+            selection: rgb(0x25334f).into(),
             drop_target: rgb(0x25334f).into(),
             accent: rgb(0x4fb6d6).into(),
             avatar: rgb(0x1c1e23).into(),
             danger: rgb(0xe5675c).into(),
+            added: rgb(0x58b96a).into(),
+            modified: rgb(0xde9b43).into(),
             text: rgb(0xc8c9cb).into(),
             text_strong: rgb(0xf2f3f4).into(),
             text_muted: rgb(0x8c8f96).into(),
+            lanes: LANE_COLORS.map(|color| rgb(color).into()),
         }
     }
 
@@ -58,15 +74,31 @@ impl Palette {
             toolbar: rgb(0xeef0f3).into(),
             separator: rgb(0xcfd3da).into(),
             hover: rgb(0xe9ecf1).into(),
+            selection: rgb(0xd5e3f7).into(),
             drop_target: rgb(0xd5e3f7).into(),
             accent: rgb(0x0f7fa3).into(),
             avatar: rgb(0x2b2f36).into(),
             danger: rgb(0xc93c32).into(),
+            added: rgb(0x2f8545).into(),
+            modified: rgb(0xb5741d).into(),
             text: rgb(0x2b2f36).into(),
             text_strong: rgb(0x14171c).into(),
             text_muted: rgb(0x6b717c).into(),
+            lanes: LANE_COLORS.map(|color| rgb(color).into()),
         }
     }
+}
+
+pub fn mix(base: Hsla, tint: Hsla, amount: f32) -> Hsla {
+    let base = base.to_rgb();
+    let tint = tint.to_rgb();
+    let blend = |from: f32, to: f32| from + (to - from) * amount;
+    Hsla::from(Rgba {
+        r: blend(base.r, tint.r),
+        g: blend(base.g, tint.g),
+        b: blend(base.b, tint.b),
+        a: 1.,
+    })
 }
 
 pub fn init(cx: &mut App) {

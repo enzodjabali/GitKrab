@@ -13,7 +13,7 @@ use crate::settings::{ProfileId, SettingsStore};
 use crate::theme::Palette;
 use crate::ui::onboarding::Onboarding;
 use crate::ui::profile_menu::ProfileMenu;
-use crate::ui::repository_view::{RepositoryView, TOOLBAR_HEIGHT};
+use crate::ui::repository::{RepositoryView, TOOLBAR_HEIGHT};
 use crate::ui::start_page::StartPage;
 use crate::ui::tab_bar::{TabBar, repository_label};
 use crate::version::VERSION;
@@ -82,7 +82,9 @@ impl Workspace {
             let opened = match Repository::open(&path) {
                 Ok(repository) => {
                     let repository = repository.with_identity(Some(identity));
-                    OpenedRepository::Ready(cx.new(|_| RepositoryView::new(repository)))
+                    OpenedRepository::Ready(
+                        cx.new(|cx| RepositoryView::new(repository, window, cx)),
+                    )
                 }
                 Err(error) => OpenedRepository::Failed(error.to_string().into()),
             };
