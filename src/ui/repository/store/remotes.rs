@@ -32,6 +32,18 @@ impl RepositoryStore {
         );
     }
 
+    pub fn update_submodules(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.enqueue_announced(
+            "Updating the submodules",
+            "Updated the submodules",
+            cx,
+            move |repository| {
+                repository.update_submodules(path.as_deref())?;
+                Ok(Effect::Nothing)
+            },
+        );
+    }
+
     pub fn pull(&mut self, mode: PullMode, cx: &mut Context<Self>) {
         self.enqueue_announced(
             "Pulling",

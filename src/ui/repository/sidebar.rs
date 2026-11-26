@@ -14,10 +14,13 @@ use gpui_kit::{
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
+use crate::git::{Submodule, SubmoduleState};
+use crate::settings::SettingsStore;
 use crate::theme::Palette;
 use crate::ui::repository::dialogs::open_add_remote_dialog;
 use crate::ui::repository::menus::{
-    branch_menu, remote_branch_menu, remote_menu, stash_menu, tag_menu, visibility_items,
+    branch_menu, remote_branch_menu, remote_menu, stash_menu, submodule_menu, tag_menu,
+    visibility_items,
 };
 use crate::ui::repository::reference_drop::with_reference_drop;
 use crate::ui::repository::sidebar_rows::{
@@ -74,6 +77,7 @@ impl Sidebar {
             references: &snapshot.references,
             remotes: &snapshot.remotes,
             stashes: &snapshot.stashes,
+            submodules: &snapshot.submodules,
         };
         self.rows = build_rows(&source, &filter, &self.collapsed);
         cx.notify();
@@ -91,7 +95,19 @@ impl Sidebar {
         self.store.update(cx, |store, cx| store.reveal(&target, cx));
     }
 
+    fn open_submodule(&mut self, submodule: &Submodule, cx: &mut Context<Self>) {
+        if submodule.state != SubmoduleState::Uninitialized {
+            let root = self.store.read(cx).repository().root();
+            let path = root.join(&submodule.path);
+            SettingsStore::update_profile(cx, |profile| profile.open_repository(&path));
+        }
+    }
+
     fn activate(&mut self, reference: &SidebarReference, cx: &mut Context<Self>) {
+        if let SidebarReference::Submodule(submodule) = reference {
+            self.open_submodule(submodule, cx);
+            return;
+        }
         self.store.update(cx, |store, cx| match reference {
             SidebarReference::Branch(branch) if !branch.is_head => {
                 store.checkout_branch(branch.name.clone(), cx)
@@ -168,6 +184,7 @@ impl Sidebar {
             Section::Remote => IconName::Cloud,
             Section::Stashes => IconName::Archive,
             Section::Tags => IconName::Tag,
+            Section::Submodules => IconName::Package,
         };
         h_flex()
             .id(section.key())
@@ -195,6 +212,20 @@ impl Sidebar {
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             open_add_remote_dialog(store.clone(), window, cx);
+                        }),
+                )
+            })
+            .when(section == Section::Submodules, |header| {
+                let store = self.store.clone();
+                header.child(
+                    Button::new("update-submodules")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::RefreshCw)
+                        .tooltip("Update every submodule")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            store.update(cx, |store, cx| store.update_submodules(None, cx));
                         }),
                 )
             })
@@ -274,6 +305,11 @@ impl Sidebar {
             SidebarReference::RemoteBranch(_) => (IconName::GitBranch, false, None),
             SidebarReference::Stash(_) => (IconName::Archive, false, None),
             SidebarReference::Tag(_) => (IconName::Tag, false, None),
+            SidebarReference::Submodule(submodule) => (
+                IconName::Package,
+                false,
+                submodule.state.label().map(SharedString::from),
+            ),
         };
         let revealed = reference.clone();
         let activated = reference.clone();
@@ -320,6 +356,9 @@ impl Sidebar {
                     }
                     SidebarReference::Stash(stash) => stash_menu(menu, &store, stash),
                     SidebarReference::Tag(tag) => tag_menu(menu, &store, tag, cx),
+                    SidebarReference::Submodule(submodule) => {
+                        submodule_menu(menu, &store, submodule, cx)
+                    }
                 };
                 match &menu_key {
                     Some(key) => visibility_items(menu, &store, key, cx),
