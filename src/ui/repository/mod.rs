@@ -1,3 +1,4 @@
+mod changes_panel;
 mod details;
 mod diff_panel;
 mod file_list;
@@ -21,11 +22,12 @@ use crate::git::{Head, Repository, short_id};
 use crate::theme::Palette;
 use crate::ui::profile_menu::ProfileMenu;
 
+use changes_panel::ChangesPanel;
 use details::DetailsPanel;
 use diff_panel::DiffPanel;
 use graph_view::GraphView;
 use sidebar::Sidebar;
-use store::{RepositoryStore, StoreEvent};
+use store::{RepositoryStore, Selection, StoreEvent};
 
 pub const TOOLBAR_HEIGHT: f32 = 50.;
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
@@ -41,6 +43,7 @@ pub struct RepositoryView {
     graph: Entity<GraphView>,
     sidebar: Entity<Sidebar>,
     details: Entity<DetailsPanel>,
+    changes: Entity<ChangesPanel>,
     diff: Entity<DiffPanel>,
     _subscriptions: Vec<Subscription>,
 }
@@ -51,6 +54,7 @@ impl RepositoryView {
         let graph = cx.new(|cx| GraphView::new(store.clone(), cx));
         let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
         let details = cx.new(|cx| DetailsPanel::new(store.clone(), cx));
+        let changes = cx.new(|cx| ChangesPanel::new(store.clone(), window, cx));
         let diff = cx.new(|cx| DiffPanel::new(store.clone(), cx));
         Self::poll_for_changes(&store, window, cx);
         let subscriptions = vec![
@@ -67,6 +71,7 @@ impl RepositoryView {
             graph,
             sidebar,
             details,
+            changes,
             diff,
             _subscriptions: subscriptions,
         }
@@ -108,7 +113,7 @@ impl RepositoryView {
             StoreEvent::Failed(message) => {
                 window.push_notification(Notification::error(message.clone()), cx);
             }
-            StoreEvent::Revealed => {}
+            StoreEvent::Revealed | StoreEvent::Committed => {}
         }
     }
 
@@ -150,10 +155,16 @@ impl RepositoryView {
 
 impl Render for RepositoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let center = if self.store.read(cx).opened_diff().is_some() {
+        let store = self.store.read(cx);
+        let center = if store.opened_diff().is_some() {
             self.diff.clone().into_any_element()
         } else {
             self.graph.clone().into_any_element()
+        };
+        let side = if *store.selection() == Selection::WorkingTree {
+            self.changes.clone().into_any_element()
+        } else {
+            self.details.clone().into_any_element()
         };
         let panels = h_resizable("repository-panels")
             .child(
@@ -167,7 +178,7 @@ impl Render for RepositoryView {
                 resizable_panel()
                     .size(px(DETAILS_WIDTH))
                     .size_range(px(DETAILS_MIN_WIDTH)..px(DETAILS_MAX_WIDTH))
-                    .child(self.details.clone()),
+                    .child(side),
             );
         v_flex()
             .size_full()

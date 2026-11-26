@@ -1,3 +1,4 @@
+mod changes;
 mod command;
 mod diff;
 mod error;
@@ -14,3 +15,5 @@ pub use error::GitResult;
 pub use identity::Identity;
 pub use model::*;
 pub use repository::Repository;
+#[cfg(test)]
+pub use status::StatusReport;

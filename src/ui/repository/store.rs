@@ -1,7 +1,10 @@
+use std::collections::VecDeque;
+
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
 use crate::git::{Commit, FileChange, GitResult, Repository};
 use crate::history::{HistoryRow, Snapshot};
+use crate::settings::SettingsStore;
 
 const INITIAL_COMMIT_LIMIT: usize = 2000;
 const COMMIT_PAGE: usize = 2000;
@@ -17,6 +20,16 @@ pub enum Selection {
 pub enum StoreEvent {
     Failed(SharedString),
     Revealed,
+    Committed,
+}
+
+type Work = Box<dyn FnOnce(&Repository) -> GitResult<()> + Send>;
+type Completion = Box<dyn FnOnce(&mut RepositoryStore, &mut Context<RepositoryStore>)>;
+
+struct Operation {
+    label: &'static str,
+    work: Work,
+    completion: Completion,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +60,9 @@ pub struct RepositoryStore {
     commit_changes: Option<CommitChanges>,
     opened_diff: Option<OpenedDiff>,
     diff_revision: usize,
+    operations: VecDeque<Operation>,
+    activity: Option<&'static str>,
+    select_head_after_refresh: bool,
 }
 
 impl EventEmitter<StoreEvent> for RepositoryStore {}
@@ -63,6 +79,9 @@ impl RepositoryStore {
             commit_changes: None,
             opened_diff: None,
             diff_revision: 0,
+            operations: VecDeque::new(),
+            activity: None,
+            select_head_after_refresh: false,
         };
         store.refresh(cx);
         store
@@ -105,6 +124,7 @@ impl RepositoryStore {
                         Ok(snapshot) => {
                             store.apply(snapshot);
                             store.load_commit_changes(cx);
+                            store.follow_opened_file(cx);
                         }
                         Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
                     }
@@ -119,6 +139,132 @@ impl RepositoryStore {
         if !self.loading {
             self.refresh(cx);
         }
+    }
+
+    pub fn activity(&self) -> Option<&'static str> {
+        self.activity
+    }
+
+    pub fn stage(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.enqueue("Staging", cx, move |repository| repository.stage(&paths));
+    }
+
+    pub fn stage_all(&mut self, cx: &mut Context<Self>) {
+        self.enqueue("Staging", cx, |repository| repository.stage_all());
+    }
+
+    pub fn unstage(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.enqueue("Unstaging", cx, move |repository| {
+            repository.unstage(&paths)
+        });
+    }
+
+    pub fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        self.enqueue("Unstaging", cx, |repository| repository.unstage_all());
+    }
+
+    pub fn discard(&mut self, changes: Vec<FileChange>, cx: &mut Context<Self>) {
+        self.enqueue("Discarding", cx, move |repository| {
+            repository.discard(&changes).map(|_| ())
+        });
+    }
+
+    pub fn discard_all(&mut self, cx: &mut Context<Self>) {
+        self.enqueue("Discarding", cx, |repository| {
+            repository.discard_all().map(|_| ())
+        });
+    }
+
+    pub fn ignore(&mut self, pattern: String, cx: &mut Context<Self>) {
+        self.enqueue("Ignoring", cx, move |repository| {
+            repository.ignore(&pattern)
+        });
+    }
+
+    pub fn commit(
+        &mut self,
+        message: String,
+        amend: bool,
+        stage_everything: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_then(
+            "Committing",
+            cx,
+            move |repository| {
+                if stage_everything {
+                    repository.stage_all()?;
+                }
+                repository.commit(&message, amend)
+            },
+            |_, cx| cx.emit(StoreEvent::Committed),
+        );
+    }
+
+    pub fn update_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.enqueue_then(
+            "Updating the message",
+            cx,
+            move |repository| repository.amend_message(&message),
+            |store, _| store.select_head_after_refresh = true,
+        );
+    }
+
+    fn enqueue(
+        &mut self,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Repository) -> GitResult<()> + Send + 'static,
+    ) {
+        self.enqueue_then(label, cx, work, |_, _| {});
+    }
+
+    fn enqueue_then(
+        &mut self,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Repository) -> GitResult<()> + Send + 'static,
+        completion: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        self.operations.push_back(Operation {
+            label,
+            work: Box::new(work),
+            completion: Box::new(completion),
+        });
+        self.run_next_operation(cx);
+    }
+
+    fn run_next_operation(&mut self, cx: &mut Context<Self>) {
+        if self.activity.is_some() {
+            return;
+        }
+        let Some(operation) = self.operations.pop_front() else {
+            self.refresh(cx);
+            return;
+        };
+        self.activity = Some(operation.label);
+        cx.notify();
+
+        let identity = SettingsStore::active_profile(cx).map(|profile| profile.identity());
+        let repository = self.repository.clone().with_identity(identity);
+        let Operation {
+            work, completion, ..
+        } = operation;
+        cx.spawn(async move |store, cx| {
+            let outcome = cx.background_spawn(async move { work(&repository) }).await;
+            store
+                .update(cx, |store, cx| {
+                    store.activity = None;
+                    match outcome {
+                        Ok(()) => completion(store, cx),
+                        Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
+                    }
+                    store.run_next_operation(cx);
+                    cx.notify();
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub fn load_more(&mut self, cx: &mut Context<Self>) {
@@ -142,7 +288,7 @@ impl RepositoryStore {
         let Selection::Commit(id) = &self.selection else {
             return None;
         };
-        self.commit(id)
+        self.find_commit(id)
     }
 
     pub fn selected_changes(&self) -> Option<&[FileChange]> {
@@ -181,7 +327,42 @@ impl RepositoryStore {
         }
     }
 
-    fn commit(&self, id: &str) -> Option<&Commit> {
+    fn follow_opened_file(&mut self, cx: &mut Context<Self>) {
+        let Some(opened) = &self.opened_diff else {
+            return;
+        };
+        if matches!(opened.source, DiffSource::Commit(_)) {
+            return;
+        }
+        let status = &self.snapshot.status;
+        let find = |changes: &[FileChange]| {
+            changes
+                .iter()
+                .find(|change| change.path == opened.change.path)
+                .cloned()
+        };
+        let unstaged = find(&status.unstaged).or_else(|| find(&status.conflicted));
+        let staged = find(&status.staged);
+        let followed = match opened.source {
+            DiffSource::Staged => staged
+                .map(|change| (change, DiffSource::Staged))
+                .or(unstaged.map(|change| (change, DiffSource::Unstaged))),
+            _ => unstaged
+                .map(|change| (change, DiffSource::Unstaged))
+                .or(staged.map(|change| (change, DiffSource::Staged))),
+        };
+        match (followed, &mut self.opened_diff) {
+            (Some((change, source)), Some(opened)) => {
+                opened.change = change;
+                opened.source = source;
+                self.diff_revision += 1;
+                self.load_patch(cx);
+            }
+            _ => self.close_diff(cx),
+        }
+    }
+
+    fn find_commit(&self, id: &str) -> Option<&Commit> {
         self.snapshot
             .row_index(id)
             .and_then(|index| self.snapshot.rows.get(index))
@@ -231,7 +412,7 @@ impl RepositoryStore {
         let change = opened.change.clone();
         let source = opened.source.clone();
         let commit = match &source {
-            DiffSource::Commit(id) => self.commit(id).cloned(),
+            DiffSource::Commit(id) => self.find_commit(id).cloned(),
             _ => None,
         };
         cx.spawn(async move |store, cx| {
@@ -295,6 +476,11 @@ impl RepositoryStore {
 
     fn apply(&mut self, snapshot: Snapshot) {
         self.snapshot = snapshot;
+        if std::mem::take(&mut self.select_head_after_refresh)
+            && let Some(head) = self.snapshot.head_id.clone()
+        {
+            self.selection = Selection::Commit(head);
+        }
         if self.selected_index().is_none() {
             let head_row = self
                 .snapshot
