@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::git::{Commit, GitResult, Head, References, Remote, Repository, Stash, WorkingStatus};
+use crate::git::{
+    Commit, GitResult, Head, PendingOperation, References, Remote, Repository, Stash, WorkingStatus,
+};
 use crate::graph::{GraphNode, GraphRow, layout};
 
 const HEAD_REVISION: &str = "HEAD";
@@ -57,6 +59,7 @@ pub struct Snapshot {
     pub remotes: Vec<Remote>,
     pub stashes: Vec<Stash>,
     pub status: WorkingStatus,
+    pub pending: Option<PendingOperation>,
     pub rows: Vec<HistoryRow>,
     pub graph: Vec<GraphRow>,
     pub lane_count: usize,
@@ -105,6 +108,7 @@ impl Snapshot {
             remotes,
             stashes,
             status: report.status,
+            pending: repository.pending_operation(),
             rows,
             graph,
             lane_count,

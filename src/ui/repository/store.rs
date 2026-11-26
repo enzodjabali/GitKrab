@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
 use crate::git::{
-    Branch, Commit, FileChange, GitError, GitResult, Head, PullMode, Remote, RemoteBranch,
-    Repository, ResetMode,
+    Branch, Commit, ConflictSide, FileChange, GitError, GitResult, Head, PullMode, Remote,
+    RemoteBranch, Repository, ResetMode,
 };
 use crate::history::{HistoryRow, Snapshot};
 use crate::settings::SettingsStore;
@@ -62,6 +62,7 @@ pub enum DiffSource {
     Commit(String),
     Unstaged,
     Staged,
+    Conflict,
 }
 
 pub struct OpenedDiff {
@@ -576,6 +577,42 @@ impl RepositoryStore {
         });
     }
 
+    pub fn continue_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.snapshot.pending {
+            self.enqueue_history_change("Continuing", cx, move |repository| {
+                repository.continue_operation(pending)
+            });
+        }
+    }
+
+    pub fn abort_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.snapshot.pending {
+            self.enqueue_history_change("Aborting", cx, move |repository| {
+                repository.abort_operation(pending)
+            });
+        }
+    }
+
+    pub fn skip_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.snapshot.pending {
+            self.enqueue_history_change("Skipping", cx, move |repository| {
+                repository.skip_operation(pending)
+            });
+        }
+    }
+
+    pub fn take_side(&mut self, path: String, side: ConflictSide, cx: &mut Context<Self>) {
+        self.enqueue("Resolving", cx, move |repository| {
+            repository.take_side(&path, side)
+        });
+    }
+
+    pub fn resolve_with(&mut self, path: String, content: String, cx: &mut Context<Self>) {
+        self.enqueue("Resolving", cx, move |repository| {
+            repository.resolve_with(&path, &content)
+        });
+    }
+
     pub fn current_branch(&self) -> Option<&Branch> {
         let Some(Head::Branch(name)) = &self.snapshot.head else {
             return None;
@@ -795,21 +832,18 @@ impl RepositoryStore {
             return;
         }
         let status = &self.snapshot.status;
-        let find = |changes: &[FileChange]| {
+        let find = |changes: &[FileChange], source: DiffSource| {
             changes
                 .iter()
                 .find(|change| change.path == opened.change.path)
-                .cloned()
+                .map(|change| (change.clone(), source))
         };
-        let unstaged = find(&status.unstaged).or_else(|| find(&status.conflicted));
-        let staged = find(&status.staged);
+        let conflicted = find(&status.conflicted, DiffSource::Conflict);
+        let unstaged = find(&status.unstaged, DiffSource::Unstaged);
+        let staged = find(&status.staged, DiffSource::Staged);
         let followed = match opened.source {
-            DiffSource::Staged => staged
-                .map(|change| (change, DiffSource::Staged))
-                .or(unstaged.map(|change| (change, DiffSource::Unstaged))),
-            _ => unstaged
-                .map(|change| (change, DiffSource::Unstaged))
-                .or(staged.map(|change| (change, DiffSource::Staged))),
+            DiffSource::Staged => conflicted.or(staged).or(unstaged),
+            _ => conflicted.or(unstaged).or(staged),
         };
         match (followed, &mut self.opened_diff) {
             (Some((change, source)), Some(opened)) => {
@@ -882,6 +916,7 @@ impl RepositoryStore {
                         (DiffSource::Commit(_), Some(commit)) => {
                             repository.commit_file_patch(commit, &change, DIFF_CONTEXT_LINES)
                         }
+                        (DiffSource::Conflict, _) => repository.working_file(&change.path),
                         (DiffSource::Staged, _) => {
                             repository.working_file_patch(&change, true, DIFF_CONTEXT_LINES)
                         }

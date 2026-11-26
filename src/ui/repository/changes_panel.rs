@@ -15,7 +15,7 @@ use gpui_kit::{
     Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
-use crate::git::{ChangeKind, FileChange, Head};
+use crate::git::{ChangeKind, ConflictSide, FileChange, Head};
 use crate::theme::Palette;
 use crate::ui::repository::file_list::{file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
@@ -282,8 +282,13 @@ impl ChangesPanel {
                         depth,
                         with_directory,
                     } => {
-                        let selected = opened.as_ref().is_some_and(|(path, source)| {
-                            path == &change.path && source == &area.source()
+                        let source = if change.kind == ChangeKind::Conflicted {
+                            DiffSource::Conflict
+                        } else {
+                            area.source()
+                        };
+                        let selected = opened.as_ref().is_some_and(|(path, opened_source)| {
+                            path == &change.path && opened_source == &source
                         });
                         let store = self.store.clone();
                         let action_store = self.store.clone();
@@ -302,9 +307,8 @@ impl ChangesPanel {
                             }))
                             .on_click(move |_, _, cx| {
                                 let change = opened_change.clone();
-                                store.update(cx, |store, cx| {
-                                    store.open_diff(change, area.source(), cx)
-                                });
+                                let source = source.clone();
+                                store.update(cx, |store, cx| store.open_diff(change, source, cx));
                             })
                             .context_menu(move |menu, _, _| {
                                 file_menu(menu, area, &menu_change, &menu_store)
@@ -573,7 +577,36 @@ fn file_menu(
             let staged = path.clone();
             let discarded = change.clone();
             let ignored = path.clone();
-            menu.item(PopupMenuItem::new("Stage").on_click(move |_, _, cx| {
+            let conflicted = change.kind == ChangeKind::Conflicted;
+            let stage_label = if conflicted {
+                "Mark as resolved"
+            } else {
+                "Stage"
+            };
+            let current_store = store.clone();
+            let incoming_store = store.clone();
+            let current_path = path.clone();
+            let incoming_path = path.clone();
+            menu.when(conflicted, |menu| {
+                menu.item(PopupMenuItem::new("Take the current changes").on_click(
+                    move |_, _, cx| {
+                        let path = current_path.clone();
+                        current_store.update(cx, |store, cx| {
+                            store.take_side(path, ConflictSide::Current, cx)
+                        });
+                    },
+                ))
+                .item(
+                    PopupMenuItem::new("Take the incoming changes").on_click(move |_, _, cx| {
+                        let path = incoming_path.clone();
+                        incoming_store.update(cx, |store, cx| {
+                            store.take_side(path, ConflictSide::Incoming, cx)
+                        });
+                    }),
+                )
+                .separator()
+            })
+            .item(PopupMenuItem::new(stage_label).on_click(move |_, _, cx| {
                 let paths = vec![staged.clone()];
                 stage_store.update(cx, |store, cx| store.stage(paths, cx));
             }))
