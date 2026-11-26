@@ -1,3 +1,4 @@
+pub mod askpass;
 mod blame;
 mod branch;
 mod changes;

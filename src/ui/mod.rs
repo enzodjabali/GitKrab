@@ -1,5 +1,6 @@
 pub mod app_dialogs;
 pub mod avatar;
+pub mod credential_dialog;
 pub mod dialog;
 pub mod folder_browser;
 pub mod onboarding;

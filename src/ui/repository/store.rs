@@ -325,7 +325,7 @@ impl RepositoryStore {
             Operation {
                 label: "Fetching",
                 work: Box::new(|repository| {
-                    repository.fetch_all()?;
+                    repository.fetch_all_without_prompts()?;
                     Ok(Effect::Nothing)
                 }),
                 on_success: Box::new(|_, _| {}),
