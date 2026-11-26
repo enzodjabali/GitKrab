@@ -127,6 +127,30 @@ impl Snapshot {
             .any(|parent| parent == id)
     }
 
+    pub fn linear_commits_from(&self, id: &str) -> Option<Vec<Commit>> {
+        let commits: HashMap<&str, &Commit> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                HistoryRow::Commit { commit, .. } => Some((commit.id.as_str(), commit)),
+                _ => None,
+            })
+            .collect();
+        let mut current = commits.get(self.head_id.as_deref()?)?;
+        let mut range = Vec::new();
+        loop {
+            if current.is_merge() {
+                return None;
+            }
+            range.push((*current).clone());
+            if current.id == id {
+                range.reverse();
+                return Some(range);
+            }
+            current = commits.get(current.parents.first()?.as_str())?;
+        }
+    }
+
     pub fn row_index(&self, id: &str) -> Option<usize> {
         self.rows.iter().position(|row| row.id() == Some(id))
     }
@@ -321,6 +345,75 @@ mod tests {
             behind: 0,
             is_head,
         }
+    }
+
+    fn snapshot_of(commits: Vec<Commit>, head: &str) -> Snapshot {
+        Snapshot {
+            head_id: Some(head.to_string()),
+            rows: commits
+                .into_iter()
+                .map(|commit| HistoryRow::Commit {
+                    commit,
+                    labels: Vec::new(),
+                })
+                .collect(),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn lists_the_commits_between_a_commit_and_the_head() {
+        let snapshot = snapshot_of(
+            vec![
+                commit("d", &["c"]),
+                commit("x", &["b"]),
+                commit("c", &["b"]),
+                commit("b", &["a"]),
+                commit("a", &[]),
+            ],
+            "d",
+        );
+        let ids = |range: Option<Vec<Commit>>| {
+            range.map(|commits| {
+                commits
+                    .into_iter()
+                    .map(|commit| commit.id)
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        assert_eq!(
+            ids(snapshot.linear_commits_from("b")),
+            Some(vec!["b".to_string(), "c".to_string(), "d".to_string()])
+        );
+        assert_eq!(
+            ids(snapshot.linear_commits_from("d")),
+            Some(vec!["d".to_string()])
+        );
+        assert_eq!(
+            ids(snapshot.linear_commits_from("a")).map(|ids| ids.len()),
+            Some(4)
+        );
+        assert_eq!(ids(snapshot.linear_commits_from("x")), None);
+        assert_eq!(ids(snapshot.linear_commits_from("missing")), None);
+    }
+
+    #[test]
+    fn refuses_ranges_that_contain_a_merge() {
+        let snapshot = snapshot_of(
+            vec![
+                commit("d", &["c"]),
+                commit("c", &["b", "x"]),
+                commit("x", &["a"]),
+                commit("b", &["a"]),
+                commit("a", &[]),
+            ],
+            "d",
+        );
+
+        assert!(snapshot.linear_commits_from("d").is_some());
+        assert!(snapshot.linear_commits_from("c").is_none());
+        assert!(snapshot.linear_commits_from("b").is_none());
     }
 
     fn label_names(row: &HistoryRow) -> Vec<&str> {

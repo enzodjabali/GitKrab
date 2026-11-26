@@ -7,7 +7,7 @@ use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
 use crate::git::{
     Branch, Commit, ConflictSide, FileChange, GitError, GitResult, Head, Hunk, PatchTarget,
-    PullMode, Remote, RemoteBranch, Repository, ResetMode,
+    PullMode, RebaseStep, Remote, RemoteBranch, Repository, ResetMode,
 };
 use crate::history::{HistoryRow, Snapshot};
 use crate::settings::SettingsStore;
@@ -502,6 +502,23 @@ impl RepositoryStore {
 
     pub fn rebase(&mut self, onto: String, cx: &mut Context<Self>) {
         self.enqueue_history_change("Rebasing", cx, move |repository| repository.rebase(&onto));
+    }
+
+    pub fn rebase_interactively(
+        &mut self,
+        base: Option<String>,
+        steps: Vec<RebaseStep>,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_effect("Rebasing", cx, move |repository| {
+            let from = repository.head_id();
+            repository.rebase_interactively(base.as_deref(), &steps)?;
+            Ok(match (from, repository.head_id()) {
+                (Some(from), Some(to)) if from == to => Effect::Nothing,
+                (Some(from), Some(to)) => Effect::Recorded(UndoableAction::Rebase { from, to }),
+                _ => Effect::HistoryChanged,
+            })
+        });
     }
 
     pub fn cherry_pick(&mut self, commit: String, cx: &mut Context<Self>) {

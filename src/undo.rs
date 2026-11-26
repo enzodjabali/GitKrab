@@ -38,6 +38,10 @@ pub enum UndoableAction {
         name: String,
         url: String,
     },
+    Rebase {
+        from: String,
+        to: String,
+    },
 }
 
 impl UndoableAction {
@@ -49,6 +53,7 @@ impl UndoableAction {
             UndoableAction::DeleteBranch { .. } => "branch deletion",
             UndoableAction::Reset { .. } => "reset",
             UndoableAction::RemoveRemote { .. } => "remote removal",
+            UndoableAction::Rebase { .. } => "rebase",
         }
     }
 
@@ -89,6 +94,10 @@ impl UndoableAction {
                 repository.restore_snapshots(snapshots, true)?;
             }
             UndoableAction::RemoveRemote { name, url } => repository.add_remote(name, url)?,
+            UndoableAction::Rebase { from, to } => {
+                expect_head(repository, to)?;
+                repository.reset(from, ResetMode::Hard)?;
+            }
         }
         Ok(self)
     }
@@ -136,6 +145,11 @@ impl UndoableAction {
             UndoableAction::RemoveRemote { name, url } => {
                 repository.remove_remote(&name)?;
                 Ok(UndoableAction::RemoveRemote { name, url })
+            }
+            UndoableAction::Rebase { from, to } => {
+                expect_head(repository, &from)?;
+                repository.reset(&to, ResetMode::Hard)?;
+                Ok(UndoableAction::Rebase { from, to })
             }
         }
     }
@@ -322,6 +336,34 @@ mod tests {
         action.redo(&test.repository).unwrap();
         assert_eq!(test.repository.head_id(), Some(first));
         assert_eq!(test.read("a.txt"), "a\n");
+    }
+
+    #[test]
+    fn undoes_and_redoes_an_interactive_rebase() {
+        use crate::git::{RebaseAction, RebaseStep};
+
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("b.txt", "b\n", "Second");
+        let dropped = RebaseStep {
+            commit: second.clone(),
+            action: RebaseAction::Drop,
+            message: String::new(),
+        };
+        test.repository
+            .rebase_interactively(Some(&first), &[dropped])
+            .unwrap();
+        let action = UndoableAction::Rebase {
+            from: second.clone(),
+            to: first.clone(),
+        };
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_eq!(test.read("b.txt"), "b\n");
+
+        action.redo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(first));
     }
 
     #[test]

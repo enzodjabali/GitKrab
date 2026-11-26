@@ -11,6 +11,7 @@ mod graph_canvas;
 mod graph_view;
 mod menus;
 mod pending_banner;
+mod rebase_dialog;
 mod sidebar;
 mod sidebar_rows;
 mod store;
