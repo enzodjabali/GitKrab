@@ -1,6 +1,11 @@
 pub mod avatar;
 pub mod dialog;
+pub mod folder_browser;
 pub mod onboarding;
 pub mod profile_form;
 pub mod profile_menu;
+pub mod repository_dialogs;
+pub mod repository_view;
+pub mod start_page;
+pub mod tab_bar;
 pub mod workspace;
