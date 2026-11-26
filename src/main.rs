@@ -25,6 +25,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::init(cx);
         SettingsStore::init(cx);
+        theme::set_appearance(SettingsStore::preferences(cx).appearance, cx);
         actions::init(cx);
         open_main_window(cx);
         cx.activate(true);

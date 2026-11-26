@@ -1,4 +1,5 @@
 mod changes_panel;
+mod commands;
 mod details;
 mod dialogs;
 mod diff_panel;
@@ -13,7 +14,7 @@ mod sidebar_rows;
 mod store;
 mod toolbar;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt, h_resizable, resizable_panel, v_flex};
@@ -23,8 +24,10 @@ use gpui_kit::{
 };
 
 use crate::git::Repository;
+use crate::settings::SettingsStore;
 
 use changes_panel::ChangesPanel;
+pub use commands::RepositoryCommand;
 use details::DetailsPanel;
 use dialogs::{open_force_push_dialog, open_upstream_dialog};
 use diff_panel::DiffPanel;
@@ -36,6 +39,7 @@ pub use toolbar::TOOLBAR_HEIGHT;
 use toolbar::render_toolbar;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
+const SECONDS_PER_MINUTE: u64 = 60;
 const SIDEBAR_WIDTH: f32 = 250.;
 const SIDEBAR_MIN_WIDTH: f32 = 170.;
 const SIDEBAR_MAX_WIDTH: f32 = 520.;
@@ -82,6 +86,10 @@ impl RepositoryView {
         }
     }
 
+    pub fn run(&mut self, command: RepositoryCommand, window: &mut Window, cx: &mut Context<Self>) {
+        command.run(&self.store, window, cx);
+    }
+
     fn poll_for_changes(
         store: &Entity<RepositoryStore>,
         window: &mut Window,
@@ -89,17 +97,29 @@ impl RepositoryView {
     ) {
         let store = store.downgrade();
         cx.spawn_in(window, async move |_, cx| {
+            let mut last_fetch = Instant::now();
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
-                let window_is_active = cx.update(|window, _| window.is_window_active());
-                let Ok(window_is_active) = window_is_active else {
+                let Ok((window_is_active, fetch_interval)) = cx.update(|window, cx| {
+                    let minutes = SettingsStore::preferences(cx).auto_fetch_minutes;
+                    let interval = Duration::from_secs(u64::from(minutes) * SECONDS_PER_MINUTE);
+                    (window.is_window_active(), interval)
+                }) else {
                     break;
                 };
-                if !window_is_active {
-                    continue;
+                let fetch_is_due =
+                    !fetch_interval.is_zero() && last_fetch.elapsed() >= fetch_interval;
+                if fetch_is_due {
+                    last_fetch = Instant::now();
                 }
-                let refreshed = store.update(cx, |store, cx| store.refresh_when_idle(cx));
-                if refreshed.is_err() {
+                let updated = store.update(cx, |store, cx| {
+                    if fetch_is_due {
+                        store.fetch_in_background(cx);
+                    } else if window_is_active {
+                        store.refresh_when_idle(cx);
+                    }
+                });
+                if updated.is_err() {
                     break;
                 }
             }
@@ -145,9 +165,11 @@ impl Render for RepositoryView {
         } else {
             self.details.clone().into_any_element()
         };
+        let preferences = SettingsStore::preferences(cx);
         let panels = h_resizable("repository-panels")
             .child(
                 resizable_panel()
+                    .visible(preferences.show_sidebar)
                     .size(px(SIDEBAR_WIDTH))
                     .size_range(px(SIDEBAR_MIN_WIDTH)..px(SIDEBAR_MAX_WIDTH))
                     .child(self.sidebar.clone()),
@@ -155,6 +177,7 @@ impl Render for RepositoryView {
             .child(resizable_panel().child(center))
             .child(
                 resizable_panel()
+                    .visible(preferences.show_details)
                     .size(px(DETAILS_WIDTH))
                     .size_range(px(DETAILS_MIN_WIDTH)..px(DETAILS_MAX_WIDTH))
                     .child(side),
