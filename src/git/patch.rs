@@ -1,0 +1,242 @@
+use super::error::GitResult;
+use super::model::{ChangeKind, FileChange};
+use super::repository::Repository;
+
+const HUNK_PREFIX: &str = "@@ ";
+const HUNK_CONTEXT_LINES: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchTarget {
+    Index,
+    WorkingTree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkSide {
+    Original,
+    Modified,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hunk {
+    pub patch: String,
+    pub side: HunkSide,
+    pub line: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl Repository {
+    pub fn working_hunks(&self, change: &FileChange, staged: bool) -> GitResult<Vec<Hunk>> {
+        if change.kind == ChangeKind::Untracked {
+            return Ok(Vec::new());
+        }
+        let patch = self.working_file_patch(change, staged, HUNK_CONTEXT_LINES)?;
+        Ok(split_hunks(&patch))
+    }
+
+    pub fn apply_patch(&self, patch: &str, target: PatchTarget, reverse: bool) -> GitResult<()> {
+        let mut command = self.git().args(["apply", "--whitespace=nowarn"]);
+        if target == PatchTarget::Index {
+            command = command.arg("--cached");
+        }
+        if reverse {
+            command = command.arg("--reverse");
+        }
+        command.arg("-").input(patch).run()
+    }
+}
+
+pub fn split_hunks(patch: &str) -> Vec<Hunk> {
+    let lines: Vec<&str> = patch.split('\n').collect();
+    let Some(first_hunk) = lines.iter().position(|line| line.starts_with(HUNK_PREFIX)) else {
+        return Vec::new();
+    };
+    let header = lines[..first_hunk].join("\n");
+    let mut hunks = Vec::new();
+    let mut start = first_hunk;
+    while start < lines.len() {
+        let end = lines[start + 1..]
+            .iter()
+            .position(|line| line.starts_with(HUNK_PREFIX))
+            .map_or(lines.len(), |offset| start + 1 + offset);
+        let body: Vec<&str> = lines[start..end]
+            .iter()
+            .copied()
+            .filter(|line| !line.is_empty() || end < lines.len())
+            .collect();
+        if let Some(hunk) = build_hunk(&header, &body) {
+            hunks.push(hunk);
+        }
+        start = end;
+    }
+    hunks
+}
+
+fn build_hunk(header: &str, lines: &[&str]) -> Option<Hunk> {
+    let (old_start, new_start) = parse_hunk_header(lines.first()?)?;
+    let mut old_line = old_start;
+    let mut new_line = new_start;
+    let mut last_added = None;
+    let mut last_removed = None;
+    let mut added = 0;
+    let mut removed = 0;
+    for line in &lines[1..] {
+        match line.chars().next() {
+            Some('+') => {
+                last_added = Some(new_line);
+                new_line += 1;
+                added += 1;
+            }
+            Some('-') => {
+                last_removed = Some(old_line);
+                old_line += 1;
+                removed += 1;
+            }
+            Some('\\') => {}
+            _ => {
+                old_line += 1;
+                new_line += 1;
+            }
+        }
+    }
+    let (side, line) = match (last_added, last_removed) {
+        (Some(line), _) => (HunkSide::Modified, line),
+        (None, Some(line)) => (HunkSide::Original, line),
+        (None, None) => return None,
+    };
+    Some(Hunk {
+        patch: format!("{header}\n{}\n", lines.join("\n")),
+        side,
+        line,
+        added,
+        removed,
+    })
+}
+
+fn parse_hunk_header(header: &str) -> Option<(usize, usize)> {
+    let mut ranges = header.strip_prefix(HUNK_PREFIX)?.split(' ');
+    let start_of = |range: &str, sign: char| -> Option<usize> {
+        range.strip_prefix(sign)?.split(',').next()?.parse().ok()
+    };
+    let old_start = start_of(ranges.next()?, '-')?;
+    let new_start = start_of(ranges.next()?, '+')?;
+    Some((old_start, new_start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::test_support::TestRepository;
+
+    const PATCH: &str = "diff --git a/file.txt b/file.txt\nindex 111..222 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1,4 +1,4 @@\n one\n-two\n+2\n three\n four\n@@ -10,3 +10,2 @@ context\n ten\n-eleven\n twelve\n";
+
+    #[test]
+    fn splits_a_patch_into_hunks_that_apply_alone() {
+        let hunks = split_hunks(PATCH);
+
+        assert_eq!(hunks.len(), 2);
+        assert!(
+            hunks[0]
+                .patch
+                .starts_with("diff --git a/file.txt b/file.txt\n")
+        );
+        assert!(
+            hunks[0]
+                .patch
+                .ends_with("@@ -1,4 +1,4 @@\n one\n-two\n+2\n three\n four\n")
+        );
+        assert_eq!((hunks[0].side, hunks[0].line), (HunkSide::Modified, 2));
+        assert_eq!((hunks[0].added, hunks[0].removed), (1, 1));
+        assert!(
+            hunks[1]
+                .patch
+                .contains("@@ -10,3 +10,2 @@ context\n ten\n-eleven\n twelve\n")
+        );
+        assert_eq!((hunks[1].side, hunks[1].line), (HunkSide::Original, 11));
+        assert!(!hunks[1].patch.contains("-two"));
+    }
+
+    #[test]
+    fn ignores_patches_without_hunks() {
+        assert!(split_hunks("").is_empty());
+        assert!(split_hunks("diff --git a/a b/a\nBinary files a/a and b/a differ\n").is_empty());
+    }
+
+    fn numbered_lines(changed: &[usize]) -> String {
+        (1..=30)
+            .map(|line| {
+                if changed.contains(&line) {
+                    format!("line {line} changed\n")
+                } else {
+                    format!("line {line}\n")
+                }
+            })
+            .collect()
+    }
+
+    fn repository_with_two_hunks() -> (TestRepository, FileChange) {
+        let test = TestRepository::new();
+        test.commit_file("file.txt", &numbered_lines(&[]), "First");
+        test.write("file.txt", &numbered_lines(&[2, 25]));
+        let change = test.repository.status().unwrap().status.unstaged[0].clone();
+        (test, change)
+    }
+
+    #[test]
+    fn stages_and_unstages_a_single_hunk() {
+        let (test, change) = repository_with_two_hunks();
+        let hunks = test.repository.working_hunks(&change, false).unwrap();
+        assert_eq!(hunks.len(), 2);
+
+        test.repository
+            .apply_patch(&hunks[1].patch, PatchTarget::Index, false)
+            .unwrap();
+
+        let staged = test.git(&["diff", "--cached"]);
+        assert!(staged.contains("+line 25 changed"));
+        assert!(!staged.contains("+line 2 changed"));
+        let unstaged = test.git(&["diff"]);
+        assert!(unstaged.contains("+line 2 changed"));
+        assert!(!unstaged.contains("+line 25 changed"));
+
+        let staged_change = test.repository.status().unwrap().status.staged[0].clone();
+        let staged_hunks = test.repository.working_hunks(&staged_change, true).unwrap();
+        test.repository
+            .apply_patch(&staged_hunks[0].patch, PatchTarget::Index, true)
+            .unwrap();
+        assert!(test.git(&["diff", "--cached"]).is_empty());
+    }
+
+    #[test]
+    fn discards_a_single_hunk() {
+        let (test, change) = repository_with_two_hunks();
+        let hunks = test.repository.working_hunks(&change, false).unwrap();
+
+        test.repository
+            .apply_patch(&hunks[0].patch, PatchTarget::WorkingTree, true)
+            .unwrap();
+
+        assert_eq!(test.read("file.txt"), numbered_lines(&[25]));
+
+        test.repository
+            .apply_patch(&hunks[0].patch, PatchTarget::WorkingTree, false)
+            .unwrap();
+        assert_eq!(test.read("file.txt"), numbered_lines(&[2, 25]));
+    }
+
+    #[test]
+    fn has_no_hunks_for_untracked_files() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.write("new.txt", "new\n");
+        let change = test.repository.status().unwrap().status.unstaged[0].clone();
+
+        assert!(
+            test.repository
+                .working_hunks(&change, false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

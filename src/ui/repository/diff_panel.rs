@@ -1,16 +1,19 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::diff::{
-    Diff, DiffConflictResolution, DiffEvent, DiffFile, DiffMode, DiffState,
+    Diff, DiffAnnotation, DiffConflictResolution, DiffEvent, DiffFile, DiffLinePosition, DiffMode,
+    DiffSide, DiffState,
 };
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, ClickEvent, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Window, div, px,
+    AnyElement, AppContext, ClickEvent, Context, Entity, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Window,
+    div, px,
 };
 
-use crate::git::short_id;
+use crate::git::{HunkSide, short_id};
 use crate::theme::Palette;
 use crate::ui::repository::file_list::{change_color, change_icon};
 use crate::ui::repository::store::{DiffSource, RepositoryStore};
@@ -146,6 +149,54 @@ impl DiffPanel {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.close_diff(cx));
+    }
+
+    fn render_diff(&self, cx: &Context<Self>) -> AnyElement {
+        let palette = Palette::of(cx);
+        let diff = Diff::new(&self.state)
+            .header_visible(false)
+            .size_full()
+            .bg(palette.canvas)
+            .border_0();
+        let Some(opened) = self.store.read(cx).opened_diff() else {
+            return diff.into_any_element();
+        };
+        let staged = match opened.source {
+            DiffSource::Unstaged => false,
+            DiffSource::Staged => true,
+            _ => return diff.into_any_element(),
+        };
+        let path = self
+            .state
+            .read(cx)
+            .files()
+            .first()
+            .map(|file| file.path().clone())
+            .unwrap_or_else(|| opened.change.path.clone().into());
+        let positions: Vec<DiffLinePosition> = opened
+            .hunks
+            .iter()
+            .map(|hunk| {
+                let side = match hunk.side {
+                    HunkSide::Original => DiffSide::Original,
+                    HunkSide::Modified => DiffSide::Modified,
+                };
+                DiffLinePosition::new(path.clone(), side, hunk.line)
+            })
+            .collect();
+        let annotations = positions
+            .iter()
+            .enumerate()
+            .map(|(index, position)| DiffAnnotation::line(("hunk", index), position.clone()));
+        let store = self.store.clone();
+        diff.annotations(annotations)
+            .render_annotation(move |annotation, _, _| {
+                let index = positions
+                    .iter()
+                    .position(|position| Some(position) == annotation.position());
+                hunk_actions(index, staged, &store)
+            })
+            .into_any_element()
     }
 
     fn conflicted_path(&self, cx: &Context<Self>) -> Option<String> {
@@ -383,12 +434,7 @@ impl Render for DiffPanel {
         let palette = Palette::of(cx);
         let focus_handle = self.state.focus_handle(cx);
         let body = match &self.content {
-            DiffContent::Ready => Diff::new(&self.state)
-                .header_visible(false)
-                .size_full()
-                .bg(palette.canvas)
-                .border_0()
-                .into_any_element(),
+            DiffContent::Ready => self.render_diff(cx),
             DiffContent::Loading => h_flex()
                 .size_full()
                 .justify_center()
@@ -421,4 +467,43 @@ impl Render for DiffPanel {
             })
             .child(div().flex_1().overflow_hidden().child(body))
     }
+}
+
+fn hunk_actions(
+    index: Option<usize>,
+    staged: bool,
+    store: &Entity<RepositoryStore>,
+) -> impl IntoElement + use<> {
+    let index = index.unwrap_or(usize::MAX);
+    let action =
+        |id: &'static str,
+         label: &'static str,
+         run: fn(&mut RepositoryStore, usize, &mut Context<RepositoryStore>)| {
+            let store = store.clone();
+            Button::new((id, index))
+                .xsmall()
+                .outline()
+                .label(label)
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |store, cx| run(store, index, cx));
+                })
+        };
+    h_flex().w_full().gap_2().justify_end().map(|bar| {
+        if staged {
+            bar.child(action(
+                "unstage-hunk",
+                "Unstage hunk",
+                |store, index, cx| store.unstage_hunk(index, cx),
+            ))
+        } else {
+            bar.child(action(
+                "discard-hunk",
+                "Discard hunk",
+                |store, index, cx| store.discard_hunk(index, cx),
+            ))
+            .child(action("stage-hunk", "Stage hunk", |store, index, cx| {
+                store.stage_hunk(index, cx)
+            }))
+        }
+    })
 }

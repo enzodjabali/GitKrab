@@ -7,6 +7,7 @@ mod error;
 mod identity;
 mod log;
 mod model;
+mod patch;
 mod refs;
 mod remote;
 mod repository;
@@ -21,6 +22,7 @@ pub use conflict::{ConflictSide, PendingOperation};
 pub use error::{GitError, GitResult};
 pub use identity::Identity;
 pub use model::*;
+pub use patch::{Hunk, HunkSide, PatchTarget};
 pub use remote::PullMode;
 pub use repository::Repository;
 #[cfg(test)]
