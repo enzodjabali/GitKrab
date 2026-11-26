@@ -31,6 +31,7 @@ pub struct Workspace {
     onboarding: Option<Entity<Onboarding>>,
     profile: Option<ProfileId>,
     repositories: HashMap<PathBuf, OpenedRepository>,
+    shown: Option<PathBuf>,
     title: SharedString,
 }
 
@@ -42,6 +43,7 @@ impl Workspace {
             onboarding: None,
             profile: None,
             repositories: HashMap::new(),
+            shown: None,
             title: APP_NAME.into(),
         }
     }
@@ -87,6 +89,15 @@ impl Workspace {
         if title != self.title {
             window.set_window_title(&title);
             self.title = title;
+        }
+
+        if active != self.shown {
+            self.shown = active.clone();
+            if let Some(OpenedRepository::Ready(view)) =
+                active.as_ref().and_then(|path| self.repositories.get(path))
+            {
+                view.update(cx, |view, cx| view.refresh(cx));
+            }
         }
 
         if let Some(path) = active
