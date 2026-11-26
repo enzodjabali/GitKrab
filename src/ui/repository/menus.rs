@@ -1,12 +1,15 @@
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClipboardItem, Context, Entity, SharedString, Window};
 
-use crate::git::{Branch, Commit, Head, Remote, RemoteBranch, ResetMode, Stash, Tag, short_id};
+use crate::git::{
+    Branch, ChangeKind, Commit, FileChange, Head, Remote, RemoteBranch, ResetMode, Stash, Tag,
+    short_id,
+};
 use crate::ui::repository::dialogs::{
     confirm, open_create_branch_dialog, open_create_tag_dialog, open_remote_url_dialog,
     open_rename_branch_dialog, open_rename_remote_dialog,
 };
-use crate::ui::repository::store::RepositoryStore;
+use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
 
 type Store = Entity<RepositoryStore>;
 
@@ -34,6 +37,31 @@ fn copy(label: &'static str, text: String) -> PopupMenuItem {
     PopupMenuItem::new(label).on_click(move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     })
+}
+
+pub fn file_view_items(
+    menu: PopupMenu,
+    store: &Store,
+    change: &FileChange,
+    source: &DiffSource,
+) -> PopupMenu {
+    let show = |label: &'static str, view: FileView| {
+        let change = change.clone();
+        let source = source.clone();
+        run(label, store, move |store, cx| {
+            store.open_diff(change.clone(), source.clone(), cx);
+            store.show_file_view(view, cx);
+        })
+    };
+    let is_tracked = !matches!(change.kind, ChangeKind::Untracked | ChangeKind::Conflicted);
+    let menu = if is_tracked {
+        menu.item(show("Show the file history", FileView::History))
+            .item(show("Show the blame", FileView::Blame))
+            .separator()
+    } else {
+        menu
+    };
+    menu.item(copy("Copy the path", change.path.clone()))
 }
 
 fn current_name(store: &Store, cx: &App) -> String {

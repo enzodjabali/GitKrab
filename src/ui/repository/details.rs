@@ -4,6 +4,7 @@ use std::ops::Range;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
@@ -20,6 +21,7 @@ use crate::time::local_date_time;
 use crate::ui::avatar::Avatar;
 use crate::ui::repository::file_list::{change_color, change_icon, file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
+use crate::ui::repository::menus::file_view_items;
 use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection};
 use crate::ui::segmented::SegmentedControl;
 
@@ -271,6 +273,9 @@ impl DetailsPanel {
                         });
                         let opened_change = change.clone();
                         let source = listed.source.clone();
+                        let menu_change = change.clone();
+                        let menu_source = listed.source.clone();
+                        let menu_store = self.store.clone();
                         file_row(
                             ("details-file", index),
                             change,
@@ -286,6 +291,9 @@ impl DetailsPanel {
                                 .store
                                 .update(cx, |store, cx| store.open_diff(change, source, cx));
                         }))
+                        .context_menu(move |menu, _, _| {
+                            file_view_items(menu, &menu_store, &menu_change, &menu_source)
+                        })
                         .into_any_element()
                     }
                 })

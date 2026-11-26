@@ -1,3 +1,4 @@
+mod file_view;
 mod search;
 
 use std::collections::VecDeque;
@@ -12,7 +13,10 @@ use crate::history::{HistoryRow, Snapshot};
 use crate::settings::SettingsStore;
 use crate::undo::{CheckoutTarget, UndoableAction, reset_with_snapshot};
 
+pub use file_view::{FileView, Loadable};
 pub use search::CommitSearch;
+
+use file_view::FileInspection;
 
 const INITIAL_COMMIT_LIMIT: usize = 2000;
 const COMMIT_PAGE: usize = 2000;
@@ -96,6 +100,7 @@ pub struct RepositoryStore {
     select_head_after_refresh: bool,
     reveal_after_refresh: Option<String>,
     search: CommitSearch,
+    inspection: FileInspection,
     undo_stack: Vec<UndoableAction>,
     redo_stack: Vec<UndoableAction>,
 }
@@ -119,6 +124,7 @@ impl RepositoryStore {
             select_head_after_refresh: false,
             reveal_after_refresh: None,
             search: CommitSearch::default(),
+            inspection: FileInspection::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -883,6 +889,7 @@ impl RepositoryStore {
             patch: None,
             hunks: Vec::new(),
         });
+        self.reset_file_view();
         self.diff_revision += 1;
         self.load_patch(cx);
         cx.notify();
@@ -890,6 +897,7 @@ impl RepositoryStore {
 
     pub fn close_diff(&mut self, cx: &mut Context<Self>) {
         if self.opened_diff.take().is_some() {
+            self.reset_file_view();
             self.diff_revision += 1;
             cx.notify();
         }
@@ -922,6 +930,7 @@ impl RepositoryStore {
                 opened.source = source;
                 self.diff_revision += 1;
                 self.load_patch(cx);
+                self.reload_file_view(cx);
             }
             _ => self.close_diff(cx),
         }
@@ -977,7 +986,10 @@ impl RepositoryStore {
         let change = opened.change.clone();
         let source = opened.source.clone();
         let commit = match &source {
-            DiffSource::Commit(id) => self.find_commit(id).cloned(),
+            DiffSource::Commit(id) => self
+                .find_commit(id)
+                .or_else(|| self.history_revision(id).map(|revision| &revision.commit))
+                .cloned(),
             _ => None,
         };
         cx.spawn(async move |store, cx| {

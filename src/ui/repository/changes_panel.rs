@@ -10,15 +10,16 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Disableable, Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::git::{ChangeKind, ConflictSide, FileChange, Head};
 use crate::theme::Palette;
 use crate::ui::repository::file_list::{file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
+use crate::ui::repository::menus::file_view_items;
 use crate::ui::repository::store::{DiffSource, RepositoryStore, StoreEvent};
 use crate::ui::segmented::SegmentedControl;
 
@@ -568,7 +569,6 @@ fn file_menu(
     store: &Entity<RepositoryStore>,
 ) -> PopupMenu {
     let path = change.path.clone();
-    let copied = change.path.clone();
     let menu = match area {
         Area::Unstaged => {
             let stage_store = store.clone();
@@ -631,10 +631,7 @@ fn file_menu(
             }))
         }
     };
-    menu.separator()
-        .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-        }))
+    file_view_items(menu.separator(), store, change, &area.source())
 }
 
 fn confirm_discard(

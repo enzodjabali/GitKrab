@@ -1,8 +1,10 @@
+mod blame_view;
 mod changes_panel;
 mod commands;
 mod details;
 mod dialogs;
 mod diff_panel;
+mod file_history;
 mod file_list;
 mod file_rows;
 mod graph_canvas;

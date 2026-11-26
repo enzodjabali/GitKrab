@@ -15,8 +15,10 @@ use gpui_kit::{
 
 use crate::git::{HunkSide, short_id};
 use crate::theme::Palette;
+use crate::ui::repository::blame_view::BlameView;
+use crate::ui::repository::file_history::FileHistoryList;
 use crate::ui::repository::file_list::{change_color, change_icon};
-use crate::ui::repository::store::{DiffSource, RepositoryStore};
+use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
 use crate::ui::segmented::SegmentedControl;
 
 const HUNK_CONTEXT_LINES: usize = 3;
@@ -37,6 +39,8 @@ enum DiffContent {
 pub struct DiffPanel {
     store: Entity<RepositoryStore>,
     state: Entity<DiffState>,
+    history: Entity<FileHistoryList>,
+    blame: Entity<BlameView>,
     layout: DiffLayout,
     content: DiffContent,
     shown_revision: usize,
@@ -60,6 +64,8 @@ impl DiffPanel {
             }),
         ];
         let mut panel = Self {
+            history: cx.new(|cx| FileHistoryList::new(store.clone(), cx)),
+            blame: cx.new(|cx| BlameView::new(store.clone(), cx)),
             store,
             state,
             layout: DiffLayout::Split,
@@ -352,6 +358,7 @@ impl DiffPanel {
                     .text_color(palette.text_muted)
                     .child(origin),
             )
+            .children(self.render_view_switch(cx))
             .child(
                 Button::new("close-diff")
                     .ghost()
@@ -360,6 +367,48 @@ impl DiffPanel {
                     .tooltip("Close (Esc)")
                     .on_click(cx.listener(|panel, _, _, cx| panel.close(cx))),
             )
+    }
+
+    fn render_view_switch(&self, cx: &Context<Self>) -> Option<SegmentedControl> {
+        let store = self.store.read(cx);
+        let is_conflict = store
+            .opened_diff()
+            .is_none_or(|opened| opened.source == DiffSource::Conflict);
+        if is_conflict {
+            return None;
+        }
+        let current = store.file_view();
+        let choose = |target: FileView| {
+            cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| {
+                panel
+                    .store
+                    .update(cx, |store, cx| store.show_file_view(target, cx));
+            })
+        };
+        Some(
+            SegmentedControl::new()
+                .segment(
+                    "diff-view",
+                    IconName::FileDiff,
+                    "Diff",
+                    current == FileView::Diff,
+                    choose(FileView::Diff),
+                )
+                .segment(
+                    "history-view",
+                    IconName::FileClock,
+                    "History",
+                    current == FileView::History,
+                    choose(FileView::History),
+                )
+                .segment(
+                    "blame-view",
+                    IconName::UserSearch,
+                    "Blame",
+                    current == FileView::Blame,
+                    choose(FileView::Blame),
+                ),
+        )
     }
 
     fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -450,6 +499,25 @@ impl Render for DiffPanel {
                 .child(message.clone())
                 .into_any_element(),
         };
+        let view = self.store.read(cx).file_view();
+        let diff = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(match self.conflicted_path(cx) {
+                Some(path) => self.render_conflict_bar(&path, cx).into_any_element(),
+                None => self.render_toolbar(cx).into_any_element(),
+            })
+            .child(div().flex_1().overflow_hidden().child(body));
+        let content = match view {
+            FileView::Diff => diff.into_any_element(),
+            FileView::History => h_flex()
+                .size_full()
+                .child(self.history.clone())
+                .child(diff)
+                .into_any_element(),
+            FileView::Blame => self.blame.clone().into_any_element(),
+        };
         v_flex()
             .id("diff-panel")
             .track_focus(&focus_handle)
@@ -461,11 +529,7 @@ impl Render for DiffPanel {
                 }
             }))
             .child(self.render_header(cx))
-            .child(match self.conflicted_path(cx) {
-                Some(path) => self.render_conflict_bar(&path, cx).into_any_element(),
-                None => self.render_toolbar(cx).into_any_element(),
-            })
-            .child(div().flex_1().overflow_hidden().child(body))
+            .child(div().flex_1().overflow_hidden().child(content))
     }
 }
 
