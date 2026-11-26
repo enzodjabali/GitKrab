@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::git::{
     Branch, Commit, GitResult, Head, PendingOperation, References, Remote, RemoteBranch,
-    Repository, Stash, Tag, WorkingStatus,
+    Repository, Stash, Submodule, Tag, WorkingStatus,
 };
 use crate::graph::{GraphNode, GraphRow, layout};
 
@@ -129,6 +129,7 @@ pub struct Snapshot {
     pub references: References,
     pub remotes: Vec<Remote>,
     pub stashes: Vec<Stash>,
+    pub submodules: Vec<Submodule>,
     pub status: WorkingStatus,
     pub pending: Option<PendingOperation>,
     pub filter: RefFilter,
@@ -181,6 +182,7 @@ impl Snapshot {
             references,
             remotes,
             stashes,
+            submodules: repository.submodules().unwrap_or_default(),
             status: report.status,
             pending: repository.pending_operation(),
             filter,

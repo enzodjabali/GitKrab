@@ -3,9 +3,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, ClipboardItem, Context, Entity, SharedString, Window};
 
 use crate::git::{
-    Branch, ChangeKind, Commit, FileChange, Head, Remote, RemoteBranch, ResetMode, Stash, Tag,
-    short_id,
+    Branch, ChangeKind, Commit, FileChange, Head, Remote, RemoteBranch, ResetMode, Stash,
+    Submodule, SubmoduleState, Tag, short_id,
 };
+use crate::settings::SettingsStore;
 use crate::ui::repository::dialogs::{
     confirm, open_create_branch_dialog, open_create_tag_dialog, open_remote_url_dialog,
     open_rename_branch_dialog, open_rename_remote_dialog,
@@ -39,6 +40,30 @@ fn copy(label: &'static str, text: String) -> PopupMenuItem {
     PopupMenuItem::new(label).on_click(move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     })
+}
+
+pub fn submodule_menu(
+    menu: PopupMenu,
+    store: &Store,
+    submodule: &Submodule,
+    cx: &App,
+) -> PopupMenu {
+    let path = submodule.path.clone();
+    let opened = store.read(cx).repository().root().join(&submodule.path);
+    let is_initialized = submodule.state != SubmoduleState::Uninitialized;
+    menu.when(is_initialized, |menu| {
+        menu.item(
+            PopupMenuItem::new("Open in a new tab").on_click(move |_, _, cx| {
+                let opened = opened.clone();
+                SettingsStore::update_profile(cx, |profile| profile.open_repository(&opened));
+            }),
+        )
+    })
+    .item(run("Update", store, move |store, cx| {
+        store.update_submodules(Some(path.clone()), cx)
+    }))
+    .separator()
+    .item(copy("Copy the path", submodule.path.clone()))
 }
 
 pub fn visibility_items(menu: PopupMenu, store: &Store, reference: &str, cx: &App) -> PopupMenu {

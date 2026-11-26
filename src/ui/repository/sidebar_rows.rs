@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use crate::git::{Branch, References, Remote, RemoteBranch, Stash, Tag};
+use crate::git::{Branch, References, Remote, RemoteBranch, Stash, Submodule, Tag};
 use crate::ui::repository::reference_drop::DraggedReference;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -10,6 +10,7 @@ pub enum Section {
     Remote,
     Stashes,
     Tags,
+    Submodules,
 }
 
 impl Section {
@@ -19,6 +20,7 @@ impl Section {
             Section::Remote => "REMOTE",
             Section::Stashes => "STASHES",
             Section::Tags => "TAGS",
+            Section::Submodules => "SUBMODULES",
         }
     }
 
@@ -28,6 +30,7 @@ impl Section {
             Section::Remote => "remote",
             Section::Stashes => "stashes",
             Section::Tags => "tags",
+            Section::Submodules => "submodules",
         }
     }
 }
@@ -38,6 +41,7 @@ pub enum SidebarReference {
     RemoteBranch(RemoteBranch),
     Stash(Stash),
     Tag(Tag),
+    Submodule(Submodule),
 }
 
 impl SidebarReference {
@@ -47,6 +51,7 @@ impl SidebarReference {
             SidebarReference::RemoteBranch(branch) => &branch.target,
             SidebarReference::Stash(stash) => &stash.id,
             SidebarReference::Tag(tag) => &tag.target,
+            SidebarReference::Submodule(submodule) => &submodule.commit,
         }
     }
 
@@ -55,7 +60,7 @@ impl SidebarReference {
             SidebarReference::Branch(branch) => (branch.name.clone(), true),
             SidebarReference::RemoteBranch(branch) => (branch.full_name(), false),
             SidebarReference::Tag(tag) => (tag.name.clone(), false),
-            SidebarReference::Stash(_) => return None,
+            SidebarReference::Stash(_) | SidebarReference::Submodule(_) => return None,
         };
         Some(DraggedReference {
             name,
@@ -68,7 +73,7 @@ impl SidebarReference {
             SidebarReference::Branch(branch) => Some(branch.reference()),
             SidebarReference::RemoteBranch(branch) => Some(branch.reference()),
             SidebarReference::Tag(tag) => Some(tag.reference()),
-            SidebarReference::Stash(_) => None,
+            SidebarReference::Stash(_) | SidebarReference::Submodule(_) => None,
         }
     }
 }
@@ -99,6 +104,7 @@ pub struct SidebarSource<'a> {
     pub references: &'a References,
     pub remotes: &'a [Remote],
     pub stashes: &'a [Stash],
+    pub submodules: &'a [Submodule],
 }
 
 pub fn build_rows(
@@ -211,6 +217,25 @@ pub fn build_rows(
             label: tag.name.clone(),
             depth: 0,
         }));
+    }
+
+    let submodules: Vec<&Submodule> = source
+        .submodules
+        .iter()
+        .filter(|submodule| matches(&submodule.path))
+        .collect();
+    let total = source.submodules.len();
+    let shown = submodules.len();
+    if total > 0 && push_section(&mut rows, Section::Submodules, shown, total, collapsed) {
+        rows.extend(
+            submodules
+                .into_iter()
+                .map(|submodule| SidebarRow::Reference {
+                    reference: SidebarReference::Submodule(submodule.clone()),
+                    label: submodule.path.clone(),
+                    depth: 0,
+                }),
+        );
     }
     rows
 }
@@ -399,6 +424,7 @@ mod tests {
             references: &references,
             remotes: &remotes,
             stashes: &[],
+            submodules: &[],
         };
         let collapsed = collapsed.iter().map(|key| key.to_string()).collect();
         describe(&build_rows(&source, filter, &collapsed))
@@ -482,6 +508,7 @@ mod tests {
             references: &references,
             remotes: &[],
             stashes: &stashes,
+            submodules: &[],
         };
         let rows = build_rows(&source, "", &HashSet::new());
 

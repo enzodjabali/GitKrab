@@ -18,6 +18,7 @@ mod repository;
 mod search;
 mod stash;
 mod status;
+mod submodule;
 mod tag;
 #[cfg(test)]
 pub mod test_support;
@@ -36,3 +37,4 @@ pub use repository::Repository;
 pub use search::SearchMatch;
 #[cfg(test)]
 pub use status::StatusReport;
+pub use submodule::{Submodule, SubmoduleState};
