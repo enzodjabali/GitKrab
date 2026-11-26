@@ -7,6 +7,12 @@ const LIGHT_THEME: &str = "Gitrsui Light";
 
 pub struct Palette {
     pub canvas: Hsla,
+    pub panel: Hsla,
+    pub panel_header: Hsla,
+    pub toolbar: Hsla,
+    pub separator: Hsla,
+    pub avatar: Hsla,
+    pub danger: Hsla,
     pub text_strong: Hsla,
     pub text_muted: Hsla,
 }
@@ -21,6 +27,12 @@ impl Palette {
     fn dark() -> Self {
         Self {
             canvas: rgb(0x1c1e23).into(),
+            panel: rgb(0x272a31).into(),
+            panel_header: rgb(0x33363f).into(),
+            toolbar: rgb(0x313641).into(),
+            separator: rgb(0x131418).into(),
+            avatar: rgb(0x1c1e23).into(),
+            danger: rgb(0xe5675c).into(),
             text_strong: rgb(0xf2f3f4).into(),
             text_muted: rgb(0x8c8f96).into(),
         }
@@ -29,6 +41,12 @@ impl Palette {
     fn light() -> Self {
         Self {
             canvas: rgb(0xffffff).into(),
+            panel: rgb(0xf6f7f9).into(),
+            panel_header: rgb(0xe7eaef).into(),
+            toolbar: rgb(0xeef0f3).into(),
+            separator: rgb(0xcfd3da).into(),
+            avatar: rgb(0x2b2f36).into(),
+            danger: rgb(0xc93c32).into(),
             text_strong: rgb(0x14171c).into(),
             text_muted: rgb(0x6b717c).into(),
         }

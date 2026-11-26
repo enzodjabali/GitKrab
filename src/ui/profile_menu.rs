@@ -1,0 +1,227 @@
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use std::cell::Cell;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    Anchor, App, AppContext, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
+    div, px,
+};
+
+use crate::settings::{Profile, ProfileId, SettingsStore};
+use crate::theme::Palette;
+use crate::ui::avatar::Avatar;
+use crate::ui::dialog::confirm_footer;
+use crate::ui::profile_form::ProfileForm;
+
+const DIALOG_WIDTH: f32 = 420.;
+
+#[derive(IntoElement)]
+pub struct ProfileMenu;
+
+impl RenderOnce for ProfileMenu {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let Some(profile) = SettingsStore::get(cx).active_profile() else {
+            return div().into_any_element();
+        };
+        Button::new("profile-menu")
+            .ghost()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Avatar::new(profile.git_email.clone()).diameter(px(26.)))
+                    .child(
+                        v_flex()
+                            .items_start()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(palette.text_strong)
+                                    .child(profile.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(profile.git_email.clone()),
+                            ),
+                    ),
+            )
+            .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, cx| {
+                let settings = SettingsStore::get(cx);
+                let active = settings.active_profile;
+                let mut menu = menu.label("Profiles");
+                for profile in &settings.profiles {
+                    let id = profile.id;
+                    menu = menu.item(
+                        PopupMenuItem::new(profile.name.clone())
+                            .checked(active == Some(id))
+                            .on_click(move |_, _, cx| switch_profile(id, cx)),
+                    );
+                }
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Add profile...")
+                            .icon(IconName::Plus)
+                            .on_click(|_, window, cx| open_profile_dialog(None, window, cx)),
+                    )
+                    .item(
+                        PopupMenuItem::new("Manage profiles...")
+                            .icon(IconName::Settings)
+                            .on_click(|_, window, cx| open_manage_profiles_dialog(window, cx)),
+                    )
+            })
+            .into_any_element()
+    }
+}
+
+fn switch_profile(id: ProfileId, cx: &mut App) {
+    SettingsStore::update(cx, |settings| settings.active_profile = Some(id));
+}
+
+pub fn open_profile_dialog(profile: Option<ProfileId>, window: &mut Window, cx: &mut App) {
+    let existing = profile.and_then(|id| {
+        SettingsStore::get(cx)
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+    });
+    let title: SharedString = if existing.is_some() {
+        "Edit profile".into()
+    } else {
+        "Add profile".into()
+    };
+    let form = cx.new(|cx| ProfileForm::new(existing.as_ref(), window, cx));
+    let needs_focus = Cell::new(true);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if needs_focus.replace(false) {
+            form.update(cx, |form, cx| form.focus(window, cx));
+        }
+        let submitted_form = form.clone();
+        dialog
+            .title(title.clone())
+            .width(px(DIALOG_WIDTH))
+            .child(form.clone())
+            .on_ok(move |_, _, cx| {
+                let draft = submitted_form.update(cx, |form, cx| form.validated_draft(cx));
+                let Some(draft) = draft else {
+                    return false;
+                };
+                SettingsStore::update(cx, |settings| match profile {
+                    Some(id) => settings.update_profile(id, &draft),
+                    None => {
+                        let id = settings.add_profile(&draft);
+                        settings.active_profile = Some(id);
+                    }
+                });
+                true
+            })
+            .footer(confirm_footer("Save"))
+    });
+}
+
+pub fn open_manage_profiles_dialog(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, |dialog, _, cx| {
+        let settings = SettingsStore::get(cx);
+        let can_delete = settings.profiles.len() > 1;
+        let rows: Vec<_> = settings
+            .profiles
+            .iter()
+            .map(|profile| profile_row(profile, can_delete, cx))
+            .collect();
+        dialog
+            .title("Profiles")
+            .width(px(DIALOG_WIDTH))
+            .child(v_flex().gap_1().children(rows))
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("close-profiles")
+                            .label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("add-profile")
+                            .primary()
+                            .label("Add profile")
+                            .on_click(|_, window, cx| open_profile_dialog(None, window, cx)),
+                    ),
+            )
+    });
+}
+
+fn profile_row(profile: &Profile, can_delete: bool, cx: &App) -> impl IntoElement + use<> {
+    let palette = Palette::of(cx);
+    let id = profile.id;
+    h_flex()
+        .gap_3()
+        .p_2()
+        .rounded_md()
+        .bg(palette.panel_header)
+        .child(Avatar::new(profile.git_email.clone()).diameter(px(30.)))
+        .child(
+            v_flex()
+                .flex_1()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .font_medium()
+                        .text_color(palette.text_strong)
+                        .child(profile.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(format!("{} <{}>", profile.git_name, profile.git_email)),
+                ),
+        )
+        .child(
+            Button::new(("edit-profile", id))
+                .ghost()
+                .small()
+                .icon(IconName::Pencil)
+                .tooltip("Edit")
+                .on_click(move |_, window, cx| open_profile_dialog(Some(id), window, cx)),
+        )
+        .when(can_delete, |row| {
+            row.child(
+                Button::new(("delete-profile", id))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Trash)
+                    .tooltip("Delete")
+                    .on_click(move |_, window, cx| confirm_profile_removal(id, window, cx)),
+            )
+        })
+}
+
+fn confirm_profile_removal(id: ProfileId, window: &mut Window, cx: &mut App) {
+    let name = SettingsStore::get(cx)
+        .profiles
+        .iter()
+        .find(|profile| profile.id == id)
+        .map(|profile| profile.name.clone())
+        .unwrap_or_default();
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        alert
+            .confirm()
+            .title("Delete profile")
+            .description(format!(
+                "Delete the profile {name}? Its tabs are forgotten, the repositories stay on disk."
+            ))
+            .ok_text("Delete")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, _, cx| {
+                SettingsStore::update(cx, |settings| settings.remove_profile(id));
+                true
+            })
+    });
+}

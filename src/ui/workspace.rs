@@ -1,13 +1,21 @@
 use gpui_kit::component::{StyledExt, TitleBar, h_flex, status_bar::StatusBar, v_flex};
-use gpui_kit::{Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div};
+use gpui_kit::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Window,
+    div, px,
+};
 
+use crate::settings::SettingsStore;
 use crate::theme::Palette;
+use crate::ui::onboarding::Onboarding;
+use crate::ui::profile_menu::ProfileMenu;
 use crate::version::VERSION;
 
 const APP_NAME: &str = "gitrsui";
+const TOOLBAR_HEIGHT: f32 = 50.;
 
 pub struct Workspace {
     title: SharedString,
+    onboarding: Option<Entity<Onboarding>>,
 }
 
 impl Workspace {
@@ -15,6 +23,16 @@ impl Workspace {
         window.set_window_title(APP_NAME);
         Self {
             title: APP_NAME.into(),
+            onboarding: None,
+        }
+    }
+
+    fn sync_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_profile = SettingsStore::get(cx).active_profile().is_some();
+        if has_profile {
+            self.onboarding = None;
+        } else if self.onboarding.is_none() {
+            self.onboarding = Some(cx.new(|cx| Onboarding::new(window, cx)));
         }
     }
 
@@ -28,6 +46,19 @@ impl Workspace {
                 .text_color(palette.text_muted)
                 .child(self.title.clone()),
         )
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        h_flex()
+            .h(px(TOOLBAR_HEIGHT))
+            .flex_shrink_0()
+            .px_3()
+            .justify_end()
+            .bg(palette.toolbar)
+            .border_b_1()
+            .border_color(palette.separator)
+            .child(ProfileMenu)
     }
 
     fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -58,11 +89,20 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_onboarding(window, cx);
+        let body = match &self.onboarding {
+            Some(onboarding) => div().flex_1().child(onboarding.clone()).into_any_element(),
+            None => v_flex()
+                .flex_1()
+                .child(self.render_toolbar(cx))
+                .child(self.render_content(cx))
+                .into_any_element(),
+        };
         v_flex()
             .size_full()
             .child(self.render_title_bar(cx))
-            .child(self.render_content(cx))
+            .child(body)
             .child(self.render_status_bar())
     }
 }
