@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod settings;
 mod theme;
 mod ui;
 mod version;
@@ -8,6 +9,7 @@ use gpui_kit::assets::AllAssets;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{App, AppContext, Bounds, WindowBounds, WindowDecorations, WindowOptions, px, size};
 
+use settings::SettingsStore;
 use ui::workspace::Workspace;
 
 const APP_ID: &str = "gitrsui";
@@ -16,6 +18,7 @@ fn main() {
     gpui_kit::application().with_assets(AllAssets).run(|cx| {
         gpui_kit::init(cx);
         theme::init(cx);
+        SettingsStore::init(cx);
         open_main_window(cx);
         cx.activate(true);
     });
