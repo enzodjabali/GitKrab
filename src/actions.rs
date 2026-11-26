@@ -32,6 +32,7 @@ actions!(
         UnstageAll,
         RefreshRepository,
         SearchCommits,
+        OpenFolder,
         ToggleSidebar,
         ToggleDetails,
         ShowShortcuts,
@@ -51,7 +52,7 @@ impl Shortcut {
     }
 }
 
-pub const SHORTCUTS: [Shortcut; 22] = [
+pub const SHORTCUTS: [Shortcut; 23] = [
     shortcut("secondary-t", "Open a new tab", || Box::new(NewTab)),
     shortcut("secondary-w", "Close the tab", || Box::new(CloseTab)),
     shortcut("ctrl-tab", "Go to the next tab", || Box::new(NextTab)),
@@ -66,6 +67,9 @@ pub const SHORTCUTS: [Shortcut; 22] = [
     }),
     shortcut("secondary-shift-n", "Start a local repository", || {
         Box::new(InitRepository)
+    }),
+    shortcut("alt-o", "Open the repository folder", || {
+        Box::new(OpenFolder)
     }),
     shortcut("secondary-,", "Open the preferences", || {
         Box::new(OpenPreferences)
@@ -177,6 +181,9 @@ fn register_repository_actions(cx: &mut App) {
     cx.on_action(|_: &SearchCommits, cx| {
         in_repository(cx, |view, window, cx| view.search_commits(window, cx));
     });
+    cx.on_action(|_: &OpenFolder, cx| {
+        in_repository(cx, |view, _, cx| view.open_folder(cx));
+    });
 }
 
 fn run_in_repository<A: Action>(command: RepositoryCommand, cx: &mut App) {
@@ -232,6 +239,8 @@ fn menus() -> Vec<Menu> {
         MenuItem::action("Open a Repo...", OpenRepository),
         MenuItem::action("Clone a Repo...", CloneRepository),
         MenuItem::action("Start a Local Repo...", InitRepository),
+        MenuItem::separator(),
+        MenuItem::action("Open the Repo Folder", OpenFolder),
     ];
     let mut help = vec![MenuItem::action("Keyboard Shortcuts", ShowShortcuts)];
     let mut menus = Vec::new();
