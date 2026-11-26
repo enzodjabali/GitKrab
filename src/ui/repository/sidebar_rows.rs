@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crate::git::{Branch, References, Remote, RemoteBranch, Stash, Tag};
+use crate::ui::repository::reference_drop::DraggedReference;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
@@ -47,6 +48,19 @@ impl SidebarReference {
             SidebarReference::Stash(stash) => &stash.id,
             SidebarReference::Tag(tag) => &tag.target,
         }
+    }
+
+    pub fn dragged(&self) -> Option<DraggedReference> {
+        let (name, is_local_branch) = match self {
+            SidebarReference::Branch(branch) => (branch.name.clone(), true),
+            SidebarReference::RemoteBranch(branch) => (branch.full_name(), false),
+            SidebarReference::Tag(tag) => (tag.name.clone(), false),
+            SidebarReference::Stash(_) => return None,
+        };
+        Some(DraggedReference {
+            name,
+            is_local_branch,
+        })
     }
 
     pub fn reference(&self) -> Option<String> {

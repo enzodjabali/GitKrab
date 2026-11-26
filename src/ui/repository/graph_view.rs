@@ -26,6 +26,7 @@ use crate::ui::repository::graph_canvas::{NodeKind, ROW_HEIGHT, RowPainter, grap
 use crate::ui::repository::menus::{
     branch_menu, commit_menu, remote_branch_menu, stash_menu, tag_menu, working_tree_menu,
 };
+use crate::ui::repository::reference_drop::{DraggedReference, with_reference_drop};
 use crate::ui::repository::store::{RepositoryStore, StoreEvent};
 
 const LABELS_WIDTH: f32 = 200.;
@@ -591,9 +592,21 @@ fn render_label(
     let activated_label = label.clone();
     let menu_store = store.clone();
     let menu_label = label.clone();
-    h_flex()
-        .id(("label", index))
-        .h(px(LABEL_HEIGHT))
+    let dragged = match label.kind {
+        RefLabelKind::Branch => Some(true),
+        RefLabelKind::RemoteBranch | RefLabelKind::Tag => Some(false),
+        RefLabelKind::DetachedHead => None,
+    }
+    .map(|is_local_branch| DraggedReference {
+        name: label.name.clone(),
+        is_local_branch,
+    });
+    let chip = h_flex().id(("label", index));
+    let chip = match dragged {
+        Some(dragged) => with_reference_drop(chip, store, dragged, palette.drop_target),
+        None => chip,
+    };
+    chip.h(px(LABEL_HEIGHT))
         .max_w(px(LABEL_MAX_WIDTH))
         .px_1p5()
         .gap_1()

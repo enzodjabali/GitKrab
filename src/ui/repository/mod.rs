@@ -12,6 +12,7 @@ mod graph_view;
 mod menus;
 mod pending_banner;
 mod rebase_dialog;
+mod reference_drop;
 mod sidebar;
 mod sidebar_rows;
 mod store;

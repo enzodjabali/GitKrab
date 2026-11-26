@@ -19,6 +19,7 @@ use crate::ui::repository::dialogs::open_add_remote_dialog;
 use crate::ui::repository::menus::{
     branch_menu, remote_branch_menu, remote_menu, stash_menu, tag_menu, visibility_items,
 };
+use crate::ui::repository::reference_drop::with_reference_drop;
 use crate::ui::repository::sidebar_rows::{
     Section, SidebarReference, SidebarRow, SidebarSource, build_rows,
 };
@@ -282,8 +283,12 @@ impl Sidebar {
         let key = reference.reference().filter(|_| !is_current);
         let is_shown = key.as_ref().is_none_or(|key| filter.shows(key));
         let menu_key = key.clone();
-        row_frame(("sidebar-reference", index), depth + 1, palette)
-            .group(ROW_GROUP)
+        let row = row_frame(("sidebar-reference", index), depth + 1, palette);
+        let row = match reference.dragged() {
+            Some(dragged) => with_reference_drop(row, &self.store, dragged, palette.drop_target),
+            None => row,
+        };
+        row.group(ROW_GROUP)
             .when(is_current, |row| {
                 row.bg(palette.current_branch)
                     .text_color(palette.text_strong)

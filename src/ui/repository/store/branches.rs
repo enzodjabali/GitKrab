@@ -84,6 +84,24 @@ impl RepositoryStore {
         self.enqueue_history_change("Rebasing", cx, move |repository| repository.rebase(&onto));
     }
 
+    pub fn merge_into(&mut self, target: String, source: String, cx: &mut Context<Self>) {
+        let is_current = self
+            .current_branch()
+            .is_some_and(|branch| branch.name == target);
+        self.enqueue_history_change("Merging", cx, move |repository| {
+            if !is_current {
+                repository.checkout(&target)?;
+            }
+            repository.merge(&source, true)
+        });
+    }
+
+    pub fn rebase_branch(&mut self, branch: String, onto: String, cx: &mut Context<Self>) {
+        self.enqueue_history_change("Rebasing", cx, move |repository| {
+            repository.rebase_branch(&branch, &onto)
+        });
+    }
+
     pub fn rebase_interactively(
         &mut self,
         base: Option<String>,
