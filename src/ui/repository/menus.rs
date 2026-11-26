@@ -1,4 +1,5 @@
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, ClipboardItem, Context, Entity, SharedString, Window};
 
 use crate::git::{
@@ -9,6 +10,7 @@ use crate::ui::repository::dialogs::{
     confirm, open_create_branch_dialog, open_create_tag_dialog, open_remote_url_dialog,
     open_rename_branch_dialog, open_rename_remote_dialog,
 };
+use crate::ui::repository::rebase_dialog::open_rebase_dialog;
 use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
 
 type Store = Entity<RepositoryStore>;
@@ -285,6 +287,11 @@ pub fn commit_menu(
     let reverted = id.clone();
     let reset_store = store.clone();
     let reset_target = id.clone();
+    let rebased = id.clone();
+    let snapshot = store.read(cx).snapshot();
+    let can_rebase = matches!(snapshot.head, Some(Head::Branch(_)))
+        && snapshot.pending.is_none()
+        && snapshot.linear_commits_from(&id).is_some();
     menu.item(run("Checkout this commit", store, move |store, cx| {
         store.checkout_commit(checked_out.clone(), cx)
     }))
@@ -306,6 +313,13 @@ pub fn commit_menu(
     .item(run("Revert commit", store, move |store, cx| {
         store.revert(reverted.clone(), cx)
     }))
+    .when(can_rebase, |menu| {
+        menu.item(open(
+            "Rebase interactively from here...",
+            store,
+            move |store, window, cx| open_rebase_dialog(store, rebased.clone(), window, cx),
+        ))
+    })
     .submenu(
         format!("Reset {current} to this commit"),
         window,
