@@ -1,3 +1,4 @@
+mod branch;
 mod changes;
 mod command;
 mod diff;
@@ -6,14 +7,18 @@ mod identity;
 mod log;
 mod model;
 mod refs;
+mod remote;
 mod repository;
+mod stash;
 mod status;
 #[cfg(test)]
 pub mod test_support;
 
-pub use error::GitResult;
+pub use branch::ResetMode;
+pub use error::{GitError, GitResult};
 pub use identity::Identity;
 pub use model::*;
+pub use remote::PullMode;
 pub use repository::Repository;
 #[cfg(test)]
 pub use status::StatusReport;

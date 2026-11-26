@@ -8,6 +8,7 @@ mod settings;
 mod theme;
 mod time;
 mod ui;
+mod undo;
 mod version;
 
 use gpui_kit::assets::AllAssets;

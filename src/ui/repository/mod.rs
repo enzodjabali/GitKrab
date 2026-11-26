@@ -1,5 +1,6 @@
 mod changes_panel;
 mod details;
+mod dialogs;
 mod diff_panel;
 mod file_list;
 mod file_rows;
@@ -8,28 +9,29 @@ mod graph_view;
 mod sidebar;
 mod sidebar_rows;
 mod store;
+mod toolbar;
 
 use std::time::Duration;
 
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{StyledExt, WindowExt, h_flex, h_resizable, resizable_panel, v_flex};
+use gpui_kit::component::{WindowExt, h_resizable, resizable_panel, v_flex};
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     div, px,
 };
 
-use crate::git::{Head, Repository, short_id};
-use crate::theme::Palette;
-use crate::ui::profile_menu::ProfileMenu;
+use crate::git::Repository;
 
 use changes_panel::ChangesPanel;
 use details::DetailsPanel;
+use dialogs::{open_force_push_dialog, open_upstream_dialog};
 use diff_panel::DiffPanel;
 use graph_view::GraphView;
 use sidebar::Sidebar;
 use store::{RepositoryStore, Selection, StoreEvent};
+pub use toolbar::TOOLBAR_HEIGHT;
+use toolbar::render_toolbar;
 
-pub const TOOLBAR_HEIGHT: f32 = 50.;
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
 const SIDEBAR_WIDTH: f32 = 250.;
 const SIDEBAR_MIN_WIDTH: f32 = 170.;
@@ -113,43 +115,17 @@ impl RepositoryView {
             StoreEvent::Failed(message) => {
                 window.push_notification(Notification::error(message.clone()), cx);
             }
+            StoreEvent::Succeeded(message) => {
+                window.push_notification(Notification::success(message.clone()), cx);
+            }
+            StoreEvent::UpstreamNeeded(branch) => {
+                open_upstream_dialog(self.store.clone(), branch.clone(), window, cx);
+            }
+            StoreEvent::PushRejected(target) => {
+                open_force_push_dialog(self.store.clone(), target.clone(), window, cx);
+            }
             StoreEvent::Revealed | StoreEvent::Committed => {}
         }
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::of(cx);
-        let store = self.store.read(cx);
-        let branch = match &store.snapshot().head {
-            Some(Head::Branch(name)) | Some(Head::Unborn(name)) => name.clone(),
-            Some(Head::Detached(id)) => short_id(id).to_string(),
-            None => String::new(),
-        };
-        let caption = |label: &'static str, value: String| {
-            v_flex()
-                .child(div().text_xs().text_color(palette.text_muted).child(label))
-                .child(
-                    div()
-                        .font_semibold()
-                        .text_color(palette.text_strong)
-                        .child(value),
-                )
-        };
-        h_flex()
-            .h(px(TOOLBAR_HEIGHT))
-            .flex_shrink_0()
-            .px_3()
-            .justify_between()
-            .bg(palette.toolbar)
-            .border_b_1()
-            .border_color(palette.separator)
-            .child(
-                h_flex()
-                    .gap_6()
-                    .child(caption("repository", store.repository().name()))
-                    .child(caption("branch", branch)),
-            )
-            .child(ProfileMenu)
     }
 }
 
@@ -182,7 +158,7 @@ impl Render for RepositoryView {
             );
         v_flex()
             .size_full()
-            .child(self.render_toolbar(cx))
+            .child(render_toolbar(&self.store, cx))
             .child(div().flex_1().overflow_hidden().child(panels))
     }
 }

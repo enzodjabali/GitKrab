@@ -1,0 +1,244 @@
+use super::error::GitResult;
+use super::model::RemoteBranch;
+use super::repository::Repository;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+
+impl ResetMode {
+    fn flag(&self) -> &'static str {
+        match self {
+            ResetMode::Soft => "--soft",
+            ResetMode::Mixed => "--mixed",
+            ResetMode::Hard => "--hard",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ResetMode::Soft => "Soft",
+            ResetMode::Mixed => "Mixed",
+            ResetMode::Hard => "Hard",
+        }
+    }
+}
+
+impl Repository {
+    pub fn resolve(&self, revision: &str) -> GitResult<String> {
+        let id = self
+            .git()
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{revision}^{{commit}}"))
+            .text()?;
+        Ok(id.trim().to_string())
+    }
+
+    pub fn head_id(&self) -> Option<String> {
+        self.resolve("HEAD").ok()
+    }
+
+    pub fn checkout(&self, reference: &str) -> GitResult<()> {
+        self.git()
+            .args(["checkout", "--quiet", reference, "--"])
+            .run()
+    }
+
+    pub fn checkout_detached(&self, commit: &str) -> GitResult<()> {
+        self.git()
+            .args(["checkout", "--quiet", "--detach", commit, "--"])
+            .run()
+    }
+
+    pub fn checkout_remote_branch(&self, branch: &RemoteBranch) -> GitResult<()> {
+        let local_exists = self
+            .git()
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{}", branch.name))
+            .run()
+            .is_ok();
+        if local_exists {
+            return self.checkout(&branch.name);
+        }
+        self.git()
+            .args(["checkout", "--quiet", "-b", &branch.name, "--track"])
+            .arg(branch.full_name())
+            .run()
+    }
+
+    pub fn create_branch(&self, name: &str, start_point: &str, checkout: bool) -> GitResult<()> {
+        if checkout {
+            self.git()
+                .args(["checkout", "--quiet", "-b", name, start_point, "--"])
+                .run()
+        } else {
+            self.git().args(["branch", "--", name, start_point]).run()
+        }
+    }
+
+    pub fn rename_branch(&self, old_name: &str, new_name: &str) -> GitResult<()> {
+        self.git()
+            .args(["branch", "--move", "--", old_name, new_name])
+            .run()
+    }
+
+    pub fn delete_branch(&self, name: &str, force: bool) -> GitResult<()> {
+        let flag = if force { "-D" } else { "-d" };
+        self.git().args(["branch", flag, "--", name]).run()
+    }
+
+    pub fn set_upstream(&self, branch: &str, upstream: &str) -> GitResult<()> {
+        self.git()
+            .arg("branch")
+            .arg(format!("--set-upstream-to={upstream}"))
+            .arg(branch)
+            .run()
+    }
+
+    pub fn merge(&self, reference: &str, fast_forward: bool) -> GitResult<()> {
+        let strategy = if fast_forward { "--ff" } else { "--no-ff" };
+        self.git()
+            .args(["merge", "--no-edit", strategy, reference])
+            .run()
+    }
+
+    pub fn rebase(&self, onto: &str) -> GitResult<()> {
+        self.git().args(["rebase", onto]).run()
+    }
+
+    pub fn cherry_pick(&self, commit: &str) -> GitResult<()> {
+        self.git().args(["cherry-pick", commit]).run()
+    }
+
+    pub fn revert(&self, commit: &str) -> GitResult<()> {
+        self.git().args(["revert", "--no-edit", commit]).run()
+    }
+
+    pub fn reset(&self, commit: &str, mode: ResetMode) -> GitResult<()> {
+        self.git()
+            .args(["reset", "--quiet", mode.flag(), commit, "--"])
+            .run()
+    }
+
+    pub fn undo_last_commit(&self) -> GitResult<()> {
+        if self.resolve("HEAD~1").is_ok() {
+            self.reset("HEAD~1", ResetMode::Soft)
+        } else {
+            self.git().args(["update-ref", "-d", "HEAD"]).run()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::Head;
+    use crate::git::test_support::TestRepository;
+
+    fn head(test: &TestRepository) -> Head {
+        test.repository.status().unwrap().head
+    }
+
+    fn branch_names(test: &TestRepository) -> Vec<String> {
+        let remotes = test.repository.remotes().unwrap();
+        let references = test.repository.references(&remotes).unwrap();
+        references
+            .branches
+            .into_iter()
+            .map(|branch| branch.name)
+            .collect()
+    }
+
+    #[test]
+    fn creates_checks_out_renames_and_deletes_branches() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.commit_file("a.txt", "b\n", "Second");
+
+        test.repository
+            .create_branch("feature/one", "HEAD", true)
+            .unwrap();
+        assert_eq!(head(&test), Head::Branch("feature/one".to_string()));
+
+        test.repository.create_branch("old", &first, false).unwrap();
+        assert_eq!(head(&test), Head::Branch("feature/one".to_string()));
+        assert_eq!(test.repository.resolve("old").unwrap(), first);
+
+        test.repository.rename_branch("old", "older").unwrap();
+        test.repository.checkout("main").unwrap();
+        test.repository.delete_branch("older", true).unwrap();
+        assert_eq!(branch_names(&test), vec!["feature/one", "main"]);
+
+        test.repository.checkout_detached(&first).unwrap();
+        assert_eq!(head(&test), Head::Detached(first));
+    }
+
+    #[test]
+    fn merges_with_and_without_fast_forward() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        let tip = test.commit_file("b.txt", "b\n", "Feature");
+        test.repository.checkout("main").unwrap();
+
+        test.repository.merge("feature", true).unwrap();
+        assert_eq!(test.repository.head_id(), Some(tip.clone()));
+
+        test.repository.reset("HEAD~1", ResetMode::Hard).unwrap();
+        test.repository.merge("feature", false).unwrap();
+        assert_ne!(test.repository.head_id(), Some(tip));
+        assert_eq!(
+            test.git(&["rev-list", "--count", "--merges", "HEAD"])
+                .trim(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn rebases_cherry_picks_and_reverts() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        let picked = test.commit_file("b.txt", "b\n", "Feature");
+        test.repository.checkout("main").unwrap();
+        test.commit_file("c.txt", "c\n", "Main work");
+
+        test.repository.cherry_pick(&picked).unwrap();
+        assert_eq!(test.read("b.txt"), "b\n");
+
+        test.repository.revert("HEAD").unwrap();
+        assert!(!test.repository.root().join("b.txt").exists());
+
+        test.repository.checkout("feature").unwrap();
+        test.repository.rebase("main").unwrap();
+        assert_eq!(
+            test.git(&["merge-base", "feature", "main"]).trim(),
+            test.repository.resolve("main").unwrap()
+        );
+    }
+
+    #[test]
+    fn resets_and_undoes_the_last_commit() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.commit_file("a.txt", "b\n", "Second");
+
+        test.repository.undo_last_commit().unwrap();
+        assert_eq!(test.repository.head_id(), Some(first.clone()));
+        assert_eq!(test.repository.status().unwrap().status.staged.len(), 1);
+
+        test.repository.reset(&first, ResetMode::Hard).unwrap();
+        assert_eq!(test.read("a.txt"), "a\n");
+
+        test.repository.undo_last_commit().unwrap();
+        assert_eq!(test.repository.head_id(), None);
+        assert_eq!(test.repository.status().unwrap().status.staged.len(), 1);
+    }
+}

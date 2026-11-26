@@ -3,7 +3,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::{
-    App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    App, ClickEvent, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
     StatefulInteractiveElement, Styled, Window, px,
 };
 
@@ -14,9 +14,9 @@ const SEGMENT_HEIGHT: f32 = 24.;
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 struct Segment {
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
+    id: SharedString,
+    icon: Option<IconName>,
+    label: SharedString,
     selected: bool,
     on_click: ClickHandler,
 }
@@ -40,8 +40,25 @@ impl SegmentedControl {
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.segments.push(Segment {
-            id,
-            icon,
+            id: id.into(),
+            icon: Some(icon),
+            label: label.into(),
+            selected,
+            on_click: Rc::new(on_click),
+        });
+        self
+    }
+
+    pub fn segment_named(
+        mut self,
+        label: String,
+        selected: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let label: SharedString = label.into();
+        self.segments.push(Segment {
+            id: label.clone(),
+            icon: None,
             label,
             selected,
             on_click: Rc::new(on_click),
@@ -76,7 +93,7 @@ impl RenderOnce for SegmentedControl {
                     .text_color(color)
                     .cursor_pointer()
                     .hover(|segment| segment.text_color(palette.text_strong))
-                    .child(Icon::new(segment.icon).xsmall())
+                    .children(segment.icon.map(|icon| Icon::new(icon).xsmall()))
                     .child(segment.label)
                     .on_click(move |event, window, cx| on_click(event, window, cx))
             }))
