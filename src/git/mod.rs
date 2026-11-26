@@ -1,4 +1,5 @@
 mod command;
+mod diff;
 mod error;
 mod identity;
 mod log;

@@ -1,5 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Local, TimeZone};
+
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
 const DAY: i64 = 24 * HOUR;
@@ -12,6 +14,23 @@ pub fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0)
+}
+
+pub fn local_date_time(timestamp: i64) -> String {
+    format_date_time(&Local, timestamp)
+}
+
+fn format_date_time<Zone: TimeZone>(zone: &Zone, timestamp: i64) -> String
+where
+    Zone::Offset: std::fmt::Display,
+{
+    match DateTime::from_timestamp(timestamp, 0) {
+        Some(moment) => moment
+            .with_timezone(zone)
+            .format("%-d %b %Y, %H:%M")
+            .to_string(),
+        None => String::new(),
+    }
 }
 
 pub fn relative_time(now: i64, timestamp: i64) -> String {
@@ -42,6 +61,17 @@ pub fn relative_time(now: i64, timestamp: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_dates_in_the_given_time_zone() {
+        let paris_summer = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+
+        assert_eq!(
+            format_date_time(&paris_summer, 1_785_139_680),
+            "27 Jul 2026, 10:08"
+        );
+        assert_eq!(format_date_time(&chrono::Utc, 0), "1 Jan 1970, 00:00");
+    }
 
     #[test]
     fn describes_how_long_ago_something_happened() {
