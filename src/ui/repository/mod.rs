@@ -7,6 +7,7 @@ mod file_rows;
 mod graph_canvas;
 mod graph_view;
 mod menus;
+mod pending_banner;
 mod sidebar;
 mod sidebar_rows;
 mod store;
@@ -28,6 +29,7 @@ use details::DetailsPanel;
 use dialogs::{open_force_push_dialog, open_upstream_dialog};
 use diff_panel::DiffPanel;
 use graph_view::GraphView;
+use pending_banner::render_pending_banner;
 use sidebar::Sidebar;
 use store::{RepositoryStore, Selection, StoreEvent};
 pub use toolbar::TOOLBAR_HEIGHT;
@@ -160,6 +162,7 @@ impl Render for RepositoryView {
         v_flex()
             .size_full()
             .child(render_toolbar(&self.store, cx))
+            .children(render_pending_banner(&self.store, cx))
             .child(div().flex_1().overflow_hidden().child(panels))
     }
 }

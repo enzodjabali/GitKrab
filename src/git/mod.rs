@@ -1,6 +1,7 @@
 mod branch;
 mod changes;
 mod command;
+mod conflict;
 mod diff;
 mod error;
 mod identity;
@@ -16,6 +17,7 @@ mod tag;
 pub mod test_support;
 
 pub use branch::ResetMode;
+pub use conflict::{ConflictSide, PendingOperation};
 pub use error::{GitError, GitResult};
 pub use identity::Identity;
 pub use model::*;
