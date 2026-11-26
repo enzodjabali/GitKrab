@@ -20,14 +20,6 @@ impl Commit {
     pub fn is_merge(&self) -> bool {
         self.parents.len() > 1
     }
-
-    pub fn message(&self) -> String {
-        if self.body.is_empty() {
-            self.summary.clone()
-        } else {
-            format!("{}\n\n{}", self.summary, self.body)
-        }
-    }
 }
 
 pub fn short_id(id: &str) -> &str {
