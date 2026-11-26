@@ -94,6 +94,11 @@ impl RepositoryView {
         command.run(&self.store, window, cx);
     }
 
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.store
+            .update(cx, |store, cx| store.refresh_when_idle(cx));
+    }
+
     pub fn search_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.close_diff(cx));
         self.graph
@@ -105,15 +110,19 @@ impl RepositoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let root = store.read(cx).repository().root().to_path_buf();
         let store = store.downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let mut last_fetch = Instant::now();
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
-                let Ok((window_is_active, fetch_interval)) = cx.update(|window, cx| {
+                let Ok((is_visible, fetch_interval)) = cx.update(|window, cx| {
                     let minutes = SettingsStore::preferences(cx).auto_fetch_minutes;
                     let interval = Duration::from_secs(u64::from(minutes) * SECONDS_PER_MINUTE);
-                    (window.is_window_active(), interval)
+                    let shown = SettingsStore::active_profile(cx)
+                        .and_then(|profile| profile.active_repository.as_deref());
+                    let is_visible = window.is_window_active() && shown == Some(root.as_path());
+                    (is_visible, interval)
                 }) else {
                     break;
                 };
@@ -125,7 +134,7 @@ impl RepositoryView {
                 let updated = store.update(cx, |store, cx| {
                     if fetch_is_due {
                         store.fetch_in_background(cx);
-                    } else if window_is_active {
+                    } else if is_visible {
                         store.refresh_when_idle(cx);
                     }
                 });
