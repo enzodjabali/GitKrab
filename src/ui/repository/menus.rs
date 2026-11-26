@@ -86,6 +86,19 @@ pub fn file_view_items(
     } else {
         menu
     };
+    let is_on_disk = !matches!(source, DiffSource::Commit(_)) && change.kind != ChangeKind::Deleted;
+    let menu = if is_on_disk {
+        let opened = change.path.clone();
+        let revealed = change.path.clone();
+        menu.item(run("Open the file", store, move |store, cx| {
+            cx.open_with_system(&store.repository().root().join(&opened));
+        }))
+        .item(run("Show in the file manager", store, move |store, cx| {
+            cx.reveal_path(&store.repository().root().join(&revealed));
+        }))
+    } else {
+        menu
+    };
     menu.item(copy("Copy the path", change.path.clone()))
 }
 

@@ -99,6 +99,10 @@ impl RepositoryView {
             .update(cx, |store, cx| store.refresh_when_idle(cx));
     }
 
+    pub fn open_folder(&mut self, cx: &mut Context<Self>) {
+        cx.open_with_system(self.store.read(cx).repository().root());
+    }
+
     pub fn search_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.close_diff(cx));
         self.graph
