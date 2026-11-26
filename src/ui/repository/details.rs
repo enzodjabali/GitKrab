@@ -2,14 +2,16 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::git::{ChangeKind, Commit, FileChange, short_id};
@@ -22,10 +24,17 @@ use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection};
 use crate::ui::segmented::SegmentedControl;
 
 const MESSAGE_MAX_HEIGHT: f32 = 220.;
+const EDITOR_HEIGHT: f32 = 96.;
 
 struct ListedFile {
     row: FileRow,
     source: DiffSource,
+}
+
+struct MessageEditor {
+    commit: String,
+    summary: Entity<InputState>,
+    description: Entity<TextareaState>,
 }
 
 pub struct DetailsPanel {
@@ -33,6 +42,7 @@ pub struct DetailsPanel {
     mode: FileListMode,
     collapsed: HashSet<String>,
     files: Vec<ListedFile>,
+    editor: Option<MessageEditor>,
     scroll_handle: UniformListScrollHandle,
     _subscription: Subscription,
 }
@@ -45,6 +55,7 @@ impl DetailsPanel {
             mode: FileListMode::default(),
             collapsed: HashSet::new(),
             files: Vec::new(),
+            editor: None,
             scroll_handle: UniformListScrollHandle::new(),
             _subscription: subscription,
         };
@@ -68,16 +79,139 @@ impl DetailsPanel {
                     list(changes, DiffSource::Commit(id.clone()));
                 }
             }
-            Selection::WorkingTree => {
-                let status = &store.snapshot().status;
-                list(&status.conflicted, DiffSource::Unstaged);
-                list(&status.unstaged, DiffSource::Unstaged);
-                list(&status.staged, DiffSource::Staged);
-            }
-            Selection::Nothing => {}
+            Selection::WorkingTree | Selection::Nothing => {}
         }
         self.files = files;
+        let selected = store.selected_commit().map(|commit| commit.id.as_str());
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| Some(editor.commit.as_str()) != selected)
+        {
+            self.editor = None;
+        }
         cx.notify();
+    }
+
+    fn start_editing(&mut self, commit: &Commit, window: &mut Window, cx: &mut Context<Self>) {
+        let summary = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Summary")
+                .default_value(commit.summary.clone())
+        });
+        let description = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Description")
+                .default_value(commit.body.clone())
+        });
+        summary.focus_handle(cx).focus(window, cx);
+        self.editor = Some(MessageEditor {
+            commit: commit.id.clone(),
+            summary,
+            description,
+        });
+        cx.notify();
+    }
+
+    fn cancel_editing(&mut self, cx: &mut Context<Self>) {
+        self.editor = None;
+        cx.notify();
+    }
+
+    fn update_message(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let summary = editor.summary.read(cx).value().trim().to_string();
+        let description = editor.description.read(cx).value().trim().to_string();
+        if summary.is_empty() {
+            return;
+        }
+        let message = if description.is_empty() {
+            summary
+        } else {
+            format!("{summary}\n\n{description}")
+        };
+        self.editor = None;
+        self.store
+            .update(cx, |store, cx| store.update_message(message, cx));
+    }
+
+    fn render_message(&self, commit: &Commit, cx: &Context<Self>) -> AnyElement {
+        let palette = Palette::of(cx);
+        if let Some(editor) = &self.editor {
+            return v_flex()
+                .m_2()
+                .gap_2()
+                .child(Input::new(&editor.summary))
+                .child(Textarea::new(&editor.description).h(px(EDITOR_HEIGHT)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel-message")
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|panel, _, _, cx| panel.cancel_editing(cx))),
+                        )
+                        .child(
+                            Button::new("update-message")
+                                .small()
+                                .primary()
+                                .label("Update message")
+                                .on_click(cx.listener(|panel, _, _, cx| panel.update_message(cx))),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let is_head = self.store.read(cx).snapshot().head_id.as_deref() == Some(&commit.id);
+        let edited = commit.clone();
+        div()
+            .m_2()
+            .rounded_md()
+            .bg(palette.raised)
+            .child(
+                v_flex()
+                    .max_h(px(MESSAGE_MAX_HEIGHT))
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .font_semibold()
+                                    .text_color(palette.text_strong)
+                                    .child(commit.summary.clone()),
+                            )
+                            .when(is_head, |row| {
+                                row.child(
+                                    Button::new("edit-message")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Pencil)
+                                        .tooltip("Edit the message")
+                                        .on_click(cx.listener(move |panel, _, window, cx| {
+                                            panel.start_editing(&edited, window, cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(!commit.body.is_empty(), |message| {
+                        message.child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.text)
+                                .child(commit.body.clone()),
+                        )
+                    })
+                    .overflow_y_scrollbar(),
+            )
+            .into_any_element()
     }
 
     fn set_mode(&mut self, mode: FileListMode, cx: &mut Context<Self>) {
@@ -190,29 +324,7 @@ impl DetailsPanel {
                         cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
                     }),
             )
-            .child(
-                div().m_2().rounded_md().bg(palette.raised).child(
-                    v_flex()
-                        .max_h(px(MESSAGE_MAX_HEIGHT))
-                        .p_3()
-                        .gap_2()
-                        .child(
-                            div()
-                                .font_semibold()
-                                .text_color(palette.text_strong)
-                                .child(commit.summary.clone()),
-                        )
-                        .when(!commit.body.is_empty(), |message| {
-                            message.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.text)
-                                    .child(commit.body.clone()),
-                            )
-                        })
-                        .overflow_y_scrollbar(),
-                ),
-            )
+            .child(self.render_message(commit, cx))
             .child(
                 h_flex()
                     .px_3()
@@ -374,9 +486,8 @@ impl Render for DetailsPanel {
         let commit = store.selected_commit().cloned();
         let loading = commit.is_some() && store.selected_changes().is_none();
         let title: Option<SharedString> = match store.selection() {
-            Selection::WorkingTree => Some("Working directory".into()),
-            Selection::Nothing => Some("Nothing selected".into()),
             Selection::Commit(_) => None,
+            _ => Some("Nothing selected".into()),
         };
 
         v_flex()
