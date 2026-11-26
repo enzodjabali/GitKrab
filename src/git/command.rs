@@ -1,0 +1,163 @@
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use super::error::{GitError, GitResult};
+
+const GIT_PROGRAM: &str = "git";
+const BASE_ARGUMENTS: [&str; 6] = [
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "color.ui=never",
+    "-c",
+    "log.showSignature=false",
+];
+
+pub struct GitCommand {
+    directory: Option<PathBuf>,
+    arguments: Vec<OsString>,
+    environment: Vec<(String, String)>,
+    input: Option<Vec<u8>>,
+    accepted_exit_codes: Vec<i32>,
+}
+
+impl GitCommand {
+    pub fn new() -> Self {
+        Self {
+            directory: None,
+            arguments: Vec::new(),
+            environment: Vec::new(),
+            input: None,
+            accepted_exit_codes: vec![0],
+        }
+    }
+
+    pub fn directory(mut self, directory: &Path) -> Self {
+        self.directory = Some(directory.to_path_buf());
+        self
+    }
+
+    pub fn arg(mut self, argument: impl AsRef<OsStr>) -> Self {
+        self.arguments.push(argument.as_ref().to_os_string());
+        self
+    }
+
+    pub fn args<I, S>(mut self, arguments: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        for argument in arguments {
+            self.arguments.push(argument.as_ref().to_os_string());
+        }
+        self
+    }
+
+    pub fn env(mut self, key: &str, value: &str) -> Self {
+        self.environment.push((key.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.input = Some(input.into());
+        self
+    }
+
+    pub fn accept_exit_code(mut self, code: i32) -> Self {
+        self.accepted_exit_codes.push(code);
+        self
+    }
+
+    pub fn run(self) -> GitResult<()> {
+        self.output().map(|_| ())
+    }
+
+    pub fn text(self) -> GitResult<String> {
+        self.output()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub fn output(self) -> GitResult<Vec<u8>> {
+        let description = self.describe();
+        let mut command = self.build();
+        let mut child = command.spawn().map_err(|error| match error.kind() {
+            ErrorKind::NotFound => GitError::GitNotFound,
+            _ => GitError::Io(error.to_string()),
+        })?;
+
+        let writer = self.input.and_then(|input| {
+            child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&input);
+                })
+            })
+        });
+
+        let output = child.wait_with_output()?;
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+
+        let code = output.status.code().unwrap_or(-1);
+        if self.accepted_exit_codes.contains(&code) {
+            return Ok(output.stdout);
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Err(GitError::CommandFailed {
+            command: description,
+            message: if stderr.is_empty() { stdout } else { stderr },
+        })
+    }
+
+    fn build(&self) -> Command {
+        let mut command = Command::new(GIT_PROGRAM);
+        command.args(BASE_ARGUMENTS).args(&self.arguments);
+        if let Some(directory) = &self.directory {
+            command.current_dir(directory);
+        }
+        command
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true")
+            .envs(self.environment.iter().map(|(key, value)| (key, value)))
+            .stdin(if self.input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        hide_console_window(&mut command);
+        command
+    }
+
+    fn describe(&self) -> String {
+        let arguments: Vec<String> = self
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        format!("{GIT_PROGRAM} {}", arguments.join(" "))
+    }
+}
+
+impl Default for GitCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+fn hide_console_window(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_command: &mut Command) {}

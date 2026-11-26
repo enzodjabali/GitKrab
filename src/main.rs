@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
+mod git;
 mod settings;
 mod theme;
 mod ui;
@@ -19,6 +21,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::init(cx);
         SettingsStore::init(cx);
+        actions::init(cx);
         open_main_window(cx);
         cx.activate(true);
     });

@@ -1,38 +1,92 @@
-use gpui_kit::component::{StyledExt, TitleBar, h_flex, status_bar::StatusBar, v_flex};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{TitleBar, h_flex, status_bar::StatusBar, v_flex};
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Window,
-    div, px,
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
+    Styled, Window, div, px,
 };
 
-use crate::settings::SettingsStore;
+use crate::git::Repository;
+use crate::settings::{ProfileId, SettingsStore};
 use crate::theme::Palette;
 use crate::ui::onboarding::Onboarding;
 use crate::ui::profile_menu::ProfileMenu;
+use crate::ui::repository_view::{RepositoryView, TOOLBAR_HEIGHT};
+use crate::ui::start_page::StartPage;
+use crate::ui::tab_bar::{TabBar, repository_label};
 use crate::version::VERSION;
 
 const APP_NAME: &str = "gitrsui";
-const TOOLBAR_HEIGHT: f32 = 50.;
+
+enum OpenedRepository {
+    Ready(Entity<RepositoryView>),
+    Failed(SharedString),
+}
 
 pub struct Workspace {
-    title: SharedString,
     onboarding: Option<Entity<Onboarding>>,
+    profile: Option<ProfileId>,
+    repositories: HashMap<PathBuf, OpenedRepository>,
+    title: SharedString,
 }
 
 impl Workspace {
     pub fn new(window: &mut Window, _cx: &mut Context<Self>) -> Self {
         window.set_window_title(APP_NAME);
         Self {
-            title: APP_NAME.into(),
             onboarding: None,
+            profile: None,
+            repositories: HashMap::new(),
+            title: APP_NAME.into(),
         }
     }
 
     fn sync_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_profile = SettingsStore::get(cx).active_profile().is_some();
+        let has_profile = SettingsStore::active_profile(cx).is_some();
         if has_profile {
             self.onboarding = None;
         } else if self.onboarding.is_none() {
             self.onboarding = Some(cx.new(|cx| Onboarding::new(window, cx)));
+        }
+    }
+
+    fn sync_repositories(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = SettingsStore::active_profile(cx) else {
+            self.repositories.clear();
+            self.profile = None;
+            return;
+        };
+        if self.profile != Some(profile.id) {
+            self.repositories.clear();
+            self.profile = Some(profile.id);
+        }
+        let open: Vec<PathBuf> = profile.repositories().into_iter().cloned().collect();
+        let active = profile.active_repository.clone();
+        let identity = profile.identity();
+        self.repositories.retain(|path, _| open.contains(path));
+
+        let title: SharedString = match &active {
+            Some(path) => format!("{} - {APP_NAME}", repository_label(path)).into(),
+            None => APP_NAME.into(),
+        };
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+
+        if let Some(path) = active
+            && !self.repositories.contains_key(&path)
+        {
+            let opened = match Repository::open(&path) {
+                Ok(repository) => {
+                    let repository = repository.with_identity(Some(identity));
+                    OpenedRepository::Ready(cx.new(|_| RepositoryView::new(repository)))
+                }
+                Err(error) => OpenedRepository::Failed(error.to_string().into()),
+            };
+            self.repositories.insert(path, opened);
         }
     }
 
@@ -48,39 +102,74 @@ impl Workspace {
         )
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::of(cx);
-        h_flex()
-            .h(px(TOOLBAR_HEIGHT))
-            .flex_shrink_0()
-            .px_3()
-            .justify_end()
-            .bg(palette.toolbar)
-            .border_b_1()
-            .border_color(palette.separator)
-            .child(ProfileMenu)
-    }
-
-    fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_start_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = Palette::of(cx);
         v_flex()
-            .flex_1()
+            .size_full()
+            .child(
+                h_flex()
+                    .h(px(TOOLBAR_HEIGHT))
+                    .flex_shrink_0()
+                    .px_3()
+                    .justify_end()
+                    .bg(palette.toolbar)
+                    .border_b_1()
+                    .border_color(palette.separator)
+                    .child(ProfileMenu),
+            )
+            .child(div().flex_1().overflow_hidden().child(StartPage))
+            .into_any_element()
+    }
+
+    fn render_failure(
+        &self,
+        path: &Path,
+        message: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = Palette::of(cx);
+        let closed = path.to_path_buf();
+        v_flex()
+            .size_full()
             .items_center()
             .justify_center()
-            .gap_2()
+            .gap_3()
             .bg(palette.canvas)
             .child(
                 div()
-                    .text_2xl()
-                    .font_semibold()
                     .text_color(palette.text_strong)
-                    .child(APP_NAME),
+                    .child("This repository cannot be opened"),
             )
             .child(
                 div()
+                    .text_sm()
                     .text_color(palette.text_muted)
-                    .child("A Git client built with Rust and GPUI"),
+                    .child(message.clone()),
             )
+            .child(
+                Button::new("close-missing-repository")
+                    .label("Close the tab")
+                    .on_click(move |_, _, cx| {
+                        let closed = closed.clone();
+                        SettingsStore::update_profile(cx, |profile| {
+                            profile.close_repository(&closed)
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active =
+            SettingsStore::active_profile(cx).and_then(|profile| profile.active_repository.clone());
+        let Some(path) = active else {
+            return self.render_start_page(cx);
+        };
+        match self.repositories.get(&path) {
+            Some(OpenedRepository::Ready(view)) => view.clone().into_any_element(),
+            Some(OpenedRepository::Failed(message)) => self.render_failure(&path, message, cx),
+            None => div().into_any_element(),
+        }
     }
 
     fn render_status_bar(&self) -> impl IntoElement {
@@ -91,12 +180,19 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_onboarding(window, cx);
+        self.sync_repositories(window, cx);
         let body = match &self.onboarding {
             Some(onboarding) => div().flex_1().child(onboarding.clone()).into_any_element(),
             None => v_flex()
                 .flex_1()
-                .child(self.render_toolbar(cx))
-                .child(self.render_content(cx))
+                .overflow_hidden()
+                .child(TabBar)
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(self.render_content(cx)),
+                )
                 .into_any_element(),
         };
         v_flex()
