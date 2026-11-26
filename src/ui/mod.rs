@@ -6,6 +6,7 @@ pub mod profile_form;
 pub mod profile_menu;
 pub mod repository;
 pub mod repository_dialogs;
+pub mod segmented;
 pub mod start_page;
 pub mod tab_bar;
 pub mod workspace;

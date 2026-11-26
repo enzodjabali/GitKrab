@@ -1,3 +1,7 @@
+mod details;
+mod diff_panel;
+mod file_list;
+mod file_rows;
 mod graph_canvas;
 mod graph_view;
 mod sidebar;
@@ -17,6 +21,8 @@ use crate::git::{Head, Repository, short_id};
 use crate::theme::Palette;
 use crate::ui::profile_menu::ProfileMenu;
 
+use details::DetailsPanel;
+use diff_panel::DiffPanel;
 use graph_view::GraphView;
 use sidebar::Sidebar;
 use store::{RepositoryStore, StoreEvent};
@@ -26,11 +32,16 @@ const POLL_INTERVAL: Duration = Duration::from_secs(4);
 const SIDEBAR_WIDTH: f32 = 250.;
 const SIDEBAR_MIN_WIDTH: f32 = 170.;
 const SIDEBAR_MAX_WIDTH: f32 = 520.;
+const DETAILS_WIDTH: f32 = 380.;
+const DETAILS_MIN_WIDTH: f32 = 280.;
+const DETAILS_MAX_WIDTH: f32 = 720.;
 
 pub struct RepositoryView {
     store: Entity<RepositoryStore>,
     graph: Entity<GraphView>,
     sidebar: Entity<Sidebar>,
+    details: Entity<DetailsPanel>,
+    diff: Entity<DiffPanel>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -39,6 +50,8 @@ impl RepositoryView {
         let store = cx.new(|cx| RepositoryStore::new(repository, cx));
         let graph = cx.new(|cx| GraphView::new(store.clone(), cx));
         let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
+        let details = cx.new(|cx| DetailsPanel::new(store.clone(), cx));
+        let diff = cx.new(|cx| DiffPanel::new(store.clone(), cx));
         Self::poll_for_changes(&store, window, cx);
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
@@ -53,6 +66,8 @@ impl RepositoryView {
             store,
             graph,
             sidebar,
+            details,
+            diff,
             _subscriptions: subscriptions,
         }
     }
@@ -135,17 +150,28 @@ impl RepositoryView {
 
 impl Render for RepositoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().size_full().child(self.render_toolbar(cx)).child(
-            div().flex_1().overflow_hidden().child(
-                h_resizable("repository-panels")
-                    .child(
-                        resizable_panel()
-                            .size(px(SIDEBAR_WIDTH))
-                            .size_range(px(SIDEBAR_MIN_WIDTH)..px(SIDEBAR_MAX_WIDTH))
-                            .child(self.sidebar.clone()),
-                    )
-                    .child(resizable_panel().child(self.graph.clone())),
-            ),
-        )
+        let center = if self.store.read(cx).opened_diff().is_some() {
+            self.diff.clone().into_any_element()
+        } else {
+            self.graph.clone().into_any_element()
+        };
+        let panels = h_resizable("repository-panels")
+            .child(
+                resizable_panel()
+                    .size(px(SIDEBAR_WIDTH))
+                    .size_range(px(SIDEBAR_MIN_WIDTH)..px(SIDEBAR_MAX_WIDTH))
+                    .child(self.sidebar.clone()),
+            )
+            .child(resizable_panel().child(center))
+            .child(
+                resizable_panel()
+                    .size(px(DETAILS_WIDTH))
+                    .size_range(px(DETAILS_MIN_WIDTH)..px(DETAILS_MAX_WIDTH))
+                    .child(self.details.clone()),
+            );
+        v_flex()
+            .size_full()
+            .child(self.render_toolbar(cx))
+            .child(div().flex_1().overflow_hidden().child(panels))
     }
 }
