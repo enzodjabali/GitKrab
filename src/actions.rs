@@ -1,7 +1,12 @@
-use gpui_kit::{Action, App, KeyBinding, Window, actions};
+use gpui_kit::base::Root;
+use gpui_kit::component::{GlobalState, WindowExt};
+use gpui_kit::{Action, App, KeyBinding, Keystroke, Menu, MenuItem, Window, actions};
 
 use crate::settings::SettingsStore;
+use crate::ui::app_dialogs::{open_about_dialog, open_preferences_dialog, open_shortcuts_dialog};
+use crate::ui::repository::RepositoryCommand;
 use crate::ui::repository_dialogs::{browse_for_repository, open_clone_dialog, open_init_dialog};
+use crate::ui::workspace::Workspace;
 
 actions!(
     gitrsui,
@@ -12,26 +17,114 @@ actions!(
         PreviousTab,
         OpenRepository,
         CloneRepository,
-        InitRepository
+        InitRepository,
+        OpenPreferences,
+        Quit,
+        UndoLast,
+        RedoLast,
+        FetchAll,
+        PullChanges,
+        PushChanges,
+        CreateBranch,
+        StashChanges,
+        PopStash,
+        StageAll,
+        UnstageAll,
+        RefreshRepository,
+        ToggleSidebar,
+        ToggleDetails,
+        ShowShortcuts,
+        ShowAbout
     ]
 );
 
+pub struct Shortcut {
+    pub keys: &'static str,
+    pub description: &'static str,
+    action: fn() -> Box<dyn Action>,
+}
+
+impl Shortcut {
+    pub fn keystroke(&self, cx: &App) -> Option<Keystroke> {
+        Keystroke::parse_with_os(self.keys, cx.platform_info().os).ok()
+    }
+}
+
+pub const SHORTCUTS: [Shortcut; 21] = [
+    shortcut("secondary-t", "Open a new tab", || Box::new(NewTab)),
+    shortcut("secondary-w", "Close the tab", || Box::new(CloseTab)),
+    shortcut("ctrl-tab", "Go to the next tab", || Box::new(NextTab)),
+    shortcut("ctrl-shift-tab", "Go to the previous tab", || {
+        Box::new(PreviousTab)
+    }),
+    shortcut("secondary-o", "Open a repository", || {
+        Box::new(OpenRepository)
+    }),
+    shortcut("secondary-shift-o", "Clone a repository", || {
+        Box::new(CloneRepository)
+    }),
+    shortcut("secondary-shift-n", "Start a local repository", || {
+        Box::new(InitRepository)
+    }),
+    shortcut("secondary-,", "Open the preferences", || {
+        Box::new(OpenPreferences)
+    }),
+    shortcut("secondary-q", "Quit", || Box::new(Quit)),
+    shortcut("secondary-z", "Undo", || Box::new(UndoLast)),
+    shortcut("secondary-y", "Redo", || Box::new(RedoLast)),
+    shortcut("secondary-l", "Fetch every remote", || Box::new(FetchAll)),
+    shortcut("secondary-shift-l", "Pull", || Box::new(PullChanges)),
+    shortcut("secondary-shift-p", "Push", || Box::new(PushChanges)),
+    shortcut("secondary-b", "Create a branch", || Box::new(CreateBranch)),
+    shortcut("secondary-shift-s", "Stage every change", || {
+        Box::new(StageAll)
+    }),
+    shortcut("secondary-shift-u", "Unstage every change", || {
+        Box::new(UnstageAll)
+    }),
+    shortcut("f5", "Refresh the repository", || {
+        Box::new(RefreshRepository)
+    }),
+    shortcut("secondary-j", "Show or hide the left panel", || {
+        Box::new(ToggleSidebar)
+    }),
+    shortcut("secondary-k", "Show or hide the right panel", || {
+        Box::new(ToggleDetails)
+    }),
+    shortcut("f1", "Show the keyboard shortcuts", || {
+        Box::new(ShowShortcuts)
+    }),
+];
+
+const fn shortcut(
+    keys: &'static str,
+    description: &'static str,
+    action: fn() -> Box<dyn Action>,
+) -> Shortcut {
+    Shortcut {
+        keys,
+        description,
+        action,
+    }
+}
+
 pub fn init(cx: &mut App) {
-    let shortcuts: [(&str, Box<dyn Action>); 7] = [
-        ("secondary-t", Box::new(NewTab)),
-        ("secondary-w", Box::new(CloseTab)),
-        ("ctrl-tab", Box::new(NextTab)),
-        ("ctrl-shift-tab", Box::new(PreviousTab)),
-        ("secondary-o", Box::new(OpenRepository)),
-        ("secondary-shift-o", Box::new(CloneRepository)),
-        ("secondary-shift-n", Box::new(InitRepository)),
-    ];
-    let bindings: Vec<KeyBinding> = shortcuts
-        .into_iter()
-        .filter_map(|(keys, action)| KeyBinding::load(keys, action, None, false, None, cx).ok())
+    let bindings: Vec<KeyBinding> = SHORTCUTS
+        .iter()
+        .filter_map(|shortcut| {
+            KeyBinding::load(shortcut.keys, (shortcut.action)(), None, false, None, cx).ok()
+        })
         .collect();
     cx.bind_keys(bindings);
+    register_workspace_actions(cx);
+    register_repository_actions(cx);
 
+    let owned_menus = menus().into_iter().map(Menu::owned).collect();
+    GlobalState::global_mut(cx).set_app_menus(owned_menus);
+    cx.set_menus(menus());
+}
+
+fn register_workspace_actions(cx: &mut App) {
     cx.on_action(|_: &NewTab, cx| {
         SettingsStore::update_profile(cx, |profile| profile.active_repository = None);
     });
@@ -51,9 +144,56 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenRepository, cx| in_active_window(cx, browse_for_repository));
     cx.on_action(|_: &CloneRepository, cx| in_active_window(cx, open_clone_dialog));
     cx.on_action(|_: &InitRepository, cx| in_active_window(cx, open_init_dialog));
+    cx.on_action(|_: &OpenPreferences, cx| in_active_window(cx, open_preferences_dialog));
+    cx.on_action(|_: &ShowShortcuts, cx| in_active_window(cx, open_shortcuts_dialog));
+    cx.on_action(|_: &ShowAbout, cx| in_active_window(cx, open_about_dialog));
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &ToggleSidebar, cx| {
+        SettingsStore::update_preferences(cx, |preferences| {
+            preferences.show_sidebar = !preferences.show_sidebar;
+        });
+    });
+    cx.on_action(|_: &ToggleDetails, cx| {
+        SettingsStore::update_preferences(cx, |preferences| {
+            preferences.show_details = !preferences.show_details;
+        });
+    });
 }
 
-fn in_active_window(cx: &mut App, action: fn(&mut Window, &mut App)) {
+fn register_repository_actions(cx: &mut App) {
+    run_in_repository::<UndoLast>(RepositoryCommand::Undo, cx);
+    run_in_repository::<RedoLast>(RepositoryCommand::Redo, cx);
+    run_in_repository::<FetchAll>(RepositoryCommand::Fetch, cx);
+    run_in_repository::<PullChanges>(RepositoryCommand::Pull, cx);
+    run_in_repository::<PushChanges>(RepositoryCommand::Push, cx);
+    run_in_repository::<CreateBranch>(RepositoryCommand::CreateBranch, cx);
+    run_in_repository::<StashChanges>(RepositoryCommand::Stash, cx);
+    run_in_repository::<PopStash>(RepositoryCommand::PopStash, cx);
+    run_in_repository::<StageAll>(RepositoryCommand::StageAll, cx);
+    run_in_repository::<UnstageAll>(RepositoryCommand::UnstageAll, cx);
+    run_in_repository::<RefreshRepository>(RepositoryCommand::Refresh, cx);
+}
+
+fn run_in_repository<A: Action>(command: RepositoryCommand, cx: &mut App) {
+    cx.on_action(move |_: &A, cx| {
+        in_active_window(cx, move |window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            let workspace = Root::read(window, cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>();
+            if let Ok(workspace) = workspace {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.run_in_repository(command, window, cx);
+                });
+            }
+        });
+    });
+}
+
+fn in_active_window(cx: &mut App, action: impl FnOnce(&mut Window, &mut App) + 'static) {
     if SettingsStore::active_profile(cx).is_none() {
         return;
     }
@@ -62,4 +202,62 @@ fn in_active_window(cx: &mut App, action: fn(&mut Window, &mut App)) {
             window.update(cx, |_, window, cx| action(window, cx)).ok();
         }
     });
+}
+
+fn menus() -> Vec<Menu> {
+    let application = [
+        MenuItem::action("About gitrsui", ShowAbout),
+        MenuItem::separator(),
+        MenuItem::action("Preferences...", OpenPreferences),
+        MenuItem::separator(),
+        MenuItem::action("Quit", Quit),
+    ];
+    let mut file = vec![
+        MenuItem::action("New Tab", NewTab),
+        MenuItem::action("Close Tab", CloseTab),
+        MenuItem::separator(),
+        MenuItem::action("Open a Repo...", OpenRepository),
+        MenuItem::action("Clone a Repo...", CloneRepository),
+        MenuItem::action("Start a Local Repo...", InitRepository),
+    ];
+    let mut help = vec![MenuItem::action("Keyboard Shortcuts", ShowShortcuts)];
+    let mut menus = Vec::new();
+    if cfg!(target_os = "macos") {
+        menus.push(Menu::new("gitrsui").items(application));
+    } else {
+        file.extend([
+            MenuItem::separator(),
+            MenuItem::action("Preferences...", OpenPreferences),
+            MenuItem::separator(),
+            MenuItem::action("Quit", Quit),
+        ]);
+        help.push(MenuItem::action("About gitrsui", ShowAbout));
+    }
+    menus.extend([
+        Menu::new("File").items(file),
+        Menu::new("Edit").items([
+            MenuItem::action("Undo", UndoLast),
+            MenuItem::action("Redo", RedoLast),
+        ]),
+        Menu::new("Repository").items([
+            MenuItem::action("Fetch All", FetchAll),
+            MenuItem::action("Pull", PullChanges),
+            MenuItem::action("Push", PushChanges),
+            MenuItem::separator(),
+            MenuItem::action("Create a Branch...", CreateBranch),
+            MenuItem::action("Stash", StashChanges),
+            MenuItem::action("Pop the Latest Stash", PopStash),
+            MenuItem::separator(),
+            MenuItem::action("Stage All Changes", StageAll),
+            MenuItem::action("Unstage All Changes", UnstageAll),
+            MenuItem::separator(),
+            MenuItem::action("Refresh", RefreshRepository),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Toggle the Left Panel", ToggleSidebar),
+            MenuItem::action("Toggle the Right Panel", ToggleDetails),
+        ]),
+        Menu::new("Help").items(help),
+    ]);
+    menus
 }

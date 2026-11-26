@@ -300,6 +300,24 @@ impl RepositoryStore {
         });
     }
 
+    pub fn fetch_in_background(&mut self, cx: &mut Context<Self>) {
+        if self.activity.is_some() || self.snapshot.remotes.is_empty() {
+            return;
+        }
+        self.enqueue_operation(
+            Operation {
+                label: "Fetching",
+                work: Box::new(|repository| {
+                    repository.fetch_all()?;
+                    Ok(Effect::Nothing)
+                }),
+                on_success: Box::new(|_, _| {}),
+                on_failure: Some(Box::new(|_, _, _| {})),
+            },
+            cx,
+        );
+    }
+
     pub fn pull(&mut self, mode: PullMode, cx: &mut Context<Self>) {
         self.enqueue_announced(
             "Pulling",

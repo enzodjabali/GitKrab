@@ -1,3 +1,4 @@
+pub mod app_dialogs;
 pub mod avatar;
 pub mod dialog;
 pub mod folder_browser;

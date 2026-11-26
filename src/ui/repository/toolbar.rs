@@ -7,13 +7,13 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Anchor, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::git::{Head, PullMode, short_id};
 use crate::theme::Palette;
 use crate::ui::profile_menu::ProfileMenu;
-use crate::ui::repository::dialogs::open_create_branch_dialog;
+use crate::ui::repository::commands::RepositoryCommand;
 use crate::ui::repository::store::RepositoryStore;
 
 pub const TOOLBAR_HEIGHT: f32 = 50.;
@@ -28,12 +28,18 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
         Some(Head::Detached(id)) => short_id(id).to_string(),
         None => String::new(),
     };
-    let has_remote = !snapshot.remotes.is_empty();
-    let has_changes = !snapshot.status.is_clean();
-    let has_stash = !snapshot.stashes.is_empty();
-    let has_commits = snapshot.head_id.is_some();
     let undo_tip = tip("Undo", state.undo_label());
     let redo_tip = tip("Redo", state.redo_label());
+    let tool = |id, label, icon, tooltip: SharedString, command: RepositoryCommand| {
+        Tool {
+            id,
+            label,
+            icon,
+            tooltip,
+            command,
+        }
+        .render(store, state, &palette)
+    };
 
     h_flex()
         .h(px(TOOLBAR_HEIGHT))
@@ -64,20 +70,14 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
                     "Undo",
                     IconName::Undo2,
                     undo_tip,
-                    state.can_undo(),
-                    &palette,
-                    store,
-                    |store, _, cx| store.update(cx, |store, cx| store.undo(cx)),
+                    RepositoryCommand::Undo,
                 ))
                 .child(tool(
                     "redo",
                     "Redo",
                     IconName::Redo2,
                     redo_tip,
-                    state.can_redo(),
-                    &palette,
-                    store,
-                    |store, _, cx| store.update(cx, |store, cx| store.redo(cx)),
+                    RepositoryCommand::Redo,
                 ))
                 .child(div().w_3())
                 .child(tool(
@@ -85,14 +85,7 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
                     "Pull",
                     IconName::ArrowDownToLine,
                     "Pull (fast-forward if possible)".into(),
-                    has_remote,
-                    &palette,
-                    store,
-                    |store, _, cx| {
-                        store.update(cx, |store, cx| {
-                            store.pull(PullMode::FastForwardIfPossible, cx)
-                        })
-                    },
+                    RepositoryCommand::Pull,
                 ))
                 .child(pull_menu(store))
                 .child(tool(
@@ -100,10 +93,7 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
                     "Push",
                     IconName::ArrowUpFromLine,
                     "Push".into(),
-                    has_remote,
-                    &palette,
-                    store,
-                    |store, _, cx| store.update(cx, |store, cx| store.push(cx)),
+                    RepositoryCommand::Push,
                 ))
                 .child(div().w_3())
                 .child(tool(
@@ -111,12 +101,7 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
                     "Branch",
                     IconName::GitBranchPlus,
                     "Create a branch here".into(),
-                    has_commits,
-                    &palette,
-                    store,
-                    |store, window, cx| {
-                        open_create_branch_dialog(store.clone(), "HEAD".to_string(), window, cx)
-                    },
+                    RepositoryCommand::CreateBranch,
                 ))
                 .child(div().w_3())
                 .child(tool(
@@ -124,22 +109,14 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
                     "Stash",
                     IconName::ArchiveRestore,
                     "Stash every change".into(),
-                    has_changes && has_commits,
-                    &palette,
-                    store,
-                    |store, _, cx| store.update(cx, |store, cx| store.stash(cx)),
+                    RepositoryCommand::Stash,
                 ))
                 .child(tool(
                     "pop",
                     "Pop",
                     IconName::PackageOpen,
                     "Apply the latest stash and drop it".into(),
-                    has_stash,
-                    &palette,
-                    store,
-                    |store, _, cx| {
-                        store.update(cx, |store, cx| store.pop_stash("stash@{0}".to_string(), cx))
-                    },
+                    RepositoryCommand::PopStash,
                 )),
         )
         .child(
@@ -241,36 +218,44 @@ fn pull_menu(store: &Entity<RepositoryStore>) -> impl IntoElement {
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn tool(
+struct Tool {
     id: &'static str,
     label: &'static str,
     icon: IconName,
     tooltip: SharedString,
-    enabled: bool,
-    palette: &Palette,
-    store: &Entity<RepositoryStore>,
-    on_click: fn(&Entity<RepositoryStore>, &mut Window, &mut App),
-) -> impl IntoElement {
-    let store = store.clone();
-    let hover = palette.raised;
-    let strong = palette.text_strong;
-    v_flex()
-        .id(id)
-        .w(px(TOOL_WIDTH))
-        .py_1()
-        .gap_0p5()
-        .items_center()
-        .rounded_md()
-        .text_xs()
-        .text_color(palette.text_muted)
-        .child(label)
-        .child(Icon::new(icon).size_5())
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-        .when(enabled, |tool| {
-            tool.cursor_pointer()
-                .hover(move |tool| tool.bg(hover).text_color(strong))
-                .on_click(move |_, window, cx| on_click(&store, window, cx))
-        })
-        .when(!enabled, |tool| tool.opacity(0.35))
+    command: RepositoryCommand,
+}
+
+impl Tool {
+    fn render(
+        self,
+        store: &Entity<RepositoryStore>,
+        state: &RepositoryStore,
+        palette: &Palette,
+    ) -> impl IntoElement + use<> {
+        let store = store.clone();
+        let command = self.command;
+        let enabled = command.is_available(state);
+        let tooltip = self.tooltip;
+        let hover = palette.raised;
+        let strong = palette.text_strong;
+        v_flex()
+            .id(self.id)
+            .w(px(TOOL_WIDTH))
+            .py_1()
+            .gap_0p5()
+            .items_center()
+            .rounded_md()
+            .text_xs()
+            .text_color(palette.text_muted)
+            .child(self.label)
+            .child(Icon::new(self.icon).size_5())
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .when(enabled, |tool| {
+                tool.cursor_pointer()
+                    .hover(move |tool| tool.bg(hover).text_color(strong))
+                    .on_click(move |_, window, cx| command.run(&store, window, cx))
+            })
+            .when(!enabled, |tool| tool.opacity(0.35))
+    }
 }

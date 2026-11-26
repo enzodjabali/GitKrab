@@ -1,6 +1,8 @@
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Global, Hsla, Rgba, rgb};
 
+use crate::settings::Appearance;
+
 const THEME_FILE: &str = include_str!("../assets/themes/gitrsui.json");
 const DARK_THEME: &str = "Gitrsui Dark";
 const LIGHT_THEME: &str = "Gitrsui Light";
@@ -134,15 +136,15 @@ pub fn init(cx: &mut App) {
             theme.light_theme = light;
         }
     });
-    set_mode(ThemeMode::Dark, cx);
+    set_appearance(Appearance::Dark, cx);
 }
 
-pub fn set_mode(mode: ThemeMode, cx: &mut App) {
-    Theme::change(mode, None, cx);
-    let palette = if mode.is_dark() {
-        Palette::dark()
-    } else {
-        Palette::light()
+pub fn set_appearance(appearance: Appearance, cx: &mut App) {
+    let (mode, palette) = match appearance {
+        Appearance::Dark => (ThemeMode::Dark, Palette::dark()),
+        Appearance::Light => (ThemeMode::Light, Palette::light()),
     };
+    Theme::change(mode, None, cx);
     cx.set_global(palette);
+    cx.refresh_windows();
 }

@@ -17,6 +17,35 @@ pub type ProfileId = u64;
 pub struct Settings {
     pub profiles: Vec<Profile>,
     pub active_profile: Option<ProfileId>,
+    pub preferences: Preferences,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub appearance: Appearance,
+    pub auto_fetch_minutes: u32,
+    pub show_sidebar: bool,
+    pub show_details: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            appearance: Appearance::default(),
+            auto_fetch_minutes: 5,
+            show_sidebar: true,
+            show_details: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -408,6 +437,14 @@ impl SettingsStore {
         Self::get(cx).active_profile()
     }
 
+    pub fn preferences(cx: &App) -> &Preferences {
+        &Self::get(cx).preferences
+    }
+
+    pub fn update_preferences(cx: &mut App, change: impl FnOnce(&mut Preferences)) {
+        Self::update(cx, |settings| change(&mut settings.preferences));
+    }
+
     pub fn update_profile(cx: &mut App, change: impl FnOnce(&mut Profile)) {
         Self::update(cx, |settings| {
             if let Some(profile) = settings.active_profile_mut() {
@@ -642,6 +679,15 @@ mod tests {
 
         assert_eq!(profile.recent_repositories.len(), RECENT_REPOSITORIES_LIMIT);
         assert_eq!(profile.recent_repositories[0], path("repo19"));
+    }
+
+    #[test]
+    fn reads_settings_written_before_preferences_existed() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"profiles":[],"active_profile":null}"#).unwrap();
+
+        assert_eq!(settings.preferences, Preferences::default());
+        assert_eq!(settings.preferences.auto_fetch_minutes, 5);
     }
 
     #[test]
