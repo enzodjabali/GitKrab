@@ -18,7 +18,7 @@ use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
 use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
 use crate::ui::repository::graph_canvas::{NodeKind, ROW_HEIGHT, RowPainter, graph_width};
-use crate::ui::repository::store::RepositoryStore;
+use crate::ui::repository::store::{RepositoryStore, StoreEvent};
 
 const LABELS_WIDTH: f32 = 200.;
 const LABEL_HEIGHT: f32 = 20.;
@@ -33,17 +33,28 @@ pub struct GraphView {
     store: Entity<RepositoryStore>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl GraphView {
     pub fn new(store: Entity<RepositoryStore>, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&store, |_, _, cx| cx.notify());
+        let subscriptions = vec![
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.subscribe(&store, |view, store, event: &StoreEvent, cx| {
+                if matches!(event, StoreEvent::Revealed)
+                    && let Some(index) = store.read(cx).selected_index()
+                {
+                    view.scroll_handle
+                        .scroll_to_item(index, ScrollStrategy::Center);
+                    cx.notify();
+                }
+            }),
+        ];
         Self {
             store,
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 

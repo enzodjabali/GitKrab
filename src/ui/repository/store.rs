@@ -15,6 +15,7 @@ pub enum Selection {
 
 pub enum StoreEvent {
     Failed(SharedString),
+    Revealed,
 }
 
 pub struct RepositoryStore {
@@ -103,6 +104,13 @@ impl RepositoryStore {
         if self.selection != selection {
             self.selection = selection;
             cx.notify();
+        }
+    }
+
+    pub fn reveal(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.snapshot.row_index(id).is_some() {
+            self.select(Selection::Commit(id.to_string()), cx);
+            cx.emit(StoreEvent::Revealed);
         }
     }
 
