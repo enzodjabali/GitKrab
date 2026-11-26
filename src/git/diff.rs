@@ -75,13 +75,6 @@ impl Repository {
             .text()
     }
 
-    pub fn file_at(&self, revision: &str, path: &str) -> GitResult<Vec<u8>> {
-        self.git()
-            .arg("show")
-            .arg(format!("{revision}:{path}"))
-            .output()
-    }
-
     fn comparison_base(&self, commit: &Commit) -> GitResult<String> {
         match commit.parents.first() {
             Some(parent) => Ok(parent.clone()),
@@ -256,17 +249,5 @@ mod tests {
         assert!(unstaged_patch.contains("+unstaged"));
         assert!(untracked_patch.contains("+fresh"));
         assert!(untracked_patch.contains("new file.txt"));
-    }
-
-    #[test]
-    fn reads_a_file_at_a_revision() {
-        let test = TestRepository::new();
-        test.commit_file("file.txt", "first\n", "First");
-        test.commit_file("file.txt", "second\n", "Second");
-
-        let content = test.repository.file_at("HEAD~1", "file.txt").unwrap();
-
-        assert_eq!(content, b"first\n");
-        assert_eq!(test.read("file.txt"), "second\n");
     }
 }

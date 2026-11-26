@@ -21,17 +21,6 @@ impl Repository {
             .text()?;
         Ok(parse_log(&output))
     }
-
-    pub fn file_log(&self, path: &str, limit: usize) -> GitResult<Vec<Commit>> {
-        let output = self
-            .git()
-            .args(["log", "--follow", LOG_FORMAT])
-            .arg(format!("--max-count={limit}"))
-            .arg("--")
-            .arg(path)
-            .text()?;
-        Ok(parse_log(&output))
-    }
 }
 
 pub fn parse_log(output: &str) -> Vec<Commit> {
@@ -41,7 +30,7 @@ pub fn parse_log(output: &str) -> Vec<Commit> {
         .collect()
 }
 
-fn parse_commit(record: &str) -> Option<Commit> {
+pub fn parse_commit(record: &str) -> Option<Commit> {
     let mut fields = record.splitn(10, FIELD_SEPARATOR);
     let id = fields.next().filter(|id| !id.is_empty())?.to_string();
     let parents = fields

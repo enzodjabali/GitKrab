@@ -1,0 +1,148 @@
+use super::error::GitResult;
+use super::log::parse_commit;
+use super::model::{ChangeKind, Commit, FileChange};
+use super::repository::Repository;
+
+const FIELD_SEPARATOR: char = '\u{1f}';
+const RECORD_SEPARATOR: char = '\u{1e}';
+const HISTORY_FORMAT: &str =
+    "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%s%x1f%b%x1f";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRevision {
+    pub commit: Commit,
+    pub change: FileChange,
+}
+
+impl Repository {
+    pub fn file_history(
+        &self,
+        revisions: &[String],
+        path: &str,
+        limit: usize,
+    ) -> GitResult<Vec<FileRevision>> {
+        let output = self
+            .git()
+            .args(["log", "--follow", "--name-status", HISTORY_FORMAT])
+            .arg(format!("--max-count={limit}"))
+            .args(revisions)
+            .arg("--")
+            .arg(path)
+            .text()?;
+        Ok(parse_file_history(&output, path))
+    }
+}
+
+fn parse_file_history(output: &str, path: &str) -> Vec<FileRevision> {
+    let mut current_path = path.to_string();
+    output
+        .split(RECORD_SEPARATOR)
+        .filter_map(|record| {
+            let (commit, status) = record.rsplit_once(FIELD_SEPARATOR)?;
+            let commit = parse_commit(commit)?;
+            let change = parse_status(status).unwrap_or_else(|| FileChange {
+                path: current_path.clone(),
+                old_path: None,
+                kind: ChangeKind::Modified,
+            });
+            current_path = change.old_path.clone().unwrap_or(change.path.clone());
+            Some(FileRevision { commit, change })
+        })
+        .collect()
+}
+
+fn parse_status(status: &str) -> Option<FileChange> {
+    let line = status.lines().find(|line| !line.trim().is_empty())?;
+    let mut fields = line.split('\t');
+    let kind = ChangeKind::from_status_letter(fields.next()?.chars().next()?)?;
+    let first_path = fields.next()?.to_string();
+    Some(match fields.next() {
+        Some(new_path) => FileChange {
+            path: new_path.to_string(),
+            old_path: Some(first_path),
+            kind,
+        },
+        None => FileChange {
+            path: first_path,
+            old_path: None,
+            kind,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::test_support::TestRepository;
+
+    #[test]
+    fn lists_the_commits_that_changed_a_file() {
+        let test = TestRepository::new();
+        let created = test.commit_file("notes.txt", "one\n", "Start the notes");
+        test.commit_file("other.txt", "x\n", "Add another file");
+        let edited = test.commit_file(
+            "notes.txt",
+            "one\ntwo\n",
+            "Extend the notes\n\nWith a body.",
+        );
+
+        let history = test.repository.file_history(&[], "notes.txt", 50).unwrap();
+
+        let ids: Vec<&str> = history
+            .iter()
+            .map(|revision| revision.commit.id.as_str())
+            .collect();
+        assert_eq!(ids, vec![edited.as_str(), created.as_str()]);
+        assert_eq!(history[0].commit.summary, "Extend the notes");
+        assert_eq!(history[0].commit.body, "With a body.");
+        assert_eq!(history[0].change.kind, ChangeKind::Modified);
+        assert_eq!(history[1].change.kind, ChangeKind::Added);
+        assert_eq!(history[1].change.path, "notes.txt");
+    }
+
+    #[test]
+    fn follows_a_file_across_a_rename() {
+        let test = TestRepository::new();
+        test.commit_file("old.txt", "one\ntwo\nthree\n", "Add the file");
+        test.git(&["mv", "old.txt", "new.txt"]);
+        test.git(&["commit", "--quiet", "-m", "Rename the file"]);
+        test.commit_file("new.txt", "one\ntwo\nthree\nfour\n", "Extend the file");
+
+        let history = test.repository.file_history(&[], "new.txt", 50).unwrap();
+
+        let summary: Vec<(&str, ChangeKind, &str)> = history
+            .iter()
+            .map(|revision| {
+                (
+                    revision.commit.summary.as_str(),
+                    revision.change.kind,
+                    revision.change.path.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Extend the file", ChangeKind::Modified, "new.txt"),
+                ("Rename the file", ChangeKind::Renamed, "new.txt"),
+                ("Add the file", ChangeKind::Added, "old.txt"),
+            ]
+        );
+        assert_eq!(history[1].change.old_path.as_deref(), Some("old.txt"));
+    }
+
+    #[test]
+    fn stops_at_the_requested_revision_and_limit() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "1\n", "First");
+        test.commit_file("a.txt", "2\n", "Second");
+        test.commit_file("a.txt", "3\n", "Third");
+
+        let from_first = test.repository.file_history(&[first], "a.txt", 50).unwrap();
+        let limited = test.repository.file_history(&[], "a.txt", 2).unwrap();
+
+        assert_eq!(from_first.len(), 1);
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].commit.summary, "Third");
+    }
+}

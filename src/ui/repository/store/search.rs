@@ -130,6 +130,41 @@ impl RepositoryStore {
             return;
         };
         self.search.current = Some(index);
+        self.load_and_reveal(found, cx);
+        cx.notify();
+    }
+
+    pub fn reveal_commit(&mut self, id: String, cx: &mut Context<Self>) {
+        self.close_diff(cx);
+        if self.snapshot.row_index(&id).is_some() {
+            self.reveal(&id, cx);
+            return;
+        }
+        let repository = self.repository.clone();
+        let revisions = self.snapshot.revisions();
+        cx.spawn(async move |store, cx| {
+            let query = id.clone();
+            let found = cx
+                .background_spawn(async move { repository.search_commits(&revisions, &query) })
+                .await;
+            store
+                .update(cx, |store, cx| {
+                    let found = found
+                        .ok()
+                        .and_then(|matches| matches.into_iter().find(|found| found.id == id));
+                    match found {
+                        Some(found) => store.load_and_reveal(found, cx),
+                        None => cx.emit(StoreEvent::Failed(
+                            "This commit is not part of the graph".into(),
+                        )),
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn load_and_reveal(&mut self, found: SearchMatch, cx: &mut Context<Self>) {
         if self.snapshot.row_index(&found.id).is_some() {
             self.reveal(&found.id, cx);
         } else {
@@ -137,6 +172,5 @@ impl RepositoryStore {
             self.reveal_after_refresh = Some(found.id);
             self.refresh(cx);
         }
-        cx.notify();
     }
 }
