@@ -1,11 +1,13 @@
 mod graph_canvas;
 mod graph_view;
+mod sidebar;
+mod sidebar_rows;
 mod store;
 
 use std::time::Duration;
 
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{StyledExt, WindowExt, h_flex, h_resizable, resizable_panel, v_flex};
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     div, px,
@@ -16,14 +18,19 @@ use crate::theme::Palette;
 use crate::ui::profile_menu::ProfileMenu;
 
 use graph_view::GraphView;
+use sidebar::Sidebar;
 use store::{RepositoryStore, StoreEvent};
 
 pub const TOOLBAR_HEIGHT: f32 = 50.;
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
+const SIDEBAR_WIDTH: f32 = 250.;
+const SIDEBAR_MIN_WIDTH: f32 = 170.;
+const SIDEBAR_MAX_WIDTH: f32 = 520.;
 
 pub struct RepositoryView {
     store: Entity<RepositoryStore>,
     graph: Entity<GraphView>,
+    sidebar: Entity<Sidebar>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -31,6 +38,7 @@ impl RepositoryView {
     pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|cx| RepositoryStore::new(repository, cx));
         let graph = cx.new(|cx| GraphView::new(store.clone(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
         Self::poll_for_changes(&store, window, cx);
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
@@ -44,6 +52,7 @@ impl RepositoryView {
         Self {
             store,
             graph,
+            sidebar,
             _subscriptions: subscriptions,
         }
     }
@@ -84,6 +93,7 @@ impl RepositoryView {
             StoreEvent::Failed(message) => {
                 window.push_notification(Notification::error(message.clone()), cx);
             }
+            StoreEvent::Revealed => {}
         }
     }
 
@@ -125,9 +135,17 @@ impl RepositoryView {
 
 impl Render for RepositoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .child(self.render_toolbar(cx))
-            .child(div().flex_1().overflow_hidden().child(self.graph.clone()))
+        v_flex().size_full().child(self.render_toolbar(cx)).child(
+            div().flex_1().overflow_hidden().child(
+                h_resizable("repository-panels")
+                    .child(
+                        resizable_panel()
+                            .size(px(SIDEBAR_WIDTH))
+                            .size_range(px(SIDEBAR_MIN_WIDTH)..px(SIDEBAR_MAX_WIDTH))
+                            .child(self.sidebar.clone()),
+                    )
+                    .child(resizable_panel().child(self.graph.clone())),
+            ),
+        )
     }
 }

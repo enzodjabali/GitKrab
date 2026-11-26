@@ -1,0 +1,324 @@
+use std::collections::HashSet;
+use std::ops::Range;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
+};
+
+use crate::theme::Palette;
+use crate::ui::repository::sidebar_rows::{
+    Section, SidebarReference, SidebarRow, SidebarSource, build_rows,
+};
+use crate::ui::repository::store::{RepositoryStore, Selection};
+
+const ROW_HEIGHT: f32 = 26.;
+const INDENT: f32 = 14.;
+
+pub struct Sidebar {
+    store: Entity<RepositoryStore>,
+    filter: Entity<InputState>,
+    collapsed: HashSet<String>,
+    rows: Vec<SidebarRow>,
+    scroll_handle: UniformListScrollHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Sidebar {
+    pub fn new(
+        store: Entity<RepositoryStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches and tags"));
+        let subscriptions = vec![
+            cx.observe(&store, |sidebar, _, cx| sidebar.rebuild(cx)),
+            cx.subscribe(&filter, |sidebar, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    sidebar.rebuild(cx);
+                }
+            }),
+        ];
+        let mut sidebar = Self {
+            store,
+            filter,
+            collapsed: HashSet::new(),
+            rows: Vec::new(),
+            scroll_handle: UniformListScrollHandle::new(),
+            _subscriptions: subscriptions,
+        };
+        sidebar.rebuild(cx);
+        sidebar
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let filter = self.filter.read(cx).value();
+        let snapshot = self.store.read(cx).snapshot();
+        let source = SidebarSource {
+            references: &snapshot.references,
+            remotes: &snapshot.remotes,
+            stashes: &snapshot.stashes,
+        };
+        self.rows = build_rows(&source, &filter, &self.collapsed);
+        cx.notify();
+    }
+
+    fn toggle(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(key) {
+            self.collapsed.insert(key.to_string());
+        }
+        self.rebuild(cx);
+    }
+
+    fn reveal(&mut self, reference: &SidebarReference, cx: &mut Context<Self>) {
+        let target = reference.target().to_string();
+        self.store.update(cx, |store, cx| store.reveal(&target, cx));
+    }
+
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let palette = Palette::of(cx);
+        let selected = match self.store.read(cx).selection() {
+            Selection::Commit(id) => Some(id.clone()),
+            _ => None,
+        };
+        range
+            .filter_map(|index| {
+                let row = self.rows.get(index)?;
+                Some(match row {
+                    SidebarRow::Section {
+                        section,
+                        shown,
+                        total,
+                        expanded,
+                    } => self.render_section(*section, *shown, *total, *expanded, &palette, cx),
+                    SidebarRow::Group {
+                        key,
+                        label,
+                        depth,
+                        expanded,
+                        is_remote,
+                    } => self.render_group(
+                        index, key, label, *depth, *expanded, *is_remote, &palette, cx,
+                    ),
+                    SidebarRow::Reference {
+                        reference,
+                        label,
+                        depth,
+                    } => {
+                        let is_selected = selected.as_deref() == Some(reference.target());
+                        self.render_reference(
+                            index,
+                            reference,
+                            label,
+                            *depth,
+                            is_selected,
+                            &palette,
+                            cx,
+                        )
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn render_section(
+        &self,
+        section: Section,
+        shown: usize,
+        total: usize,
+        expanded: bool,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let icon = match section {
+            Section::Local => IconName::Laptop,
+            Section::Remote => IconName::Cloud,
+            Section::Stashes => IconName::Archive,
+            Section::Tags => IconName::Tag,
+        };
+        h_flex()
+            .id(section.key())
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px_2()
+            .gap_2()
+            .bg(palette.panel_header)
+            .border_b_1()
+            .border_color(palette.separator)
+            .cursor_pointer()
+            .text_xs()
+            .font_semibold()
+            .text_color(palette.text)
+            .child(Icon::new(icon).small().text_color(palette.text_muted))
+            .child(div().flex_1().child(section.title()))
+            .child(
+                div()
+                    .font_normal()
+                    .text_color(palette.count)
+                    .child(format!("{shown}/{total}")),
+            )
+            .child(chevron(expanded, palette))
+            .on_click(cx.listener(move |sidebar, _, _, cx| sidebar.toggle(section.key(), cx)))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_group(
+        &self,
+        index: usize,
+        key: &str,
+        label: &str,
+        depth: usize,
+        expanded: bool,
+        is_remote: bool,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let icon = match (is_remote, expanded) {
+            (true, _) => IconName::Globe,
+            (false, true) => IconName::FolderOpen,
+            (false, false) => IconName::Folder,
+        };
+        let key = key.to_string();
+        row_frame(("sidebar-group", index), depth, palette)
+            .child(chevron(expanded, palette))
+            .child(Icon::new(icon).small().text_color(palette.text_muted))
+            .child(div().flex_1().truncate().child(label.to_string()))
+            .on_click(cx.listener(move |sidebar, _, _, cx| sidebar.toggle(&key, cx)))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_reference(
+        &self,
+        index: usize,
+        reference: &SidebarReference,
+        label: &str,
+        depth: usize,
+        selected: bool,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let (icon, is_current, tracking) = match reference {
+            SidebarReference::Branch(branch) => (
+                if branch.is_head {
+                    IconName::Check
+                } else {
+                    IconName::GitBranch
+                },
+                branch.is_head,
+                tracking_summary(branch.ahead, branch.behind),
+            ),
+            SidebarReference::RemoteBranch(_) => (IconName::GitBranch, false, None),
+            SidebarReference::Stash(_) => (IconName::Archive, false, None),
+            SidebarReference::Tag(_) => (IconName::Tag, false, None),
+        };
+        let revealed = reference.clone();
+        row_frame(("sidebar-reference", index), depth + 1, palette)
+            .when(is_current, |row| {
+                row.bg(palette.current_branch)
+                    .text_color(palette.text_strong)
+            })
+            .when(selected && !is_current, |row| row.bg(palette.selection))
+            .child(Icon::new(icon).small().text_color(palette.text_muted))
+            .child(div().flex_1().truncate().child(label.to_string()))
+            .children(tracking.map(|tracking| {
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(tracking)
+            }))
+            .on_click(cx.listener(move |sidebar, _, _, cx| sidebar.reveal(&revealed, cx)))
+            .into_any_element()
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        v_flex()
+            .size_full()
+            .bg(palette.panel)
+            .child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(palette.separator)
+                    .child(
+                        Input::new(&self.filter).small().cleanable(true).prefix(
+                            Icon::new(IconName::Search)
+                                .small()
+                                .text_color(palette.text_muted),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        uniform_list(
+                            "sidebar-rows",
+                            self.rows.len(),
+                            cx.processor(Self::render_rows),
+                        )
+                        .track_scroll(&self.scroll_handle)
+                        .size_full(),
+                    )
+                    .vertical_scrollbar(&self.scroll_handle),
+            )
+    }
+}
+
+fn row_frame(
+    id: impl Into<gpui_kit::ElementId>,
+    depth: usize,
+    palette: &Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let hover = palette.hover;
+    h_flex()
+        .id(id)
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .pl(px(8. + depth as f32 * INDENT))
+        .pr_2()
+        .gap_2()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(palette.text)
+        .hover(move |row| row.bg(hover))
+}
+
+fn chevron(expanded: bool, palette: &Palette) -> impl IntoElement {
+    let icon = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    Icon::new(icon).xsmall().text_color(palette.text_muted)
+}
+
+fn tracking_summary(ahead: usize, behind: usize) -> Option<SharedString> {
+    let mut parts = Vec::new();
+    if ahead > 0 {
+        parts.push(format!("{ahead}\u{2191}"));
+    }
+    if behind > 0 {
+        parts.push(format!("{behind}\u{2193}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" ").into())
+}
