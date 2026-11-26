@@ -1,16 +1,20 @@
 use std::ops::Range;
 
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, canvas, div,
-    px, uniform_list,
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle,
+    Window, canvas, div, px, uniform_list,
 };
 
 use crate::git::{ChangeKind, WorkingStatus};
@@ -32,17 +36,29 @@ const MAX_VISIBLE_LANES: usize = 12;
 const LOAD_MORE_MARGIN: usize = 50;
 const PAGE_ROWS: isize = 20;
 const WORKING_TREE_TITLE: &str = "// WIP";
+const SEARCH_WIDTH: f32 = 260.;
+const SEARCH_DELAY: Duration = Duration::from_millis(150);
+const UNMATCHED_OPACITY: f32 = 0.35;
 
 pub struct GraphView {
     store: Entity<RepositoryStore>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
+    search_input: Entity<InputState>,
+    search_is_open: bool,
+    pending_search: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl GraphView {
-    pub fn new(store: Entity<RepositoryStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<RepositoryStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search commits"));
         let subscriptions = vec![
+            cx.subscribe(&search_input, Self::on_search_input),
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe(&store, |view, store, event: &StoreEvent, cx| {
                 if matches!(event, StoreEvent::Revealed)
@@ -58,8 +74,143 @@ impl GraphView {
             store,
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
+            search_input,
+            search_is_open: false,
+            pending_search: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_is_open = true;
+        self.search_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_is_open = false;
+        self.pending_search = None;
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.store.update(cx, |store, cx| store.clear_search(cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_search_input(
+        &mut self,
+        _input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => self.search_after_delay(cx),
+            InputEvent::PressEnter { shift: true, .. } => self
+                .store
+                .update(cx, |store, cx| store.select_previous_match(cx)),
+            InputEvent::PressEnter { .. } => self
+                .store
+                .update(cx, |store, cx| store.select_next_match(cx)),
+            _ => {}
+        }
+    }
+
+    fn search_after_delay(&mut self, cx: &mut Context<Self>) {
+        self.pending_search = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(SEARCH_DELAY).await;
+            view.update(cx, |view, cx| {
+                let query = view.search_input.read(cx).value();
+                view.store
+                    .update(cx, |store, cx| store.search_commits(&query, cx));
+            })
+            .ok();
+        }));
+    }
+
+    fn on_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" {
+            self.close_search(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_search(&self, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
+        let search = self.store.read(cx).search();
+        let position = match (search.current(), search.count()) {
+            _ if search.is_running() => "...".to_string(),
+            _ if !search.is_active() => String::new(),
+            (_, 0) => "No results".to_string(),
+            (Some(current), count) => format!("{} of {count}", current + 1),
+            (None, count) => count.to_string(),
+        };
+        let has_matches = search.count() > 0;
+        h_flex()
+            .absolute()
+            .top_2()
+            .right_4()
+            .p_1()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(palette.raised)
+            .bg(palette.panel_header)
+            .shadow_md()
+            .on_key_down(cx.listener(Self::on_search_key_down))
+            .child(
+                div().w(px(SEARCH_WIDTH)).child(
+                    Input::new(&self.search_input)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).small()),
+                ),
+            )
+            .child(
+                div()
+                    .min_w(px(70.))
+                    .px_1()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(position),
+            )
+            .child(
+                Button::new("previous-match")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronUp)
+                    .tooltip("Previous result")
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.store
+                            .update(cx, |store, cx| store.select_previous_match(cx));
+                    })),
+            )
+            .child(
+                Button::new("next-match")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChevronDown)
+                    .tooltip("Next result")
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.store
+                            .update(cx, |store, cx| store.select_next_match(cx));
+                    })),
+            )
+            .child(
+                Button::new("close-search")
+                    .ghost()
+                    .small()
+                    .icon(IconName::X)
+                    .tooltip("Close the search")
+                    .on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))),
+            )
     }
 
     fn select_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -115,6 +266,7 @@ impl GraphView {
         let store = self.store.read(cx);
         let snapshot = store.snapshot();
         let selected = store.selected_index();
+        let search = store.search();
         let current_time = now();
         let lanes = snapshot.lane_count.min(MAX_VISIBLE_LANES);
         range
@@ -122,6 +274,8 @@ impl GraphView {
                 let row = snapshot.rows.get(index)?;
                 let mut content = RowContent::new(snapshot, index, current_time);
                 content.selected = selected == Some(index);
+                content.dimmed =
+                    search.is_active() && !row.id().is_some_and(|id| search.contains(id));
                 Some(self.render_row(row, content, lanes, &palette, cx))
             })
             .collect()
@@ -165,6 +319,7 @@ impl GraphView {
             .when(content.starts_period && index > 0, |row| {
                 row.border_t_1().border_color(palette.hover)
             })
+            .when(content.dimmed, |row| row.opacity(UNMATCHED_OPACITY))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -267,6 +422,9 @@ impl Render for GraphView {
                     .size_full(),
             )
             .vertical_scrollbar(&self.scroll_handle)
+            .when(self.search_is_open, |graph| {
+                graph.child(self.render_search(&palette, cx))
+            })
             .into_any_element()
     }
 }
@@ -307,6 +465,7 @@ impl ChangeCounts {
 struct RowContent {
     index: usize,
     selected: bool,
+    dimmed: bool,
     graph: GraphRow,
     node: NodeKind,
     labels: Vec<RefLabel>,
@@ -354,6 +513,7 @@ impl RowContent {
         Self {
             index,
             selected: false,
+            dimmed: false,
             graph,
             node,
             labels,

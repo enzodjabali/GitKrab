@@ -5,7 +5,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{TitleBar, h_flex, status_bar::StatusBar, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
     Styled, Window, div, prelude::FluentBuilder, px,
 };
 
@@ -14,7 +14,7 @@ use crate::settings::{ProfileId, SettingsStore};
 use crate::theme::Palette;
 use crate::ui::onboarding::Onboarding;
 use crate::ui::profile_menu::ProfileMenu;
-use crate::ui::repository::{RepositoryCommand, RepositoryView, TOOLBAR_HEIGHT};
+use crate::ui::repository::{RepositoryView, TOOLBAR_HEIGHT};
 use crate::ui::start_page::StartPage;
 use crate::ui::tab_bar::{TabBar, repository_label};
 use crate::version::VERSION;
@@ -46,20 +46,14 @@ impl Workspace {
         }
     }
 
-    pub fn run_in_repository(
-        &mut self,
-        command: RepositoryCommand,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let active =
-            SettingsStore::active_profile(cx).and_then(|profile| profile.active_repository.clone());
-        let Some(OpenedRepository::Ready(view)) =
-            active.and_then(|path| self.repositories.get(&path))
-        else {
-            return;
-        };
-        view.update(cx, |view, cx| view.run(command, window, cx));
+    pub fn active_repository(&self, cx: &App) -> Option<Entity<RepositoryView>> {
+        let active = SettingsStore::active_profile(cx)?
+            .active_repository
+            .as_ref()?;
+        match self.repositories.get(active)? {
+            OpenedRepository::Ready(view) => Some(view.clone()),
+            OpenedRepository::Failed(_) => None,
+        }
     }
 
     fn sync_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,10 +1,10 @@
 use gpui_kit::base::Root;
 use gpui_kit::component::{GlobalState, WindowExt};
-use gpui_kit::{Action, App, KeyBinding, Keystroke, Menu, MenuItem, Window, actions};
+use gpui_kit::{Action, App, Context, KeyBinding, Keystroke, Menu, MenuItem, Window, actions};
 
 use crate::settings::SettingsStore;
 use crate::ui::app_dialogs::{open_about_dialog, open_preferences_dialog, open_shortcuts_dialog};
-use crate::ui::repository::RepositoryCommand;
+use crate::ui::repository::{RepositoryCommand, RepositoryView};
 use crate::ui::repository_dialogs::{browse_for_repository, open_clone_dialog, open_init_dialog};
 use crate::ui::workspace::Workspace;
 
@@ -31,6 +31,7 @@ actions!(
         StageAll,
         UnstageAll,
         RefreshRepository,
+        SearchCommits,
         ToggleSidebar,
         ToggleDetails,
         ShowShortcuts,
@@ -50,7 +51,7 @@ impl Shortcut {
     }
 }
 
-pub const SHORTCUTS: [Shortcut; 21] = [
+pub const SHORTCUTS: [Shortcut; 22] = [
     shortcut("secondary-t", "Open a new tab", || Box::new(NewTab)),
     shortcut("secondary-w", "Close the tab", || Box::new(CloseTab)),
     shortcut("ctrl-tab", "Go to the next tab", || Box::new(NextTab)),
@@ -82,6 +83,7 @@ pub const SHORTCUTS: [Shortcut; 21] = [
     shortcut("secondary-shift-u", "Unstage every change", || {
         Box::new(UnstageAll)
     }),
+    shortcut("secondary-f", "Search commits", || Box::new(SearchCommits)),
     shortcut("f5", "Refresh the repository", || {
         Box::new(RefreshRepository)
     }),
@@ -172,24 +174,35 @@ fn register_repository_actions(cx: &mut App) {
     run_in_repository::<StageAll>(RepositoryCommand::StageAll, cx);
     run_in_repository::<UnstageAll>(RepositoryCommand::UnstageAll, cx);
     run_in_repository::<RefreshRepository>(RepositoryCommand::Refresh, cx);
+    cx.on_action(|_: &SearchCommits, cx| {
+        in_repository(cx, |view, window, cx| view.search_commits(window, cx));
+    });
 }
 
 fn run_in_repository<A: Action>(command: RepositoryCommand, cx: &mut App) {
     cx.on_action(move |_: &A, cx| {
-        in_active_window(cx, move |window, cx| {
-            if window.has_active_dialog(cx) {
-                return;
-            }
-            let workspace = Root::read(window, cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>();
-            if let Ok(workspace) = workspace {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.run_in_repository(command, window, cx);
-                });
-            }
-        });
+        in_repository(cx, move |view, window, cx| view.run(command, window, cx));
+    });
+}
+
+fn in_repository(
+    cx: &mut App,
+    action: impl FnOnce(&mut RepositoryView, &mut Window, &mut Context<RepositoryView>) + 'static,
+) {
+    in_active_window(cx, move |window, cx| {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let workspace = Root::read(window, cx)
+            .view()
+            .clone()
+            .downcast::<Workspace>();
+        let view = workspace
+            .ok()
+            .and_then(|workspace| workspace.read(cx).active_repository(cx));
+        if let Some(view) = view {
+            view.update(cx, |view, cx| action(view, window, cx));
+        }
     });
 }
 
@@ -238,6 +251,8 @@ fn menus() -> Vec<Menu> {
         Menu::new("Edit").items([
             MenuItem::action("Undo", UndoLast),
             MenuItem::action("Redo", RedoLast),
+            MenuItem::separator(),
+            MenuItem::action("Search Commits...", SearchCommits),
         ]),
         Menu::new("Repository").items([
             MenuItem::action("Fetch All", FetchAll),
