@@ -2,10 +2,13 @@ use std::collections::VecDeque;
 
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
-use crate::git::{Branch, Commit, FileChange, GitError, GitResult, Head, PullMode, Repository};
+use crate::git::{
+    Branch, Commit, FileChange, GitError, GitResult, Head, PullMode, Remote, RemoteBranch,
+    Repository, ResetMode,
+};
 use crate::history::{HistoryRow, Snapshot};
 use crate::settings::SettingsStore;
-use crate::undo::{CheckoutTarget, UndoableAction};
+use crate::undo::{CheckoutTarget, UndoableAction, reset_with_snapshot};
 
 const INITIAL_COMMIT_LIMIT: usize = 2000;
 const COMMIT_PAGE: usize = 2000;
@@ -416,6 +419,163 @@ impl RepositoryStore {
         });
     }
 
+    pub fn apply_stash(&mut self, reference: String, cx: &mut Context<Self>) {
+        self.enqueue("Applying the stash", cx, move |repository| {
+            repository.stash_apply(&reference)
+        });
+    }
+
+    pub fn drop_stash(&mut self, reference: String, cx: &mut Context<Self>) {
+        self.enqueue("Deleting the stash", cx, move |repository| {
+            repository.stash_drop(&reference)
+        });
+    }
+
+    pub fn checkout_commit(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(from) = self.checkout_target() else {
+            return;
+        };
+        self.enqueue_recorded("Checking out", cx, move |repository| {
+            repository.checkout_detached(&id)?;
+            Ok(UndoableAction::Checkout {
+                from,
+                to: CheckoutTarget::Commit(id),
+            })
+        });
+    }
+
+    pub fn checkout_remote_branch(&mut self, branch: RemoteBranch, cx: &mut Context<Self>) {
+        let Some(from) = self.checkout_target() else {
+            return;
+        };
+        self.enqueue_recorded("Checking out", cx, move |repository| {
+            repository.checkout_remote_branch(&branch)?;
+            Ok(UndoableAction::Checkout {
+                from,
+                to: CheckoutTarget::Branch(branch.name),
+            })
+        });
+    }
+
+    pub fn merge(&mut self, reference: String, cx: &mut Context<Self>) {
+        self.enqueue_history_change("Merging", cx, move |repository| {
+            repository.merge(&reference, true)
+        });
+    }
+
+    pub fn rebase(&mut self, onto: String, cx: &mut Context<Self>) {
+        self.enqueue_history_change("Rebasing", cx, move |repository| repository.rebase(&onto));
+    }
+
+    pub fn cherry_pick(&mut self, commit: String, cx: &mut Context<Self>) {
+        self.enqueue_history_change("Cherry picking", cx, move |repository| {
+            repository.cherry_pick(&commit)
+        });
+    }
+
+    pub fn revert(&mut self, commit: String, cx: &mut Context<Self>) {
+        self.enqueue_history_change("Reverting", cx, move |repository| {
+            repository.revert(&commit)
+        });
+    }
+
+    pub fn reset(&mut self, commit: String, mode: ResetMode, cx: &mut Context<Self>) {
+        self.enqueue_recorded("Resetting", cx, move |repository| {
+            reset_with_snapshot(repository, &commit, mode)
+        });
+    }
+
+    pub fn rename_branch(&mut self, branch: String, new_name: String, cx: &mut Context<Self>) {
+        self.enqueue("Renaming the branch", cx, move |repository| {
+            repository.rename_branch(&branch, &new_name)
+        });
+    }
+
+    pub fn delete_branch(&mut self, branch: Branch, cx: &mut Context<Self>) {
+        self.enqueue_recorded("Deleting the branch", cx, move |repository| {
+            repository.delete_branch(&branch.name, true)?;
+            Ok(UndoableAction::DeleteBranch {
+                name: branch.name,
+                target: branch.target,
+                upstream: branch.upstream.filter(|_| !branch.upstream_gone),
+            })
+        });
+    }
+
+    pub fn delete_remote_branch(&mut self, branch: RemoteBranch, cx: &mut Context<Self>) {
+        self.enqueue("Deleting the remote branch", cx, move |repository| {
+            repository.delete_remote_branch(&branch.remote, &branch.name)
+        });
+    }
+
+    pub fn create_tag(
+        &mut self,
+        name: String,
+        target: String,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue("Creating the tag", cx, move |repository| {
+            repository.create_tag(&name, &target, &message)
+        });
+    }
+
+    pub fn delete_tag(&mut self, name: String, cx: &mut Context<Self>) {
+        self.enqueue("Deleting the tag", cx, move |repository| {
+            repository.delete_tag(&name)
+        });
+    }
+
+    pub fn push_tag(&mut self, remote: String, name: String, cx: &mut Context<Self>) {
+        self.enqueue_announced("Pushing the tag", "Pushed the tag", cx, move |repository| {
+            repository.push_tag(&remote, &name)?;
+            Ok(Effect::Nothing)
+        });
+    }
+
+    pub fn delete_remote_tag(&mut self, remote: String, name: String, cx: &mut Context<Self>) {
+        self.enqueue("Deleting the remote tag", cx, move |repository| {
+            repository.delete_remote_tag(&remote, &name)
+        });
+    }
+
+    pub fn add_remote(&mut self, name: String, url: String, cx: &mut Context<Self>) {
+        self.enqueue("Adding the remote", cx, move |repository| {
+            repository.add_remote(&name, &url)?;
+            let _ = repository.fetch_remote(&name);
+            Ok(())
+        });
+    }
+
+    pub fn remove_remote(&mut self, remote: Remote, cx: &mut Context<Self>) {
+        self.enqueue_recorded("Removing the remote", cx, move |repository| {
+            repository.remove_remote(&remote.name)?;
+            Ok(UndoableAction::RemoveRemote {
+                name: remote.name,
+                url: remote.url,
+            })
+        });
+    }
+
+    pub fn rename_remote(&mut self, remote: String, new_name: String, cx: &mut Context<Self>) {
+        self.enqueue("Renaming the remote", cx, move |repository| {
+            repository.rename_remote(&remote, &new_name)
+        });
+    }
+
+    pub fn set_remote_url(&mut self, remote: String, url: String, cx: &mut Context<Self>) {
+        self.enqueue("Updating the remote", cx, move |repository| {
+            repository.set_remote_url(&remote, &url)
+        });
+    }
+
+    pub fn fetch_remote(&mut self, remote: String, cx: &mut Context<Self>) {
+        self.enqueue_announced("Fetching", "Fetched the remote", cx, move |repository| {
+            repository.fetch_remote(&remote)?;
+            Ok(Effect::Nothing)
+        });
+    }
+
     pub fn current_branch(&self) -> Option<&Branch> {
         let Some(Head::Branch(name)) = &self.snapshot.head else {
             return None;
@@ -442,6 +602,17 @@ impl RepositoryStore {
     ) {
         self.enqueue_effect(label, cx, move |repository| {
             work(repository).map(|_| Effect::Nothing)
+        });
+    }
+
+    fn enqueue_history_change(
+        &mut self,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Repository) -> GitResult<()> + Send + 'static,
+    ) {
+        self.enqueue_effect(label, cx, move |repository| {
+            work(repository).map(|_| Effect::HistoryChanged)
         });
     }
 

@@ -6,6 +6,7 @@ mod file_list;
 mod file_rows;
 mod graph_canvas;
 mod graph_view;
+mod menus;
 mod sidebar;
 mod sidebar_rows;
 mod store;
