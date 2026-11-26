@@ -41,6 +41,29 @@ fn copy(label: &'static str, text: String) -> PopupMenuItem {
     })
 }
 
+pub fn visibility_items(menu: PopupMenu, store: &Store, reference: &str, cx: &App) -> PopupMenu {
+    let filter = store.read(cx).ref_filter();
+    let hide_label = if filter.shows(reference) {
+        "Hide in the graph"
+    } else {
+        "Show in the graph"
+    };
+    let solo_label = if filter.is_solo(reference) {
+        "Stop soloing"
+    } else {
+        "Solo in the graph"
+    };
+    let hidden = reference.to_string();
+    let solo = reference.to_string();
+    menu.separator()
+        .item(run(hide_label, store, move |store, cx| {
+            store.toggle_hidden_reference(&hidden, cx)
+        }))
+        .item(run(solo_label, store, move |store, cx| {
+            store.toggle_solo_reference(&solo, cx)
+        }))
+}
+
 pub fn file_view_items(
     menu: PopupMenu,
     store: &Store,

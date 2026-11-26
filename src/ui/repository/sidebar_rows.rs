@@ -48,6 +48,15 @@ impl SidebarReference {
             SidebarReference::Tag(tag) => &tag.target,
         }
     }
+
+    pub fn reference(&self) -> Option<String> {
+        match self {
+            SidebarReference::Branch(branch) => Some(branch.reference()),
+            SidebarReference::RemoteBranch(branch) => Some(branch.reference()),
+            SidebarReference::Tag(tag) => Some(tag.reference()),
+            SidebarReference::Stash(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

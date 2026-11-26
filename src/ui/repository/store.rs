@@ -9,7 +9,7 @@ use crate::git::{
     Branch, Commit, ConflictSide, FileChange, GitError, GitResult, Head, Hunk, PatchTarget,
     PullMode, RebaseStep, Remote, RemoteBranch, Repository, ResetMode,
 };
-use crate::history::{HistoryRow, Snapshot};
+use crate::history::{HistoryRow, RefFilter, Snapshot};
 use crate::settings::SettingsStore;
 use crate::undo::{CheckoutTarget, UndoableAction, reset_with_snapshot};
 
@@ -101,6 +101,7 @@ pub struct RepositoryStore {
     reveal_after_refresh: Option<String>,
     search: CommitSearch,
     inspection: FileInspection,
+    ref_filter: RefFilter,
     undo_stack: Vec<UndoableAction>,
     redo_stack: Vec<UndoableAction>,
 }
@@ -125,6 +126,7 @@ impl RepositoryStore {
             reveal_after_refresh: None,
             search: CommitSearch::default(),
             inspection: FileInspection::default(),
+            ref_filter: RefFilter::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -154,9 +156,10 @@ impl RepositoryStore {
         let generation = self.generation;
         let repository = self.repository.clone();
         let limit = self.commit_limit;
+        let filter = self.ref_filter.clone();
         cx.spawn(async move |store, cx| {
             let loaded = cx
-                .background_spawn(async move { Snapshot::load(&repository, limit) })
+                .background_spawn(async move { Snapshot::load(&repository, limit, filter) })
                 .await;
             store
                 .update(cx, |store, cx| {
@@ -181,6 +184,25 @@ impl RepositoryStore {
                 .ok();
         })
         .detach();
+    }
+
+    pub fn ref_filter(&self) -> &RefFilter {
+        &self.ref_filter
+    }
+
+    pub fn toggle_hidden_reference(&mut self, reference: &str, cx: &mut Context<Self>) {
+        self.ref_filter.toggle_hidden(reference);
+        self.refresh(cx);
+    }
+
+    pub fn toggle_solo_reference(&mut self, reference: &str, cx: &mut Context<Self>) {
+        self.ref_filter.toggle_solo(reference);
+        self.refresh(cx);
+    }
+
+    pub fn show_every_reference(&mut self, cx: &mut Context<Self>) {
+        self.ref_filter.clear();
+        self.refresh(cx);
     }
 
     pub fn refresh_when_idle(&mut self, cx: &mut Context<Self>) {

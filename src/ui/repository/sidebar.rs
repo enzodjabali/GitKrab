@@ -17,7 +17,7 @@ use gpui_kit::{
 use crate::theme::Palette;
 use crate::ui::repository::dialogs::open_add_remote_dialog;
 use crate::ui::repository::menus::{
-    branch_menu, remote_branch_menu, remote_menu, stash_menu, tag_menu,
+    branch_menu, remote_branch_menu, remote_menu, stash_menu, tag_menu, visibility_items,
 };
 use crate::ui::repository::sidebar_rows::{
     Section, SidebarReference, SidebarRow, SidebarSource, build_rows,
@@ -26,6 +26,8 @@ use crate::ui::repository::store::{RepositoryStore, Selection};
 
 const ROW_HEIGHT: f32 = 26.;
 const INDENT: f32 = 14.;
+const ROW_GROUP: &str = "sidebar-row";
+const HIDDEN_OPACITY: f32 = 0.45;
 
 pub struct Sidebar {
     store: Entity<RepositoryStore>,
@@ -276,12 +278,18 @@ impl Sidebar {
         let activated = reference.clone();
         let menu_reference = reference.clone();
         let store = self.store.clone();
+        let filter = self.store.read(cx).ref_filter();
+        let key = reference.reference().filter(|_| !is_current);
+        let is_shown = key.as_ref().is_none_or(|key| filter.shows(key));
+        let menu_key = key.clone();
         row_frame(("sidebar-reference", index), depth + 1, palette)
+            .group(ROW_GROUP)
             .when(is_current, |row| {
                 row.bg(palette.current_branch)
                     .text_color(palette.text_strong)
             })
             .when(selected && !is_current, |row| row.bg(palette.selection))
+            .when(!is_shown, |row| row.opacity(HIDDEN_OPACITY))
             .child(Icon::new(icon).small().text_color(palette.text_muted))
             .child(div().flex_1().truncate().child(label.to_string()))
             .children(tracking.map(|tracking| {
@@ -291,6 +299,7 @@ impl Sidebar {
                     .text_color(palette.text_muted)
                     .child(tracking)
             }))
+            .children(key.map(|key| self.render_visibility_toggle(index, key, is_shown)))
             .on_click(cx.listener(move |sidebar, event: &ClickEvent, _, cx| {
                 if event.click_count() > 1 {
                     sidebar.activate(&activated, cx);
@@ -298,15 +307,77 @@ impl Sidebar {
                     sidebar.reveal(&revealed, cx);
                 }
             }))
-            .context_menu(move |menu, _, cx| match &menu_reference {
-                SidebarReference::Branch(branch) => branch_menu(menu, &store, branch, cx),
-                SidebarReference::RemoteBranch(branch) => {
-                    remote_branch_menu(menu, &store, branch, cx)
+            .context_menu(move |menu, _, cx| {
+                let menu = match &menu_reference {
+                    SidebarReference::Branch(branch) => branch_menu(menu, &store, branch, cx),
+                    SidebarReference::RemoteBranch(branch) => {
+                        remote_branch_menu(menu, &store, branch, cx)
+                    }
+                    SidebarReference::Stash(stash) => stash_menu(menu, &store, stash),
+                    SidebarReference::Tag(tag) => tag_menu(menu, &store, tag, cx),
+                };
+                match &menu_key {
+                    Some(key) => visibility_items(menu, &store, key, cx),
+                    None => menu,
                 }
-                SidebarReference::Stash(stash) => stash_menu(menu, &store, stash),
-                SidebarReference::Tag(tag) => tag_menu(menu, &store, tag, cx),
             })
             .into_any_element()
+    }
+
+    fn render_visibility_toggle(
+        &self,
+        index: usize,
+        key: String,
+        is_shown: bool,
+    ) -> impl IntoElement + use<> {
+        let store = self.store.clone();
+        let (icon, tooltip) = if is_shown {
+            (IconName::Eye, "Hide in the graph")
+        } else {
+            (IconName::EyeOff, "Show in the graph")
+        };
+        div()
+            .flex_shrink_0()
+            .when(is_shown, |toggle| {
+                toggle
+                    .invisible()
+                    .group_hover(ROW_GROUP, |toggle| toggle.visible())
+            })
+            .child(
+                Button::new(("toggle-visibility", index))
+                    .ghost()
+                    .xsmall()
+                    .icon(icon)
+                    .tooltip(tooltip)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        store.update(cx, |store, cx| store.toggle_hidden_reference(&key, cx));
+                    }),
+            )
+    }
+
+    fn render_filter_notice(&self, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
+        let store = self.store.clone();
+        h_flex()
+            .h(px(ROW_HEIGHT))
+            .flex_shrink_0()
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(palette.separator)
+            .text_xs()
+            .text_color(palette.text_muted)
+            .child(Icon::new(IconName::EyeOff).small())
+            .child(div().flex_1().truncate().child("The graph is filtered"))
+            .child(
+                Button::new("show-every-reference")
+                    .ghost()
+                    .xsmall()
+                    .label("Show all")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        store.update(cx, |store, cx| store.show_every_reference(cx));
+                    })),
+            )
     }
 }
 
@@ -329,6 +400,9 @@ impl Render for Sidebar {
                         ),
                     ),
             )
+            .when(self.store.read(cx).ref_filter().is_active(), |sidebar| {
+                sidebar.child(self.render_filter_notice(&palette, cx))
+            })
             .child(
                 div()
                     .relative()
