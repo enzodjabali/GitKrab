@@ -1,0 +1,170 @@
+use gpui_kit::Context;
+
+use crate::git::{ConflictSide, FileChange, PatchTarget};
+use crate::undo::UndoableAction;
+
+use super::operations::{Effect, Operation};
+use super::{RepositoryStore, StoreEvent};
+
+impl RepositoryStore {
+    pub fn stage(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.enqueue("Staging", cx, move |repository| repository.stage(&paths));
+    }
+
+    pub fn stage_all(&mut self, cx: &mut Context<Self>) {
+        self.enqueue("Staging", cx, |repository| repository.stage_all());
+    }
+
+    pub fn unstage(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        self.enqueue("Unstaging", cx, move |repository| {
+            repository.unstage(&paths)
+        });
+    }
+
+    pub fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        self.enqueue("Unstaging", cx, |repository| repository.unstage_all());
+    }
+
+    pub fn ignore(&mut self, pattern: String, cx: &mut Context<Self>) {
+        self.enqueue("Ignoring", cx, move |repository| {
+            repository.ignore(&pattern)
+        });
+    }
+
+    pub fn discard(&mut self, changes: Vec<FileChange>, cx: &mut Context<Self>) {
+        self.enqueue_recorded("Discarding", cx, move |repository| {
+            let snapshots = repository.discard(&changes)?;
+            Ok(UndoableAction::Discard {
+                changes: Some(changes),
+                snapshots,
+            })
+        });
+    }
+
+    pub fn discard_all(&mut self, cx: &mut Context<Self>) {
+        self.enqueue_recorded("Discarding", cx, |repository| {
+            let snapshots = repository.discard_all()?;
+            Ok(UndoableAction::Discard {
+                changes: None,
+                snapshots,
+            })
+        });
+    }
+
+    pub fn commit(
+        &mut self,
+        message: String,
+        amend: bool,
+        stage_everything: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_operation(
+            Operation {
+                label: "Committing",
+                work: Box::new(move |repository| {
+                    let before = repository.head_id();
+                    if stage_everything {
+                        repository.stage_all()?;
+                    }
+                    repository.commit(&message, amend)?;
+                    let after = repository.head_id().unwrap_or_default();
+                    Ok(Effect::Recorded(UndoableAction::Commit { before, after }))
+                }),
+                on_success: Box::new(|_, cx| cx.emit(StoreEvent::Committed)),
+                on_failure: None,
+            },
+            cx,
+        );
+    }
+
+    pub fn update_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.enqueue_operation(
+            Operation {
+                label: "Updating the message",
+                work: Box::new(move |repository| {
+                    repository.amend_message(&message)?;
+                    Ok(Effect::HistoryChanged)
+                }),
+                on_success: Box::new(|store, _| store.select_head_after_refresh = true),
+                on_failure: None,
+            },
+            cx,
+        );
+    }
+
+    pub fn continue_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.snapshot.pending {
+            self.enqueue_history_change("Continuing", cx, move |repository| {
+                repository.continue_operation(pending)
+            });
+        }
+    }
+
+    pub fn abort_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.snapshot.pending {
+            self.enqueue_history_change("Aborting", cx, move |repository| {
+                repository.abort_operation(pending)
+            });
+        }
+    }
+
+    pub fn skip_operation(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.snapshot.pending {
+            self.enqueue_history_change("Skipping", cx, move |repository| {
+                repository.skip_operation(pending)
+            });
+        }
+    }
+
+    pub fn take_side(&mut self, path: String, side: ConflictSide, cx: &mut Context<Self>) {
+        self.enqueue("Resolving", cx, move |repository| {
+            repository.take_side(&path, side)
+        });
+    }
+
+    pub fn resolve_with(&mut self, path: String, content: String, cx: &mut Context<Self>) {
+        self.enqueue("Resolving", cx, move |repository| {
+            repository.resolve_with(&path, &content)
+        });
+    }
+
+    pub fn stage_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.apply_hunk("Staging", index, PatchTarget::Index, false, cx);
+    }
+
+    pub fn unstage_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.apply_hunk("Unstaging", index, PatchTarget::Index, true, cx);
+    }
+
+    pub fn discard_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(patch) = self.hunk_patch(index) else {
+            return;
+        };
+        self.enqueue_recorded("Discarding", cx, move |repository| {
+            repository.apply_patch(&patch, PatchTarget::WorkingTree, true)?;
+            Ok(UndoableAction::DiscardHunk { patch })
+        });
+    }
+
+    fn apply_hunk(
+        &mut self,
+        label: &'static str,
+        index: usize,
+        target: PatchTarget,
+        reverse: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(patch) = self.hunk_patch(index) {
+            self.enqueue(label, cx, move |repository| {
+                repository.apply_patch(&patch, target, reverse)
+            });
+        }
+    }
+
+    fn hunk_patch(&self, index: usize) -> Option<String> {
+        self.opened_diff
+            .as_ref()
+            .and_then(|opened| opened.hunks.get(index))
+            .map(|hunk| hunk.patch.clone())
+    }
+}

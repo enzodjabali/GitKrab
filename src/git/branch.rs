@@ -17,14 +17,6 @@ impl ResetMode {
             ResetMode::Hard => "--hard",
         }
     }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            ResetMode::Soft => "Soft",
-            ResetMode::Mixed => "Mixed",
-            ResetMode::Hard => "Hard",
-        }
-    }
 }
 
 impl Repository {
