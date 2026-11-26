@@ -1,0 +1,15 @@
+services:
+  gitrsui:
+    build: .
+    user: "1000:1000"
+    environment:
+      - DISPLAY
+      - XAUTHORITY
+      - WAYLAND_DISPLAY
+      - XDG_RUNTIME_DIR
+      - SSH_AUTH_SOCK
+      - HOME
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - ${XDG_RUNTIME_DIR}:${XDG_RUNTIME_DIR}
+      - ${HOME}:${HOME}

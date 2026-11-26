@@ -1,0 +1,25 @@
+name: Code Audit
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'audit-*'
+
+jobs:
+  audit:
+    name: Code Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Code Audit
+        uses: https://${{ secrets.REPO_ACCESS_TOKEN }}:@git.in.pointvision.fr/PointVision/code-audit-action@main
+        with:
+          docs_username: ${{ secrets.DOCS_USERNAME }}
+          docs_password: ${{ secrets.DOCS_PASSWORD }}
+          sonar_host_url: https://sonar.in.pointvision.fr
+          sonar_token: ${{ secrets.SONAR_TOKEN }}

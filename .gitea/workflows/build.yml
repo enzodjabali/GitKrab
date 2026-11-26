@@ -1,0 +1,36 @@
+name: Build and Push
+
+on:
+  push:
+    tags:
+      - '*'
+      - '!audit-*'
+
+jobs:
+  build_and_push:
+    name: Build and Push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build and Push Action
+        uses: https://${{ secrets.REPO_ACCESS_TOKEN }}:@git.in.pointvision.fr/PointVision/build-and-push-action@v1.1
+        with:
+          context: .
+          docker_registry: packages.in.pointvision.fr
+          docker_username: ${{ secrets.REGISTRY_USERNAME }}
+          docker_password: ${{ secrets.REGISTRY_PASSWORD }}
+          image_name: pointvision/gitrsui
+          image_tag: ${{ github.ref_name }}
+          args: --build-arg VERSION='${{ github.ref_name }}'
+          autotag: false
+          push_as_latest: true
+
+      - name: Release Notes
+        uses: https://${{ secrets.REPO_ACCESS_TOKEN }}:@git.in.pointvision.fr/PointVision/release-notes-action@1.2.0
+        with:
+          token: ${{ secrets.GITEA_TOKEN }}
+          teams_webhook: ${{ secrets.TEAMS_WEBHOOK }}
