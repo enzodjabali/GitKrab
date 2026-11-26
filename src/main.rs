@@ -2,8 +2,11 @@
 
 mod actions;
 mod git;
+mod graph;
+mod history;
 mod settings;
 mod theme;
+mod time;
 mod ui;
 mod version;
 

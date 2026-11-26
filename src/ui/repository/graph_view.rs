@@ -1,0 +1,430 @@
+use std::ops::Range;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, canvas, div,
+    px, uniform_list,
+};
+
+use crate::git::{ChangeKind, WorkingStatus};
+use crate::graph::GraphRow;
+use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
+use crate::theme::{Palette, mix};
+use crate::time::{now, relative_time};
+use crate::ui::repository::graph_canvas::{NodeKind, ROW_HEIGHT, RowPainter, graph_width};
+use crate::ui::repository::store::RepositoryStore;
+
+const LABELS_WIDTH: f32 = 200.;
+const LABEL_HEIGHT: f32 = 20.;
+const LABEL_MAX_WIDTH: f32 = 150.;
+const TIME_WIDTH: f32 = 110.;
+const MAX_VISIBLE_LANES: usize = 12;
+const LOAD_MORE_MARGIN: usize = 50;
+const PAGE_ROWS: isize = 20;
+const WORKING_TREE_TITLE: &str = "// WIP";
+
+pub struct GraphView {
+    store: Entity<RepositoryStore>,
+    scroll_handle: UniformListScrollHandle,
+    focus_handle: FocusHandle,
+    _subscription: Subscription,
+}
+
+impl GraphView {
+    pub fn new(store: Entity<RepositoryStore>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&store, |_, _, cx| cx.notify());
+        Self {
+            store,
+            scroll_handle: UniformListScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+            _subscription: subscription,
+        }
+    }
+
+    fn select_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.store
+            .update(cx, |store, cx| store.select_row(index, cx));
+    }
+
+    fn move_selection(&mut self, offset: isize, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let count = store.snapshot().rows.len();
+        if count == 0 {
+            return;
+        }
+        let current = store.selected_index().unwrap_or(0) as isize;
+        let target = (current + offset).clamp(0, count as isize - 1) as usize;
+        self.store
+            .update(cx, |store, cx| store.select_row(target, cx));
+        self.scroll_handle
+            .scroll_to_item(target, ScrollStrategy::Nearest);
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let everything = isize::MAX / 2;
+        match event.keystroke.key.as_str() {
+            "down" => self.move_selection(1, cx),
+            "up" => self.move_selection(-1, cx),
+            "pagedown" => self.move_selection(PAGE_ROWS, cx),
+            "pageup" => self.move_selection(-PAGE_ROWS, cx),
+            "home" => self.move_selection(-everything, cx),
+            "end" => self.move_selection(everything, cx),
+            _ => {}
+        }
+    }
+
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let needs_more = {
+            let snapshot = self.store.read(cx).snapshot();
+            snapshot.has_more && range.end + LOAD_MORE_MARGIN >= snapshot.rows.len()
+        };
+        if needs_more {
+            let store = self.store.clone();
+            cx.defer(move |cx| store.update(cx, |store, cx| store.load_more(cx)));
+        }
+
+        let cx = &*cx;
+        let palette = Palette::of(cx);
+        let store = self.store.read(cx);
+        let snapshot = store.snapshot();
+        let selected = store.selected_index();
+        let current_time = now();
+        let lanes = snapshot.lane_count.min(MAX_VISIBLE_LANES);
+        range
+            .filter_map(|index| {
+                let row = snapshot.rows.get(index)?;
+                let mut content = RowContent::new(snapshot, index, current_time);
+                content.selected = selected == Some(index);
+                Some(self.render_row(row, content, lanes, &palette, cx))
+            })
+            .collect()
+    }
+
+    fn render_row(
+        &self,
+        row: &HistoryRow,
+        content: RowContent,
+        lanes: usize,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let index = content.index;
+        let selected = content.selected;
+        let lane_color = palette.lane(content.graph.lane);
+        let graph_width = graph_width(lanes);
+        let painter = RowPainter {
+            graph: content.graph,
+            node: content.node,
+            palette: *palette,
+            graph_left: px(LABELS_WIDTH),
+            connector_left: (!content.labels.is_empty()).then_some(px(8.)),
+            selected,
+        };
+        let message_color = match row {
+            HistoryRow::Commit { .. } if selected => palette.text_strong,
+            HistoryRow::Commit { .. } => palette.text,
+            _ => palette.text_muted,
+        };
+
+        h_flex()
+            .id(("commit-row", index))
+            .group("commit-row")
+            .relative()
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .cursor_pointer()
+            .when(content.starts_period && index > 0, |row| {
+                row.border_t_1().border_color(palette.hover)
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| painter.paint(bounds, window),
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .h_full()
+                .w(px(LABELS_WIDTH) + graph_width),
+            )
+            .child(render_labels(index, &content.labels, lane_color, palette))
+            .child(div().w(graph_width).h_full().flex_shrink_0())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .pl_2()
+                    .gap_2()
+                    .border_l_2()
+                    .border_color(lane_color)
+                    .text_color(message_color)
+                    .when(selected, |cell| cell.bg(palette.selection))
+                    .when(!selected, |cell| {
+                        cell.group_hover("commit-row", |cell| cell.bg(palette.hover))
+                    })
+                    .child(div().flex_1().truncate().child(content.summary))
+                    .children(
+                        content
+                            .changes
+                            .map(|changes| render_change_counts(changes, palette)),
+                    )
+                    .child(
+                        div()
+                            .w(px(TIME_WIDTH))
+                            .pr_3()
+                            .flex_shrink_0()
+                            .text_right()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .children(content.starts_period.then_some(content.period)),
+                    ),
+            )
+            .on_click(cx.listener(move |view, _, window, cx| view.select_row(index, window, cx)))
+            .into_any_element()
+    }
+}
+
+impl Focusable for GraphView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for GraphView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let store = self.store.read(cx);
+        let count = store.snapshot().rows.len();
+        if count == 0 {
+            let message = if store.is_loading() {
+                "Loading the history"
+            } else {
+                "This repository has no commits yet"
+            };
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(palette.canvas)
+                .text_color(palette.text_muted)
+                .child(message)
+                .into_any_element();
+        }
+
+        div()
+            .id("commit-graph")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .bg(palette.canvas)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(
+                uniform_list("commit-rows", count, cx.processor(Self::render_rows))
+                    .track_scroll(&self.scroll_handle)
+                    .size_full(),
+            )
+            .vertical_scrollbar(&self.scroll_handle)
+            .into_any_element()
+    }
+}
+
+struct ChangeCounts {
+    modified: usize,
+    added: usize,
+    deleted: usize,
+}
+
+impl ChangeCounts {
+    fn of(status: &WorkingStatus) -> Self {
+        let mut paths: Vec<(&str, ChangeKind)> = status
+            .staged
+            .iter()
+            .chain(&status.unstaged)
+            .chain(&status.conflicted)
+            .map(|change| (change.path.as_str(), change.kind))
+            .collect();
+        paths.sort_by_key(|(path, _)| *path);
+        paths.dedup_by_key(|(path, _)| *path);
+        let count = |matches: fn(ChangeKind) -> bool| {
+            paths.iter().filter(|(_, kind)| matches(*kind)).count()
+        };
+        Self {
+            added: count(|kind| matches!(kind, ChangeKind::Added | ChangeKind::Untracked)),
+            deleted: count(|kind| kind == ChangeKind::Deleted),
+            modified: count(|kind| {
+                !matches!(
+                    kind,
+                    ChangeKind::Added | ChangeKind::Untracked | ChangeKind::Deleted
+                )
+            }),
+        }
+    }
+}
+
+struct RowContent {
+    index: usize,
+    selected: bool,
+    graph: GraphRow,
+    node: NodeKind,
+    labels: Vec<RefLabel>,
+    summary: SharedString,
+    changes: Option<ChangeCounts>,
+    period: SharedString,
+    starts_period: bool,
+}
+
+impl RowContent {
+    fn new(snapshot: &Snapshot, index: usize, current_time: i64) -> Self {
+        let row = &snapshot.rows[index];
+        let graph = snapshot.graph.get(index).cloned().unwrap_or_default();
+        let period_of = |row: &HistoryRow| {
+            row.commit()
+                .map(|commit| relative_time(current_time, commit.commit_time))
+        };
+        let period = period_of(row);
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous| snapshot.rows.get(previous))
+            .and_then(period_of);
+        let (node, labels, summary, changes) = match row {
+            HistoryRow::WorkingTree => (
+                NodeKind::WorkingTree,
+                Vec::new(),
+                WORKING_TREE_TITLE.into(),
+                Some(ChangeCounts::of(&snapshot.status)),
+            ),
+            HistoryRow::Commit { commit, labels } => {
+                let node = if commit.is_merge() {
+                    NodeKind::Merge
+                } else {
+                    NodeKind::Author(commit.author_email.clone().into())
+                };
+                (node, labels.clone(), commit.summary.clone().into(), None)
+            }
+            HistoryRow::Stash { stash, .. } => (
+                NodeKind::Stash,
+                Vec::new(),
+                stash.message.clone().into(),
+                None,
+            ),
+        };
+        Self {
+            index,
+            selected: false,
+            graph,
+            node,
+            labels,
+            summary,
+            changes,
+            starts_period: period.is_some() && period != previous,
+            period: period.unwrap_or_default().into(),
+        }
+    }
+}
+
+fn render_labels(
+    index: usize,
+    labels: &[RefLabel],
+    lane_color: Hsla,
+    palette: &Palette,
+) -> impl IntoElement + use<> {
+    let others: Vec<&str> = labels
+        .iter()
+        .skip(1)
+        .map(|label| label.name.as_str())
+        .collect();
+    let other_names: SharedString = others.join("\n").into();
+    h_flex()
+        .w(px(LABELS_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .pl_2()
+        .gap_1()
+        .overflow_hidden()
+        .children(
+            labels
+                .first()
+                .map(|label| render_label(label, lane_color, palette)),
+        )
+        .when(!others.is_empty(), |cell| {
+            cell.child(
+                h_flex()
+                    .id(("more-labels", index))
+                    .h(px(LABEL_HEIGHT))
+                    .px_1()
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .bg(mix(palette.canvas, lane_color, 0.25))
+                    .text_xs()
+                    .text_color(palette.text)
+                    .child(format!("+{}", others.len()))
+                    .tooltip(move |window, cx| Tooltip::new(other_names.clone()).build(window, cx)),
+            )
+        })
+}
+
+fn render_label(label: &RefLabel, lane_color: Hsla, palette: &Palette) -> impl IntoElement + use<> {
+    let amount = if label.is_current { 0.5 } else { 0.25 };
+    let text_color = if label.is_current {
+        palette.text_strong
+    } else {
+        palette.text
+    };
+    let kind_icon = match label.kind {
+        RefLabelKind::Tag => Some(IconName::Tag),
+        RefLabelKind::Branch | RefLabelKind::DetachedHead if label.is_local => {
+            Some(IconName::Laptop)
+        }
+        _ => None,
+    };
+    h_flex()
+        .h(px(LABEL_HEIGHT))
+        .max_w(px(LABEL_MAX_WIDTH))
+        .px_1p5()
+        .gap_1()
+        .flex_shrink_0()
+        .rounded_sm()
+        .bg(mix(palette.canvas, lane_color, amount))
+        .text_xs()
+        .text_color(text_color)
+        .when(label.is_current, |chip| {
+            chip.child(Icon::new(IconName::Check).xsmall())
+        })
+        .child(div().truncate().child(label.name.clone()))
+        .children(kind_icon.map(|icon| Icon::new(icon).xsmall()))
+        .when(!label.remotes.is_empty(), |chip| {
+            chip.child(Icon::new(IconName::Cloud).xsmall())
+        })
+}
+
+fn render_change_counts(changes: ChangeCounts, palette: &Palette) -> impl IntoElement + use<> {
+    let count = |icon: IconName, count: usize, color: Hsla| {
+        (count > 0).then(|| {
+            h_flex()
+                .gap_1()
+                .text_color(color)
+                .child(Icon::new(icon).xsmall())
+                .child(count.to_string())
+        })
+    };
+    h_flex()
+        .gap_3()
+        .flex_shrink_0()
+        .text_xs()
+        .children(count(IconName::Pencil, changes.modified, palette.modified))
+        .children(count(IconName::Plus, changes.added, palette.added))
+        .children(count(IconName::Minus, changes.deleted, palette.danger))
+}

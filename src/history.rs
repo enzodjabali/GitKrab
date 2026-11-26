@@ -1,0 +1,493 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::git::{Commit, GitResult, Head, References, Remote, Repository, Stash, WorkingStatus};
+use crate::graph::{GraphNode, GraphRow, layout};
+
+const HEAD_REVISION: &str = "HEAD";
+const DETACHED_LABEL: &str = "HEAD";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefLabelKind {
+    DetachedHead,
+    Branch,
+    RemoteBranch,
+    Tag,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefLabel {
+    pub name: String,
+    pub kind: RefLabelKind,
+    pub is_current: bool,
+    pub is_local: bool,
+    pub remotes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryRow {
+    WorkingTree,
+    Commit {
+        commit: Commit,
+        labels: Vec<RefLabel>,
+    },
+    Stash {
+        commit: Commit,
+        stash: Stash,
+    },
+}
+
+impl HistoryRow {
+    pub fn commit(&self) -> Option<&Commit> {
+        match self {
+            HistoryRow::WorkingTree => None,
+            HistoryRow::Commit { commit, .. } | HistoryRow::Stash { commit, .. } => Some(commit),
+        }
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        self.commit().map(|commit| commit.id.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub head: Option<Head>,
+    pub head_id: Option<String>,
+    pub references: References,
+    pub remotes: Vec<Remote>,
+    pub stashes: Vec<Stash>,
+    pub status: WorkingStatus,
+    pub rows: Vec<HistoryRow>,
+    pub graph: Vec<GraphRow>,
+    pub lane_count: usize,
+    pub has_more: bool,
+}
+
+impl Snapshot {
+    pub fn load(repository: &Repository, limit: usize) -> GitResult<Self> {
+        let report = repository.status()?;
+        let remotes = repository.remotes()?;
+        let references = repository.references(&remotes)?;
+        let stashes = repository.stashes()?;
+        let head_id = match &report.head {
+            Head::Detached(id) => Some(id.clone()),
+            Head::Branch(name) => references
+                .branches
+                .iter()
+                .find(|branch| &branch.name == name)
+                .map(|branch| branch.target.clone()),
+            Head::Unborn(_) => None,
+        };
+
+        let revisions = revisions(&references, &stashes, head_id.is_some());
+        let mut commits = repository.log(&revisions, limit + 1)?;
+        let has_more = commits.len() > limit;
+        commits.truncate(limit);
+
+        let rows = build_rows(
+            commits,
+            &report.head,
+            &references,
+            &stashes,
+            !report.status.is_clean(),
+        );
+        let graph = build_graph(&rows, head_id.as_deref());
+        let lane_count = graph
+            .iter()
+            .map(|row| row.widest_lane() + 1)
+            .max()
+            .unwrap_or(0);
+
+        Ok(Self {
+            head: Some(report.head),
+            head_id,
+            references,
+            remotes,
+            stashes,
+            status: report.status,
+            rows,
+            graph,
+            lane_count,
+            has_more,
+        })
+    }
+
+    pub fn row_index(&self, id: &str) -> Option<usize> {
+        self.rows.iter().position(|row| row.id() == Some(id))
+    }
+
+    pub fn has_working_tree_row(&self) -> bool {
+        matches!(self.rows.first(), Some(HistoryRow::WorkingTree))
+    }
+}
+
+fn revisions(references: &References, stashes: &[Stash], has_head: bool) -> Vec<String> {
+    let mut revisions = Vec::new();
+    if has_head {
+        revisions.push(HEAD_REVISION.to_string());
+    }
+    revisions.extend(
+        references
+            .branches
+            .iter()
+            .map(|branch| format!("refs/heads/{}", branch.name)),
+    );
+    revisions.extend(
+        references
+            .remote_branches
+            .iter()
+            .map(|branch| format!("refs/remotes/{}", branch.full_name())),
+    );
+    revisions.extend(
+        references
+            .tags
+            .iter()
+            .map(|tag| format!("refs/tags/{}", tag.name)),
+    );
+    revisions.extend(stashes.iter().map(|stash| stash.id.clone()));
+    revisions
+}
+
+pub fn build_rows(
+    commits: Vec<Commit>,
+    head: &Head,
+    references: &References,
+    stashes: &[Stash],
+    has_changes: bool,
+) -> Vec<HistoryRow> {
+    let stash_by_id: HashMap<&str, &Stash> = stashes
+        .iter()
+        .map(|stash| (stash.id.as_str(), stash))
+        .collect();
+    let stash_internals: HashSet<&str> = stashes
+        .iter()
+        .flat_map(|stash| stash.parents.iter().skip(1))
+        .map(String::as_str)
+        .collect();
+    let mut labels = labels_by_commit(head, references);
+
+    let mut rows = Vec::with_capacity(commits.len() + 1);
+    if has_changes {
+        rows.push(HistoryRow::WorkingTree);
+    }
+    for mut commit in commits {
+        if stash_internals.contains(commit.id.as_str()) {
+            continue;
+        }
+        if let Some(stash) = stash_by_id.get(commit.id.as_str()) {
+            commit.parents.truncate(1);
+            rows.push(HistoryRow::Stash {
+                commit,
+                stash: (*stash).clone(),
+            });
+        } else {
+            let labels = labels.remove(commit.id.as_str()).unwrap_or_default();
+            rows.push(HistoryRow::Commit { commit, labels });
+        }
+    }
+    rows
+}
+
+fn labels_by_commit(head: &Head, references: &References) -> HashMap<String, Vec<RefLabel>> {
+    let mut labels: HashMap<String, Vec<RefLabel>> = HashMap::new();
+    if let Head::Detached(id) = head {
+        labels.entry(id.clone()).or_default().push(RefLabel {
+            name: DETACHED_LABEL.to_string(),
+            kind: RefLabelKind::DetachedHead,
+            is_current: true,
+            is_local: true,
+            remotes: Vec::new(),
+        });
+    }
+
+    let mut branches: Vec<_> = references.branches.iter().collect();
+    branches.sort_by_key(|branch| (!branch.is_head, branch.name.to_lowercase()));
+    let mut merged_remote_branches = HashSet::new();
+    for branch in branches {
+        let remotes: Vec<String> = references
+            .remote_branches
+            .iter()
+            .filter(|remote| remote.name == branch.name && remote.target == branch.target)
+            .map(|remote| {
+                merged_remote_branches.insert(remote.full_name());
+                remote.remote.clone()
+            })
+            .collect();
+        labels
+            .entry(branch.target.clone())
+            .or_default()
+            .push(RefLabel {
+                name: branch.name.clone(),
+                kind: RefLabelKind::Branch,
+                is_current: branch.is_head,
+                is_local: true,
+                remotes,
+            });
+    }
+
+    for branch in &references.remote_branches {
+        if merged_remote_branches.contains(&branch.full_name()) {
+            continue;
+        }
+        labels
+            .entry(branch.target.clone())
+            .or_default()
+            .push(RefLabel {
+                name: branch.full_name(),
+                kind: RefLabelKind::RemoteBranch,
+                is_current: false,
+                is_local: false,
+                remotes: vec![branch.remote.clone()],
+            });
+    }
+
+    for tag in &references.tags {
+        labels
+            .entry(tag.target.clone())
+            .or_default()
+            .push(RefLabel {
+                name: tag.name.clone(),
+                kind: RefLabelKind::Tag,
+                is_current: false,
+                is_local: true,
+                remotes: Vec::new(),
+            });
+    }
+    labels
+}
+
+fn build_graph(rows: &[HistoryRow], head_id: Option<&str>) -> Vec<GraphRow> {
+    const WORKING_TREE_ID: &str = "";
+    let head_parents: Vec<String> = head_id.map(str::to_string).into_iter().collect();
+    let nodes: Vec<GraphNode> = rows
+        .iter()
+        .map(|row| match row.commit() {
+            Some(commit) => GraphNode {
+                id: &commit.id,
+                parents: &commit.parents,
+            },
+            None => GraphNode {
+                id: WORKING_TREE_ID,
+                parents: &head_parents,
+            },
+        })
+        .collect();
+    layout(&nodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::test_support::TestRepository;
+    use crate::git::{Branch, RemoteBranch, Tag};
+
+    fn commit(id: &str, parents: &[&str]) -> Commit {
+        Commit {
+            id: id.to_string(),
+            parents: parents.iter().map(|parent| parent.to_string()).collect(),
+            author_name: "Ada".to_string(),
+            author_email: "ada@example.com".to_string(),
+            author_time: 0,
+            committer_name: "Ada".to_string(),
+            committer_email: "ada@example.com".to_string(),
+            commit_time: 0,
+            summary: id.to_string(),
+            body: String::new(),
+        }
+    }
+
+    fn branch(name: &str, target: &str, is_head: bool) -> Branch {
+        Branch {
+            name: name.to_string(),
+            target: target.to_string(),
+            upstream: None,
+            upstream_gone: false,
+            ahead: 0,
+            behind: 0,
+            is_head,
+        }
+    }
+
+    fn label_names(row: &HistoryRow) -> Vec<&str> {
+        match row {
+            HistoryRow::Commit { labels, .. } => {
+                labels.iter().map(|label| label.name.as_str()).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn merges_local_and_remote_labels_of_the_same_branch() {
+        let references = References {
+            branches: vec![branch("feature", "b", false), branch("main", "b", true)],
+            remote_branches: vec![
+                RemoteBranch {
+                    remote: "origin".to_string(),
+                    name: "main".to_string(),
+                    target: "b".to_string(),
+                },
+                RemoteBranch {
+                    remote: "origin".to_string(),
+                    name: "feature".to_string(),
+                    target: "a".to_string(),
+                },
+            ],
+            tags: vec![Tag {
+                name: "1.0.0".to_string(),
+                target: "a".to_string(),
+                annotated: true,
+            }],
+        };
+        let rows = build_rows(
+            vec![commit("b", &["a"]), commit("a", &[])],
+            &Head::Branch("main".to_string()),
+            &references,
+            &[],
+            false,
+        );
+
+        assert_eq!(label_names(&rows[0]), vec!["main", "feature"]);
+        assert_eq!(label_names(&rows[1]), vec!["origin/feature", "1.0.0"]);
+        let HistoryRow::Commit { labels, .. } = &rows[0] else {
+            panic!("expected a commit row");
+        };
+        assert!(labels[0].is_current);
+        assert_eq!(labels[0].remotes, vec!["origin"]);
+        assert!(labels[1].remotes.is_empty());
+    }
+
+    #[test]
+    fn hides_the_internal_commits_of_a_stash() {
+        let stash = Stash {
+            index: 0,
+            id: "stash".to_string(),
+            parents: vec![
+                "a".to_string(),
+                "index".to_string(),
+                "untracked".to_string(),
+            ],
+            message: "WIP on main".to_string(),
+            time: 0,
+        };
+        let rows = build_rows(
+            vec![
+                commit("stash", &["a", "index", "untracked"]),
+                commit("index", &["a"]),
+                commit("untracked", &[]),
+                commit("a", &[]),
+            ],
+            &Head::Branch("main".to_string()),
+            &References::default(),
+            &[stash],
+            true,
+        );
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], HistoryRow::WorkingTree);
+        assert!(matches!(&rows[1], HistoryRow::Stash { commit, .. } if commit.parents == ["a"]));
+        assert_eq!(rows[2].id(), Some("a"));
+    }
+
+    #[test]
+    fn labels_a_detached_head() {
+        let rows = build_rows(
+            vec![commit("a", &[])],
+            &Head::Detached("a".to_string()),
+            &References::default(),
+            &[],
+            false,
+        );
+
+        let HistoryRow::Commit { labels, .. } = &rows[0] else {
+            panic!("expected a commit row");
+        };
+        assert_eq!(labels[0].kind, RefLabelKind::DetachedHead);
+    }
+
+    #[test]
+    fn loads_a_snapshot_from_a_repository() {
+        let test = TestRepository::new();
+        test.commit_file("README.md", "one", "First commit");
+        test.git(&["tag", "1.0.0"]);
+        test.git(&["checkout", "--quiet", "-b", "feature"]);
+        test.commit_file("feature.txt", "feature", "Add the feature");
+        test.git(&["checkout", "--quiet", "main"]);
+        test.commit_file("README.md", "two", "Second commit");
+        test.git(&[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "feature",
+            "-m",
+            "Merge feature",
+        ]);
+        test.write("notes.txt", "draft");
+
+        let snapshot = Snapshot::load(&test.repository, 100).unwrap();
+
+        assert_eq!(snapshot.head, Some(Head::Branch("main".to_string())));
+        assert!(snapshot.has_working_tree_row());
+        assert_eq!(snapshot.rows.len(), 5);
+        assert_eq!(snapshot.graph.len(), 5);
+        assert_eq!(snapshot.lane_count, 2);
+        assert!(!snapshot.has_more);
+        assert_eq!(snapshot.status.unstaged.len(), 1);
+        let merge = snapshot.rows[1].commit().unwrap();
+        assert_eq!(merge.summary, "Merge feature");
+        assert_eq!(snapshot.head_id.as_deref(), Some(merge.id.as_str()));
+        assert_eq!(label_names(&snapshot.rows[1]), vec!["main"]);
+        assert_eq!(snapshot.row_index(&merge.id), Some(1));
+        let first = snapshot.rows.last().unwrap();
+        assert_eq!(label_names(first), vec!["1.0.0"]);
+    }
+
+    #[test]
+    fn limits_the_number_of_commits() {
+        let test = TestRepository::new();
+        for index in 0..5 {
+            test.commit_file("file.txt", &index.to_string(), &format!("Commit {index}"));
+        }
+
+        let snapshot = Snapshot::load(&test.repository, 3).unwrap();
+
+        assert_eq!(snapshot.rows.len(), 3);
+        assert!(snapshot.has_more);
+    }
+
+    #[test]
+    fn loads_an_empty_repository() {
+        let test = TestRepository::new();
+
+        let snapshot = Snapshot::load(&test.repository, 100).unwrap();
+
+        assert_eq!(snapshot.head, Some(Head::Unborn("main".to_string())));
+        assert!(snapshot.rows.is_empty());
+        assert_eq!(snapshot.head_id, None);
+    }
+
+    #[test]
+    fn shows_stashes_as_single_rows() {
+        let test = TestRepository::new();
+        test.commit_file("README.md", "one", "First commit");
+        test.write("README.md", "changed");
+        test.write("untracked.txt", "new");
+        test.git(&[
+            "stash",
+            "push",
+            "--quiet",
+            "--include-untracked",
+            "-m",
+            "Work in progress",
+        ]);
+
+        let snapshot = Snapshot::load(&test.repository, 100).unwrap();
+
+        assert_eq!(snapshot.rows.len(), 2);
+        assert!(matches!(
+            &snapshot.rows[0],
+            HistoryRow::Stash { stash, .. } if stash.message.ends_with("Work in progress")
+        ));
+        assert_eq!(snapshot.lane_count, 1);
+    }
+}
