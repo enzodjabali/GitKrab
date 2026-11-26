@@ -1,3 +1,5 @@
+mod search;
+
 use std::collections::VecDeque;
 
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
@@ -9,6 +11,8 @@ use crate::git::{
 use crate::history::{HistoryRow, Snapshot};
 use crate::settings::SettingsStore;
 use crate::undo::{CheckoutTarget, UndoableAction, reset_with_snapshot};
+
+pub use search::CommitSearch;
 
 const INITIAL_COMMIT_LIMIT: usize = 2000;
 const COMMIT_PAGE: usize = 2000;
@@ -90,6 +94,8 @@ pub struct RepositoryStore {
     operations: VecDeque<Operation>,
     activity: Option<&'static str>,
     select_head_after_refresh: bool,
+    reveal_after_refresh: Option<String>,
+    search: CommitSearch,
     undo_stack: Vec<UndoableAction>,
     redo_stack: Vec<UndoableAction>,
 }
@@ -111,6 +117,8 @@ impl RepositoryStore {
             operations: VecDeque::new(),
             activity: None,
             select_head_after_refresh: false,
+            reveal_after_refresh: None,
+            search: CommitSearch::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -158,6 +166,9 @@ impl RepositoryStore {
                             store.follow_opened_file(cx);
                         }
                         Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
+                    }
+                    if let Some(id) = store.reveal_after_refresh.take() {
+                        store.reveal(&id, cx);
                     }
                     cx.notify();
                 })

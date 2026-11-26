@@ -11,6 +11,7 @@ mod patch;
 mod refs;
 mod remote;
 mod repository;
+mod search;
 mod stash;
 mod status;
 mod tag;
@@ -25,5 +26,6 @@ pub use model::*;
 pub use patch::{Hunk, HunkSide, PatchTarget};
 pub use remote::PullMode;
 pub use repository::Repository;
+pub use search::SearchMatch;
 #[cfg(test)]
 pub use status::StatusReport;

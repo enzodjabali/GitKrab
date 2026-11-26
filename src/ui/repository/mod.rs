@@ -60,7 +60,7 @@ pub struct RepositoryView {
 impl RepositoryView {
     pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|cx| RepositoryStore::new(repository, cx));
-        let graph = cx.new(|cx| GraphView::new(store.clone(), cx));
+        let graph = cx.new(|cx| GraphView::new(store.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
         let details = cx.new(|cx| DetailsPanel::new(store.clone(), cx));
         let changes = cx.new(|cx| ChangesPanel::new(store.clone(), window, cx));
@@ -88,6 +88,12 @@ impl RepositoryView {
 
     pub fn run(&mut self, command: RepositoryCommand, window: &mut Window, cx: &mut Context<Self>) {
         command.run(&self.store, window, cx);
+    }
+
+    pub fn search_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.close_diff(cx));
+        self.graph
+            .update(cx, |graph, cx| graph.open_search(window, cx));
     }
 
     fn poll_for_changes(

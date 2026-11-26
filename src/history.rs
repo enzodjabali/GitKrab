@@ -116,6 +116,17 @@ impl Snapshot {
         })
     }
 
+    pub fn revisions(&self) -> Vec<String> {
+        revisions(&self.references, &self.stashes, self.head_id.is_some())
+    }
+
+    pub fn is_stash_internal(&self, id: &str) -> bool {
+        self.stashes
+            .iter()
+            .flat_map(|stash| stash.parents.iter().skip(1))
+            .any(|parent| parent == id)
+    }
+
     pub fn row_index(&self, id: &str) -> Option<usize> {
         self.rows.iter().position(|row| row.id() == Some(id))
     }
