@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::git::{
-    Commit, GitResult, Head, PendingOperation, References, Remote, Repository, Stash, WorkingStatus,
+    Branch, Commit, GitResult, Head, PendingOperation, References, Remote, RemoteBranch,
+    Repository, Stash, Tag, WorkingStatus,
 };
 use crate::graph::{GraphNode, GraphRow, layout};
 
@@ -23,6 +24,76 @@ pub struct RefLabel {
     pub is_current: bool,
     pub is_local: bool,
     pub remotes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefFilter {
+    hidden: HashSet<String>,
+    solo: HashSet<String>,
+}
+
+impl RefFilter {
+    pub fn is_active(&self) -> bool {
+        !self.hidden.is_empty() || !self.solo.is_empty()
+    }
+
+    pub fn shows(&self, reference: &str) -> bool {
+        if self.solo.is_empty() {
+            !self.hidden.contains(reference)
+        } else {
+            self.solo.contains(reference)
+        }
+    }
+
+    pub fn is_solo(&self, reference: &str) -> bool {
+        self.solo.contains(reference)
+    }
+
+    pub fn toggle_hidden(&mut self, reference: &str) {
+        self.solo.remove(reference);
+        if !self.hidden.remove(reference) {
+            self.hidden.insert(reference.to_string());
+        }
+    }
+
+    pub fn toggle_solo(&mut self, reference: &str) {
+        self.hidden.remove(reference);
+        if !self.solo.remove(reference) {
+            self.solo.insert(reference.to_string());
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.hidden.clear();
+        self.solo.clear();
+    }
+
+    fn visible_references(&self, references: &References) -> References {
+        References {
+            branches: references
+                .branches
+                .iter()
+                .filter(|branch| branch.is_head || self.shows(&branch.reference()))
+                .cloned()
+                .collect(),
+            remote_branches: references
+                .remote_branches
+                .iter()
+                .filter(|branch| self.shows(&branch.reference()))
+                .cloned()
+                .collect(),
+            tags: references
+                .tags
+                .iter()
+                .filter(|tag| self.shows(&tag.reference()))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn visible_stashes<'a>(&self, stashes: &'a [Stash]) -> &'a [Stash] {
+        if self.solo.is_empty() { stashes } else { &[] }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +131,7 @@ pub struct Snapshot {
     pub stashes: Vec<Stash>,
     pub status: WorkingStatus,
     pub pending: Option<PendingOperation>,
+    pub filter: RefFilter,
     pub rows: Vec<HistoryRow>,
     pub graph: Vec<GraphRow>,
     pub lane_count: usize,
@@ -67,7 +139,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn load(repository: &Repository, limit: usize) -> GitResult<Self> {
+    pub fn load(repository: &Repository, limit: usize, filter: RefFilter) -> GitResult<Self> {
         let report = repository.status()?;
         let remotes = repository.remotes()?;
         let references = repository.references(&remotes)?;
@@ -82,7 +154,9 @@ impl Snapshot {
             Head::Unborn(_) => None,
         };
 
-        let revisions = revisions(&references, &stashes, head_id.is_some());
+        let visible_references = filter.visible_references(&references);
+        let visible_stashes = filter.visible_stashes(&stashes);
+        let revisions = revisions(&visible_references, visible_stashes, head_id.is_some());
         let mut commits = repository.log(&revisions, limit + 1)?;
         let has_more = commits.len() > limit;
         commits.truncate(limit);
@@ -90,8 +164,8 @@ impl Snapshot {
         let rows = build_rows(
             commits,
             &report.head,
-            &references,
-            &stashes,
+            &visible_references,
+            visible_stashes,
             !report.status.is_clean(),
         );
         let graph = build_graph(&rows, head_id.as_deref());
@@ -109,6 +183,7 @@ impl Snapshot {
             stashes,
             status: report.status,
             pending: repository.pending_operation(),
+            filter,
             rows,
             graph,
             lane_count,
@@ -117,7 +192,11 @@ impl Snapshot {
     }
 
     pub fn revisions(&self) -> Vec<String> {
-        revisions(&self.references, &self.stashes, self.head_id.is_some())
+        revisions(
+            &self.filter.visible_references(&self.references),
+            self.filter.visible_stashes(&self.stashes),
+            self.head_id.is_some(),
+        )
     }
 
     pub fn is_stash_internal(&self, id: &str) -> bool {
@@ -165,24 +244,14 @@ fn revisions(references: &References, stashes: &[Stash], has_head: bool) -> Vec<
     if has_head {
         revisions.push(HEAD_REVISION.to_string());
     }
-    revisions.extend(
-        references
-            .branches
-            .iter()
-            .map(|branch| format!("refs/heads/{}", branch.name)),
-    );
+    revisions.extend(references.branches.iter().map(Branch::reference));
     revisions.extend(
         references
             .remote_branches
             .iter()
-            .map(|branch| format!("refs/remotes/{}", branch.full_name())),
+            .map(RemoteBranch::reference),
     );
-    revisions.extend(
-        references
-            .tags
-            .iter()
-            .map(|tag| format!("refs/tags/{}", tag.name)),
-    );
+    revisions.extend(references.tags.iter().map(Tag::reference));
     revisions.extend(stashes.iter().map(|stash| stash.id.clone()));
     revisions
 }
@@ -318,7 +387,6 @@ fn build_graph(rows: &[HistoryRow], head_id: Option<&str>) -> Vec<GraphRow> {
 mod tests {
     use super::*;
     use crate::git::test_support::TestRepository;
-    use crate::git::{Branch, RemoteBranch, Tag};
 
     fn commit(id: &str, parents: &[&str]) -> Commit {
         Commit {
@@ -532,7 +600,7 @@ mod tests {
         ]);
         test.write("notes.txt", "draft");
 
-        let snapshot = Snapshot::load(&test.repository, 100).unwrap();
+        let snapshot = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
 
         assert_eq!(snapshot.head, Some(Head::Branch("main".to_string())));
         assert!(snapshot.has_working_tree_row());
@@ -551,13 +619,70 @@ mod tests {
     }
 
     #[test]
+    fn hides_and_solos_references() {
+        let mut filter = RefFilter::default();
+        assert!(!filter.is_active());
+        assert!(filter.shows("refs/heads/topic"));
+
+        filter.toggle_hidden("refs/heads/topic");
+        assert!(filter.is_active());
+        assert!(!filter.shows("refs/heads/topic"));
+        assert!(filter.shows("refs/heads/main"));
+
+        filter.toggle_solo("refs/heads/topic");
+        assert!(filter.is_solo("refs/heads/topic"));
+        assert!(filter.shows("refs/heads/topic"));
+        assert!(!filter.shows("refs/heads/main"));
+
+        filter.toggle_solo("refs/heads/topic");
+        assert!(!filter.is_active());
+
+        filter.toggle_hidden("refs/tags/1.0.0");
+        filter.clear();
+        assert!(filter.shows("refs/tags/1.0.0"));
+    }
+
+    #[test]
+    fn leaves_hidden_branches_out_of_the_history() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a", "First");
+        test.git(&["checkout", "--quiet", "-b", "topic"]);
+        test.commit_file("b.txt", "b", "Topic work");
+        test.git(&["checkout", "--quiet", "main"]);
+        let summaries = |snapshot: &Snapshot| -> Vec<String> {
+            snapshot
+                .rows
+                .iter()
+                .filter_map(HistoryRow::commit)
+                .map(|commit| commit.summary.clone())
+                .collect()
+        };
+        let mut filter = RefFilter::default();
+
+        filter.toggle_hidden("refs/heads/topic");
+        let hidden = Snapshot::load(&test.repository, 100, filter.clone()).unwrap();
+        assert_eq!(summaries(&hidden), vec!["First"]);
+        assert_eq!(hidden.references.branches.len(), 2);
+        assert_eq!(hidden.revisions(), vec!["HEAD", "refs/heads/main"]);
+
+        filter.toggle_solo("refs/heads/topic");
+        let solo = Snapshot::load(&test.repository, 100, filter.clone()).unwrap();
+        assert_eq!(summaries(&solo), vec!["Topic work", "First"]);
+        assert_eq!(label_names(&solo.rows[1]), vec!["main"]);
+
+        filter.toggle_hidden("refs/heads/main");
+        let current = Snapshot::load(&test.repository, 100, filter).unwrap();
+        assert_eq!(label_names(&current.rows[1]), vec!["main"]);
+    }
+
+    #[test]
     fn limits_the_number_of_commits() {
         let test = TestRepository::new();
         for index in 0..5 {
             test.commit_file("file.txt", &index.to_string(), &format!("Commit {index}"));
         }
 
-        let snapshot = Snapshot::load(&test.repository, 3).unwrap();
+        let snapshot = Snapshot::load(&test.repository, 3, RefFilter::default()).unwrap();
 
         assert_eq!(snapshot.rows.len(), 3);
         assert!(snapshot.has_more);
@@ -567,7 +692,7 @@ mod tests {
     fn loads_an_empty_repository() {
         let test = TestRepository::new();
 
-        let snapshot = Snapshot::load(&test.repository, 100).unwrap();
+        let snapshot = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
 
         assert_eq!(snapshot.head, Some(Head::Unborn("main".to_string())));
         assert!(snapshot.rows.is_empty());
@@ -589,7 +714,7 @@ mod tests {
             "Work in progress",
         ]);
 
-        let snapshot = Snapshot::load(&test.repository, 100).unwrap();
+        let snapshot = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
 
         assert_eq!(snapshot.rows.len(), 2);
         assert!(matches!(

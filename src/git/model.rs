@@ -62,6 +62,12 @@ pub struct Branch {
     pub is_head: bool,
 }
 
+impl Branch {
+    pub fn reference(&self) -> String {
+        format!("refs/heads/{}", self.name)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteBranch {
     pub remote: String,
@@ -73,6 +79,10 @@ impl RemoteBranch {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.remote, self.name)
     }
+
+    pub fn reference(&self) -> String {
+        format!("refs/remotes/{}/{}", self.remote, self.name)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +90,12 @@ pub struct Tag {
     pub name: String,
     pub target: String,
     pub annotated: bool,
+}
+
+impl Tag {
+    pub fn reference(&self) -> String {
+        format!("refs/tags/{}", self.name)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
