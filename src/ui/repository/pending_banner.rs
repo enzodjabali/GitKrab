@@ -5,6 +5,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px};
 
 use crate::theme::{Palette, mix};
+use crate::ui::repository::dialogs::confirm;
 use crate::ui::repository::store::RepositoryStore;
 
 const BANNER_HEIGHT: f32 = 40.;
@@ -50,8 +51,18 @@ pub fn render_pending_banner(
                         .small()
                         .label("Skip")
                         .disabled(busy)
-                        .on_click(move |_, _, cx| {
-                            skip_store.update(cx, |store, cx| store.skip_operation(cx));
+                        .on_click(move |_, window, cx| {
+                            let store = skip_store.clone();
+                            confirm(
+                                "Skip the commit",
+                                "Skip the commit being applied and discard its changes, \
+                                 including resolved conflicts? This cannot be undone."
+                                    .to_string(),
+                                "Skip",
+                                window,
+                                cx,
+                                move |cx| store.update(cx, |store, cx| store.skip_operation(cx)),
+                            );
                         }),
                 )
             })
@@ -61,8 +72,20 @@ pub fn render_pending_banner(
                     .danger()
                     .label("Abort")
                     .disabled(busy)
-                    .on_click(move |_, _, cx| {
-                        abort_store.update(cx, |store, cx| store.abort_operation(cx));
+                    .on_click(move |_, window, cx| {
+                        let store = abort_store.clone();
+                        confirm(
+                            "Abort the operation",
+                            format!(
+                                "{} is in progress. Abort it and discard its changes, \
+                                 including resolved conflicts? This cannot be undone.",
+                                pending.label()
+                            ),
+                            "Abort",
+                            window,
+                            cx,
+                            move |cx| store.update(cx, |store, cx| store.abort_operation(cx)),
+                        );
                     }),
             )
             .child(
