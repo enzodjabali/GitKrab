@@ -26,6 +26,18 @@ pub struct RefLabel {
     pub remotes: Vec<String>,
 }
 
+impl RefLabel {
+    pub fn reference(&self) -> Option<String> {
+        let namespace = match self.kind {
+            RefLabelKind::Branch => "refs/heads",
+            RefLabelKind::RemoteBranch => "refs/remotes",
+            RefLabelKind::Tag => "refs/tags",
+            RefLabelKind::DetachedHead => return None,
+        };
+        Some(format!("{namespace}/{}", self.name))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RefFilter {
     hidden: HashSet<String>,
@@ -538,6 +550,49 @@ mod tests {
         assert!(labels[0].is_current);
         assert_eq!(labels[0].remotes, vec!["origin"]);
         assert!(labels[1].remotes.is_empty());
+    }
+
+    #[test]
+    fn labels_name_their_full_reference() {
+        let references = References {
+            branches: vec![branch("release", "b", false)],
+            remote_branches: vec![RemoteBranch {
+                remote: "origin".to_string(),
+                name: "release".to_string(),
+                target: "a".to_string(),
+            }],
+            tags: vec![Tag {
+                name: "release".to_string(),
+                target: "a".to_string(),
+                annotated: false,
+            }],
+        };
+        let rows = build_rows(
+            vec![commit("b", &["a"]), commit("a", &[])],
+            &Head::Detached("a".to_string()),
+            &references,
+            &[],
+            false,
+        );
+
+        let label_references = |row: &HistoryRow| match row {
+            HistoryRow::Commit { labels, .. } => {
+                labels.iter().map(RefLabel::reference).collect::<Vec<_>>()
+            }
+            _ => panic!("expected a commit row"),
+        };
+        assert_eq!(
+            label_references(&rows[0]),
+            vec![Some("refs/heads/release".to_string())]
+        );
+        assert_eq!(
+            label_references(&rows[1]),
+            vec![
+                None,
+                Some("refs/remotes/origin/release".to_string()),
+                Some("refs/tags/release".to_string()),
+            ]
+        );
     }
 
     #[test]

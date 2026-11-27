@@ -125,9 +125,23 @@ impl Repository {
 
     pub fn merge(&self, reference: &str, fast_forward: bool) -> GitResult<()> {
         let strategy = if fast_forward { "--ff" } else { "--no-ff" };
+        let name = self.shortest_unambiguous_name(reference);
         self.git()
-            .args(["merge", "--no-edit", strategy, reference])
+            .args(["merge", "--no-edit", strategy, &name])
             .run()
+    }
+
+    fn shortest_unambiguous_name(&self, reference: &str) -> String {
+        if !reference.starts_with("refs/") {
+            return reference.to_string();
+        }
+        self.git()
+            .args(["rev-parse", "--abbrev-ref=strict", reference])
+            .text()
+            .map(|name| name.trim().to_string())
+            .ok()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| reference.to_string())
     }
 
     pub fn rebase(&self, onto: &str) -> GitResult<()> {
@@ -225,6 +239,44 @@ mod tests {
             test.git(&["rev-list", "--count", "--merges", "HEAD"])
                 .trim(),
             "1"
+        );
+    }
+
+    #[test]
+    fn integrates_a_branch_that_shares_its_name_with_a_tag() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["tag", "release"]);
+        test.repository
+            .create_branch("release", "HEAD", true)
+            .unwrap();
+        let release = test.commit_file("b.txt", "b\n", "Release work");
+        test.repository
+            .create_branch("feature", "main", true)
+            .unwrap();
+        test.commit_file("c.txt", "c\n", "Feature work");
+        test.repository.checkout("main").unwrap();
+        test.commit_file("d.txt", "d\n", "Main work");
+        let last_message = || test.git(&["log", "-1", "--format=%s"]).trim().to_string();
+
+        test.repository.merge("refs/heads/feature", false).unwrap();
+        assert_eq!(last_message(), "Merge branch 'feature'");
+        test.repository.merge("refs/heads/release", false).unwrap();
+        assert_eq!(last_message(), "Merge branch 'heads/release'");
+        assert_eq!(test.git(&["rev-parse", "HEAD^2"]).trim(), release);
+
+        test.repository
+            .create_branch("from-release", "refs/heads/release", false)
+            .unwrap();
+        assert_eq!(test.repository.resolve("from-release").unwrap(), release);
+
+        test.repository
+            .rebase_branch("feature", "refs/heads/release")
+            .unwrap();
+        assert_eq!(
+            test.git(&["merge-base", "refs/heads/feature", "refs/heads/release"])
+                .trim(),
+            release
         );
     }
 

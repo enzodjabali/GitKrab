@@ -15,6 +15,7 @@ const DIALOG_WIDTH: f32 = 460.;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraggedReference {
     pub name: String,
+    pub reference: String,
     pub is_local_branch: bool,
 }
 
@@ -85,7 +86,7 @@ fn open_drop_dialog(
         let title: SharedString = format!("{} onto {}", source.name, target.name).into();
         let merge = source.can_merge_into(&target).then(|| {
             let store = store.clone();
-            let merged = source.name.clone();
+            let merged = source.reference.clone();
             let into = target.name.clone();
             choice(
                 "merge-dropped",
@@ -100,7 +101,7 @@ fn open_drop_dialog(
         let rebase = source.can_rebase_onto(&target).then(|| {
             let store = store.clone();
             let rebased = source.name.clone();
-            let onto = target.name.clone();
+            let onto = target.reference.clone();
             choice(
                 "rebase-dropped",
                 IconName::GitPullRequestArrow,
@@ -161,6 +162,7 @@ mod tests {
     fn reference(name: &str, is_local_branch: bool) -> DraggedReference {
         DraggedReference {
             name: name.to_string(),
+            reference: format!("refs/{name}"),
             is_local_branch,
         }
     }

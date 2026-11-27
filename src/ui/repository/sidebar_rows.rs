@@ -64,6 +64,7 @@ impl SidebarReference {
         };
         Some(DraggedReference {
             name,
+            reference: self.reference()?,
             is_local_branch,
         })
     }
