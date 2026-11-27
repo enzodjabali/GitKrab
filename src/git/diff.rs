@@ -80,9 +80,14 @@ impl Repository {
                 .arg(&change.path)
                 .accept_exit_code(1);
         }
-        let command = self
-            .git()
-            .args(["diff", "--find-renames", "--no-ext-diff", &unified]);
+        let command = self.git().args([
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "diff",
+            "--find-renames",
+            "--no-ext-diff",
+            &unified,
+        ]);
         let command = if staged {
             command.arg("--cached")
         } else {
@@ -140,8 +145,38 @@ pub fn parse_name_status(output: &str) -> Vec<FileChange> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
     use super::*;
     use crate::git::test_support::TestRepository;
+
+    #[test]
+    fn reads_a_file_patch_without_rewriting_the_index() {
+        let test = TestRepository::new();
+        test.commit_file("notes.txt", "first\n", "Add notes");
+        std::fs::File::options()
+            .write(true)
+            .open(test.repository.root().join("notes.txt"))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let index = test.repository.git_directory().join("index");
+        let before = std::fs::read(&index).unwrap();
+        let change = FileChange {
+            path: "notes.txt".to_string(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+        };
+        let patch = test
+            .repository
+            .working_file_patch(&change, false, 3)
+            .unwrap();
+        assert!(patch.is_empty());
+        assert!(
+            std::fs::read(&index).unwrap() == before,
+            "reading the patch rewrote the index"
+        );
+    }
 
     #[test]
     fn parses_name_status_entries_sorted_by_path() {

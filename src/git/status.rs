@@ -16,7 +16,6 @@ impl Repository {
     pub fn status(&self) -> GitResult<StatusReport> {
         let output = self
             .git()
-            .env("GIT_OPTIONAL_LOCKS", "0")
             .args([
                 "status",
                 "--porcelain=v2",
