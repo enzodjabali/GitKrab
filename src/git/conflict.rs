@@ -90,9 +90,12 @@ impl Repository {
         self.git().args(["add", "--", path]).run()
     }
 
-    pub fn working_file(&self, path: &str) -> GitResult<String> {
+    pub fn working_file(&self, path: &str) -> GitResult<Option<String>> {
         let bytes = std::fs::read(self.root().join(path))?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        if bytes.contains(&0) {
+            return Ok(None);
+        }
+        Ok(String::from_utf8(bytes).ok())
     }
 }
 
@@ -139,8 +142,14 @@ mod tests {
             test.repository
                 .working_file("a.txt")
                 .unwrap()
+                .unwrap()
                 .contains("<<<<<<<")
         );
+        test.write("latin.txt", "x");
+        std::fs::write(test.repository.root().join("latin.txt"), b"caf\xe9\n").unwrap();
+        assert_eq!(test.repository.working_file("latin.txt").unwrap(), None);
+        std::fs::write(test.repository.root().join("logo.png"), b"\x89PNG\0\0").unwrap();
+        assert_eq!(test.repository.working_file("logo.png").unwrap(), None);
     }
 
     #[test]

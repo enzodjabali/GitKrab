@@ -2,7 +2,7 @@ use super::error::GitResult;
 use super::model::{ChangeKind, FileChange};
 use super::repository::Repository;
 
-const HUNK_PREFIX: &str = "@@ ";
+const HUNK_PREFIX: &[u8] = b"@@ ";
 const HUNK_CONTEXT_LINES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub enum HunkSide {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hunk {
-    pub patch: String,
+    pub patch: Vec<u8>,
     pub side: HunkSide,
     pub line: usize,
     pub added: usize,
@@ -31,11 +31,11 @@ impl Repository {
         if change.kind == ChangeKind::Untracked {
             return Ok(Vec::new());
         }
-        let patch = self.working_file_patch(change, staged, HUNK_CONTEXT_LINES)?;
+        let patch = self.working_file_patch_bytes(change, staged, HUNK_CONTEXT_LINES)?;
         Ok(split_hunks(&patch))
     }
 
-    pub fn apply_patch(&self, patch: &str, target: PatchTarget, reverse: bool) -> GitResult<()> {
+    pub fn apply_patch(&self, patch: &[u8], target: PatchTarget, reverse: bool) -> GitResult<()> {
         let mut command = self.git().args(["apply", "--whitespace=nowarn"]);
         if target == PatchTarget::Index {
             command = command.arg("--cached");
@@ -43,16 +43,16 @@ impl Repository {
         if reverse {
             command = command.arg("--reverse");
         }
-        command.arg("-").input(patch).run()
+        command.arg("-").input(patch.to_vec()).run()
     }
 }
 
-pub fn split_hunks(patch: &str) -> Vec<Hunk> {
-    let lines: Vec<&str> = patch.split('\n').collect();
+pub fn split_hunks(patch: &[u8]) -> Vec<Hunk> {
+    let lines: Vec<&[u8]> = patch.split(|byte| *byte == b'\n').collect();
     let Some(first_hunk) = lines.iter().position(|line| line.starts_with(HUNK_PREFIX)) else {
         return Vec::new();
     };
-    let header = lines[..first_hunk].join("\n");
+    let header = lines[..first_hunk].join(&b'\n');
     let mut hunks = Vec::new();
     let mut start = first_hunk;
     while start < lines.len() {
@@ -60,7 +60,7 @@ pub fn split_hunks(patch: &str) -> Vec<Hunk> {
             .iter()
             .position(|line| line.starts_with(HUNK_PREFIX))
             .map_or(lines.len(), |offset| start + 1 + offset);
-        let body: Vec<&str> = lines[start..end]
+        let body: Vec<&[u8]> = lines[start..end]
             .iter()
             .copied()
             .filter(|line| !line.is_empty() || end < lines.len())
@@ -73,7 +73,7 @@ pub fn split_hunks(patch: &str) -> Vec<Hunk> {
     hunks
 }
 
-fn build_hunk(header: &str, lines: &[&str]) -> Option<Hunk> {
+fn build_hunk(header: &[u8], lines: &[&[u8]]) -> Option<Hunk> {
     let (old_start, new_start) = parse_hunk_header(lines.first()?)?;
     let mut old_line = old_start;
     let mut new_line = new_start;
@@ -82,18 +82,18 @@ fn build_hunk(header: &str, lines: &[&str]) -> Option<Hunk> {
     let mut added = 0;
     let mut removed = 0;
     for line in &lines[1..] {
-        match line.chars().next() {
-            Some('+') => {
+        match line.first() {
+            Some(b'+') => {
                 last_added = Some(new_line);
                 new_line += 1;
                 added += 1;
             }
-            Some('-') => {
+            Some(b'-') => {
                 last_removed = Some(old_line);
                 old_line += 1;
                 removed += 1;
             }
-            Some('\\') => {}
+            Some(b'\\') => {}
             _ => {
                 old_line += 1;
                 new_line += 1;
@@ -105,8 +105,12 @@ fn build_hunk(header: &str, lines: &[&str]) -> Option<Hunk> {
         (None, Some(line)) => (HunkSide::Original, line),
         (None, None) => return None,
     };
+    let mut patch = header.to_vec();
+    patch.push(b'\n');
+    patch.extend(lines.join(&b'\n'));
+    patch.push(b'\n');
     Some(Hunk {
-        patch: format!("{header}\n{}\n", lines.join("\n")),
+        patch,
         side,
         line,
         added,
@@ -114,13 +118,16 @@ fn build_hunk(header: &str, lines: &[&str]) -> Option<Hunk> {
     })
 }
 
-fn parse_hunk_header(header: &str) -> Option<(usize, usize)> {
-    let mut ranges = header.strip_prefix(HUNK_PREFIX)?.split(' ');
+fn parse_hunk_header(header: &[u8]) -> Option<(usize, usize)> {
+    let mut ranges = header
+        .strip_prefix(HUNK_PREFIX)?
+        .split(|byte| *byte == b' ')
+        .map(|range| std::str::from_utf8(range).ok());
     let start_of = |range: &str, sign: char| -> Option<usize> {
         range.strip_prefix(sign)?.split(',').next()?.parse().ok()
     };
-    let old_start = start_of(ranges.next()?, '-')?;
-    let new_start = start_of(ranges.next()?, '+')?;
+    let old_start = start_of(ranges.next()??, '-')?;
+    let new_start = start_of(ranges.next()??, '+')?;
     Some((old_start, new_start))
 }
 
@@ -131,36 +138,60 @@ mod tests {
 
     const PATCH: &str = "diff --git a/file.txt b/file.txt\nindex 111..222 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1,4 +1,4 @@\n one\n-two\n+2\n three\n four\n@@ -10,3 +10,2 @@ context\n ten\n-eleven\n twelve\n";
 
+    fn text(patch: &[u8]) -> String {
+        String::from_utf8(patch.to_vec()).unwrap()
+    }
+
     #[test]
     fn splits_a_patch_into_hunks_that_apply_alone() {
-        let hunks = split_hunks(PATCH);
+        let hunks = split_hunks(PATCH.as_bytes());
 
         assert_eq!(hunks.len(), 2);
+        assert!(text(&hunks[0].patch).starts_with("diff --git a/file.txt b/file.txt\n"));
         assert!(
-            hunks[0]
-                .patch
-                .starts_with("diff --git a/file.txt b/file.txt\n")
-        );
-        assert!(
-            hunks[0]
-                .patch
-                .ends_with("@@ -1,4 +1,4 @@\n one\n-two\n+2\n three\n four\n")
+            text(&hunks[0].patch).ends_with("@@ -1,4 +1,4 @@\n one\n-two\n+2\n three\n four\n")
         );
         assert_eq!((hunks[0].side, hunks[0].line), (HunkSide::Modified, 2));
         assert_eq!((hunks[0].added, hunks[0].removed), (1, 1));
         assert!(
-            hunks[1]
-                .patch
-                .contains("@@ -10,3 +10,2 @@ context\n ten\n-eleven\n twelve\n")
+            text(&hunks[1].patch).contains("@@ -10,3 +10,2 @@ context\n ten\n-eleven\n twelve\n")
         );
         assert_eq!((hunks[1].side, hunks[1].line), (HunkSide::Original, 11));
-        assert!(!hunks[1].patch.contains("-two"));
+        assert!(!text(&hunks[1].patch).contains("-two"));
     }
 
     #[test]
     fn ignores_patches_without_hunks() {
-        assert!(split_hunks("").is_empty());
-        assert!(split_hunks("diff --git a/a b/a\nBinary files a/a and b/a differ\n").is_empty());
+        assert!(split_hunks(b"").is_empty());
+        assert!(split_hunks(b"diff --git a/a b/a\nBinary files a/a and b/a differ\n").is_empty());
+    }
+
+    #[test]
+    fn stages_a_hunk_with_bytes_that_are_not_utf8() {
+        let test = TestRepository::new();
+        let mut original = b"title=Menu\nopen=Ouvrir\n".to_vec();
+        test.commit_file("messages.properties", "title=Menu\nopen=Ouvrir\n", "First");
+        original.extend_from_slice(b"close=Ferm\xe9\n");
+        std::fs::write(
+            test.repository.root().join("messages.properties"),
+            &original,
+        )
+        .unwrap();
+        let change = test.repository.status().unwrap().status.unstaged[0].clone();
+        let hunks = test.repository.working_hunks(&change, false).unwrap();
+
+        test.repository
+            .apply_patch(&hunks[0].patch, PatchTarget::Index, false)
+            .unwrap();
+
+        let staged = test
+            .repository
+            .git()
+            .args(["show", ":messages.properties"])
+            .output()
+            .unwrap();
+        assert_eq!(staged, original);
+        assert!(test.repository.status().unwrap().status.unstaged.is_empty());
     }
 
     fn numbered_lines(changed: &[usize]) -> String {

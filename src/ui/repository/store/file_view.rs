@@ -69,6 +69,7 @@ impl RepositoryStore {
             source: DiffSource::Commit(revision.commit.id.clone()),
             patch: None,
             hunks: Vec::new(),
+            not_text: false,
         });
         self.inspection.blame = None;
         self.inspection.generation += 1;

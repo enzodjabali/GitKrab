@@ -1,3 +1,4 @@
+use super::command::GitCommand;
 use super::error::GitResult;
 use super::model::{ChangeKind, Commit, FileChange};
 use super::repository::Repository;
@@ -50,6 +51,26 @@ impl Repository {
         staged: bool,
         context_lines: usize,
     ) -> GitResult<String> {
+        self.working_file_patch_command(change, staged, context_lines)
+            .text()
+    }
+
+    pub fn working_file_patch_bytes(
+        &self,
+        change: &FileChange,
+        staged: bool,
+        context_lines: usize,
+    ) -> GitResult<Vec<u8>> {
+        self.working_file_patch_command(change, staged, context_lines)
+            .output()
+    }
+
+    fn working_file_patch_command(
+        &self,
+        change: &FileChange,
+        staged: bool,
+        context_lines: usize,
+    ) -> GitCommand {
         let unified = format!("--unified={context_lines}");
         if change.kind == ChangeKind::Untracked {
             return self
@@ -57,8 +78,7 @@ impl Repository {
                 .args(["diff", "--no-index", "--no-ext-diff", &unified, "--"])
                 .arg(NULL_DEVICE)
                 .arg(&change.path)
-                .accept_exit_code(1)
-                .text();
+                .accept_exit_code(1);
         }
         let command = self
             .git()
@@ -72,7 +92,6 @@ impl Repository {
             .arg("--")
             .args(change.old_path.as_ref())
             .arg(&change.path)
-            .text()
     }
 
     fn comparison_base(&self, commit: &Commit) -> GitResult<String> {
