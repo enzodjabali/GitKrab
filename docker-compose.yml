@@ -9,7 +9,11 @@ services:
       - XDG_RUNTIME_DIR
       - SSH_AUTH_SOCK
       - HOME
+      - TZ
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix
       - ${XDG_RUNTIME_DIR}:${XDG_RUNTIME_DIR}
       - ${HOME}:${HOME}
+      - /etc/passwd:/etc/passwd:ro
+      - /etc/group:/etc/group:ro
+      - /etc/localtime:/etc/localtime:ro
