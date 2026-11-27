@@ -602,14 +602,10 @@ fn render_label(
     let activated_label = label.clone();
     let menu_store = store.clone();
     let menu_label = label.clone();
-    let dragged = match label.kind {
-        RefLabelKind::Branch => Some(true),
-        RefLabelKind::RemoteBranch | RefLabelKind::Tag => Some(false),
-        RefLabelKind::DetachedHead => None,
-    }
-    .map(|is_local_branch| DraggedReference {
+    let dragged = label.reference().map(|reference| DraggedReference {
         name: label.name.clone(),
-        is_local_branch,
+        reference,
+        is_local_branch: label.kind == RefLabelKind::Branch,
     });
     let chip = h_flex().id(("label", index));
     let chip = match dragged {

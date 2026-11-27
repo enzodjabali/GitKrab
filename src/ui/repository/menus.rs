@@ -135,17 +135,23 @@ fn current_name(store: &Store, cx: &App) -> String {
     }
 }
 
-fn integration_items(menu: PopupMenu, store: &Store, reference: &str, cx: &App) -> PopupMenu {
+fn integration_items(
+    menu: PopupMenu,
+    store: &Store,
+    name: &str,
+    reference: String,
+    cx: &App,
+) -> PopupMenu {
     let current = current_name(store, cx);
-    let merged = reference.to_string();
-    let rebased = reference.to_string();
+    let merged = reference.clone();
+    let rebased = reference;
     menu.item(run(
-        format!("Merge {reference} into {current}"),
+        format!("Merge {name} into {current}"),
         store,
         move |store, cx| store.merge(merged.clone(), cx),
     ))
     .item(run(
-        format!("Rebase {current} onto {reference}"),
+        format!("Rebase {current} onto {name}"),
         store,
         move |store, cx| store.rebase(rebased.clone(), cx),
     ))
@@ -159,9 +165,9 @@ pub fn branch_menu(menu: PopupMenu, store: &Store, branch: &Branch, cx: &App) ->
         menu = menu.item(run("Checkout", store, move |store, cx| {
             store.checkout_branch(checked_out.clone(), cx)
         }));
-        menu = integration_items(menu, store, &name, cx).separator();
+        menu = integration_items(menu, store, &name, branch.reference(), cx).separator();
     }
-    let start_point = name.clone();
+    let start_point = branch.reference();
     let renamed = name.clone();
     menu = menu
         .item(open(
@@ -210,7 +216,7 @@ pub fn remote_branch_menu(
     let menu = menu.item(run("Checkout", store, move |store, cx| {
         store.checkout_remote_branch(checked_out.clone(), cx)
     }));
-    integration_items(menu, store, &full_name, cx)
+    integration_items(menu, store, &full_name, branch.reference(), cx)
         .separator()
         .item(open(
             format!("Delete {full_name}"),
