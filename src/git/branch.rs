@@ -33,6 +33,21 @@ impl Repository {
         self.resolve("HEAD").ok()
     }
 
+    pub fn current_branch(&self) -> Option<String> {
+        self.git()
+            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .text()
+            .ok()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+    }
+
+    pub fn reset_keeping_changes(&self, commit: &str) -> GitResult<()> {
+        self.git()
+            .args(["reset", "--quiet", "--keep", commit, "--"])
+            .run()
+    }
+
     pub fn checkout(&self, reference: &str) -> GitResult<()> {
         self.git()
             .args(["checkout", "--quiet", reference, "--"])

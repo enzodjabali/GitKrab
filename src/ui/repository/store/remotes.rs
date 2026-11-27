@@ -165,10 +165,11 @@ impl RepositoryStore {
 
     pub fn remove_remote(&mut self, remote: Remote, cx: &mut Context<Self>) {
         self.enqueue_recorded("Removing the remote", cx, move |repository| {
+            let state = repository.remote_state(&remote.name)?;
             repository.remove_remote(&remote.name)?;
             Ok(UndoableAction::RemoveRemote {
                 name: remote.name,
-                url: remote.url,
+                state,
             })
         });
     }

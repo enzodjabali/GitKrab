@@ -25,6 +25,7 @@ pub mod test_support;
 
 pub use blame::{Blame, BlameCommit};
 pub use branch::ResetMode;
+pub use changes::DiscardSnapshot;
 pub use conflict::{ConflictSide, PendingOperation};
 pub use error::{GitError, GitResult};
 pub use file_history::FileRevision;
@@ -32,7 +33,7 @@ pub use identity::Identity;
 pub use model::*;
 pub use patch::{Hunk, HunkSide, PatchTarget};
 pub use rebase::{RebaseAction, RebaseStep};
-pub use remote::PullMode;
+pub use remote::{PullMode, RemoteState};
 pub use repository::Repository;
 pub use search::SearchMatch;
 #[cfg(test)]

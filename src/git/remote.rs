@@ -1,5 +1,17 @@
-use super::error::GitResult;
+use super::error::{GitError, GitResult};
 use super::repository::Repository;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrackingReference {
+    Direct { name: String, target: String },
+    Symbolic { name: String, target: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteState {
+    settings: Vec<(String, String)>,
+    references: Vec<TrackingReference>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PullMode {
@@ -102,6 +114,106 @@ impl Repository {
         self.git().args(["remote", "remove", "--", name]).run()
     }
 
+    pub fn remote_state(&self, name: &str) -> GitResult<RemoteState> {
+        let settings = self.local_settings(r"^(remote|branch)\.")?;
+        let tracking_branches: Vec<&str> = settings
+            .iter()
+            .filter(|(key, value)| value == name && setting_name(key, "branch") == Some("remote"))
+            .filter_map(|(key, _)| subsection(key, "branch"))
+            .collect();
+        let kept: Vec<(String, String)> = settings
+            .iter()
+            .filter(|(key, value)| {
+                subsection(key, "remote") == Some(name)
+                    || (key == "remote.pushdefault" && value == name)
+                    || (setting_name(key, "branch") == Some("pushremote") && value == name)
+                    || (matches!(setting_name(key, "branch"), Some("remote" | "merge"))
+                        && subsection(key, "branch")
+                            .is_some_and(|branch| tracking_branches.contains(&branch)))
+            })
+            .cloned()
+            .collect();
+        let output = self
+            .git()
+            .args([
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(symref)",
+            ])
+            .arg(format!("refs/remotes/{name}/"))
+            .text()?;
+        let references = output
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\0');
+                let name = fields.next()?.to_string();
+                let target = fields.next()?.to_string();
+                Some(match fields.next().filter(|symref| !symref.is_empty()) {
+                    Some(symref) => TrackingReference::Symbolic {
+                        name,
+                        target: symref.to_string(),
+                    },
+                    None => TrackingReference::Direct { name, target },
+                })
+            })
+            .collect();
+        Ok(RemoteState {
+            settings: kept,
+            references,
+        })
+    }
+
+    pub fn restore_remote(&self, name: &str, state: &RemoteState) -> GitResult<()> {
+        if self.remotes()?.iter().any(|remote| remote.name == name) {
+            return Err(GitError::Io(format!(
+                "A remote named {name} exists again, remove it before undoing"
+            )));
+        }
+        for (key, value) in &state.settings {
+            let existing = self
+                .git()
+                .args(["config", "--local", "--null", "--get-all", "--", key])
+                .accept_exit_code(1)
+                .text()?;
+            if !existing.split('\0').any(|current| current == value) {
+                self.git()
+                    .args(["config", "--local", "--add", "--", key, value])
+                    .run()?;
+            }
+        }
+        let (direct, symbolic): (Vec<&TrackingReference>, Vec<&TrackingReference>) = state
+            .references
+            .iter()
+            .partition(|reference| matches!(reference, TrackingReference::Direct { .. }));
+        for reference in direct.into_iter().chain(symbolic) {
+            match reference {
+                TrackingReference::Direct { name, target } => {
+                    self.git().args(["update-ref", "--", name, target]).run()?
+                }
+                TrackingReference::Symbolic { name, target } => self
+                    .git()
+                    .args(["symbolic-ref", "--", name, target])
+                    .run()?,
+            }
+        }
+        Ok(())
+    }
+
+    fn local_settings(&self, pattern: &str) -> GitResult<Vec<(String, String)>> {
+        let output = self
+            .git()
+            .args(["config", "--local", "--null", "--get-regexp", pattern])
+            .accept_exit_code(1)
+            .text()?;
+        Ok(output
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+                (key.to_string(), value.to_string())
+            })
+            .collect())
+    }
+
     pub fn rename_remote(&self, old_name: &str, new_name: &str) -> GitResult<()> {
         self.git()
             .args(["remote", "rename", "--", old_name, new_name])
@@ -113,6 +225,16 @@ impl Repository {
             .args(["remote", "set-url", "--", name, url])
             .run()
     }
+}
+
+fn subsection<'a>(key: &'a str, section: &str) -> Option<&'a str> {
+    let rest = key.strip_prefix(section)?.strip_prefix('.')?;
+    rest.rfind('.').map(|end| &rest[..end])
+}
+
+fn setting_name<'a>(key: &'a str, section: &str) -> Option<&'a str> {
+    subsection(key, section)?;
+    key.rsplit('.').next()
 }
 
 #[cfg(test)]

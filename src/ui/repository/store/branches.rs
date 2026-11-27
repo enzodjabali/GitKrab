@@ -109,11 +109,14 @@ impl RepositoryStore {
         cx: &mut Context<Self>,
     ) {
         self.enqueue_effect("Rebasing", cx, move |repository| {
+            let branch = repository.current_branch();
             let from = repository.head_id();
             repository.rebase_interactively(base.as_deref(), &steps)?;
             Ok(match (from, repository.head_id()) {
                 (Some(from), Some(to)) if from == to => Effect::Nothing,
-                (Some(from), Some(to)) => Effect::Recorded(UndoableAction::Rebase { from, to }),
+                (Some(from), Some(to)) => {
+                    Effect::Recorded(UndoableAction::Rebase { branch, from, to })
+                }
                 _ => Effect::HistoryChanged,
             })
         });

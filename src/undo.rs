@@ -1,4 +1,7 @@
-use crate::git::{FileChange, GitError, GitResult, PatchTarget, Repository, ResetMode};
+use crate::git::{
+    DiscardSnapshot, FileChange, GitError, GitResult, PatchTarget, RemoteState, Repository,
+    ResetMode,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckoutTarget {
@@ -9,6 +12,7 @@ pub enum CheckoutTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UndoableAction {
     Commit {
+        branch: Option<String>,
         before: Option<String>,
         after: String,
     },
@@ -17,8 +21,11 @@ pub enum UndoableAction {
         to: CheckoutTarget,
     },
     Discard {
-        changes: Option<Vec<FileChange>>,
-        snapshots: Vec<String>,
+        changes: Vec<FileChange>,
+        snapshot: DiscardSnapshot,
+    },
+    DiscardAll {
+        snapshot: Option<String>,
     },
     DiscardHunk {
         patch: String,
@@ -29,16 +36,18 @@ pub enum UndoableAction {
         upstream: Option<String>,
     },
     Reset {
+        branch: Option<String>,
         from: String,
         to: String,
         mode: ResetMode,
-        snapshots: Vec<String>,
+        snapshot: Option<String>,
     },
     RemoveRemote {
         name: String,
-        url: String,
+        state: RemoteState,
     },
     Rebase {
+        branch: Option<String>,
         from: String,
         to: String,
     },
@@ -49,7 +58,9 @@ impl UndoableAction {
         match self {
             UndoableAction::Commit { .. } => "commit",
             UndoableAction::Checkout { .. } => "checkout",
-            UndoableAction::Discard { .. } | UndoableAction::DiscardHunk { .. } => "discard",
+            UndoableAction::Discard { .. }
+            | UndoableAction::DiscardAll { .. }
+            | UndoableAction::DiscardHunk { .. } => "discard",
             UndoableAction::DeleteBranch { .. } => "branch deletion",
             UndoableAction::Reset { .. } => "reset",
             UndoableAction::RemoveRemote { .. } => "remote removal",
@@ -59,16 +70,25 @@ impl UndoableAction {
 
     pub fn undo(self, repository: &Repository) -> GitResult<Self> {
         match &self {
-            UndoableAction::Commit { before, after } => {
-                expect_head(repository, after)?;
+            UndoableAction::Commit {
+                branch,
+                before,
+                after,
+            } => {
+                expect_head(repository, branch, Some(after))?;
                 match before {
                     Some(before) => repository.reset(before, ResetMode::Soft)?,
                     None => repository.undo_last_commit()?,
                 }
             }
             UndoableAction::Checkout { from, .. } => checkout(repository, from)?,
-            UndoableAction::Discard { changes, snapshots } => {
-                repository.restore_snapshots(snapshots, changes.is_none())?;
+            UndoableAction::Discard { changes, snapshot } => {
+                repository.restore_discarded(snapshot, changes)?;
+            }
+            UndoableAction::DiscardAll { snapshot } => {
+                if let Some(snapshot) = snapshot {
+                    repository.restore_snapshot(snapshot)?;
+                }
             }
             UndoableAction::DiscardHunk { patch } => {
                 repository.apply_patch(patch, PatchTarget::WorkingTree, false)?;
@@ -84,19 +104,29 @@ impl UndoableAction {
                 }
             }
             UndoableAction::Reset {
+                branch,
                 from,
                 to,
                 mode,
-                snapshots,
+                snapshot,
             } => {
-                expect_head(repository, to)?;
-                repository.reset(from, *mode)?;
-                repository.restore_snapshots(snapshots, true)?;
+                expect_head(repository, branch, Some(to))?;
+                match mode {
+                    ResetMode::Hard => {
+                        repository.reset_keeping_changes(from)?;
+                        if let Some(snapshot) = snapshot {
+                            repository.restore_snapshot(snapshot)?;
+                        }
+                    }
+                    ResetMode::Soft | ResetMode::Mixed => repository.reset(from, *mode)?,
+                }
             }
-            UndoableAction::RemoveRemote { name, url } => repository.add_remote(name, url)?,
-            UndoableAction::Rebase { from, to } => {
-                expect_head(repository, to)?;
-                repository.reset(from, ResetMode::Hard)?;
+            UndoableAction::RemoveRemote { name, state } => {
+                repository.restore_remote(name, state)?;
+            }
+            UndoableAction::Rebase { branch, from, to } => {
+                expect_head(repository, branch, Some(to))?;
+                repository.reset_keeping_changes(from)?;
             }
         }
         Ok(self)
@@ -104,23 +134,30 @@ impl UndoableAction {
 
     pub fn redo(self, repository: &Repository) -> GitResult<Self> {
         match self {
-            UndoableAction::Commit { before, after } => {
-                if repository.head_id() != before {
-                    return Err(repository_changed());
-                }
+            UndoableAction::Commit {
+                branch,
+                before,
+                after,
+            } => {
+                expect_head(repository, &branch, before.as_deref())?;
                 repository.reset(&after, ResetMode::Soft)?;
-                Ok(UndoableAction::Commit { before, after })
+                Ok(UndoableAction::Commit {
+                    branch,
+                    before,
+                    after,
+                })
             }
             UndoableAction::Checkout { from, to } => {
                 checkout(repository, &to)?;
                 Ok(UndoableAction::Checkout { from, to })
             }
             UndoableAction::Discard { changes, .. } => {
-                let snapshots = match &changes {
-                    Some(changes) => repository.discard(changes)?,
-                    None => repository.discard_all()?,
-                };
-                Ok(UndoableAction::Discard { changes, snapshots })
+                let snapshot = repository.discard(&changes)?;
+                Ok(UndoableAction::Discard { changes, snapshot })
+            }
+            UndoableAction::DiscardAll { .. } => {
+                let snapshot = repository.discard_all()?;
+                Ok(UndoableAction::DiscardAll { snapshot })
             }
             UndoableAction::DiscardHunk { patch } => {
                 repository.apply_patch(&patch, PatchTarget::WorkingTree, true)?;
@@ -138,18 +175,25 @@ impl UndoableAction {
                     upstream,
                 })
             }
-            UndoableAction::Reset { from, to, mode, .. } => {
-                expect_head(repository, &from)?;
+            UndoableAction::Reset {
+                branch,
+                from,
+                to,
+                mode,
+                ..
+            } => {
+                expect_head(repository, &branch, Some(&from))?;
                 reset_with_snapshot(repository, &to, mode)
             }
-            UndoableAction::RemoveRemote { name, url } => {
+            UndoableAction::RemoveRemote { name, .. } => {
+                let state = repository.remote_state(&name)?;
                 repository.remove_remote(&name)?;
-                Ok(UndoableAction::RemoveRemote { name, url })
+                Ok(UndoableAction::RemoveRemote { name, state })
             }
-            UndoableAction::Rebase { from, to } => {
-                expect_head(repository, &from)?;
-                repository.reset(&to, ResetMode::Hard)?;
-                Ok(UndoableAction::Rebase { from, to })
+            UndoableAction::Rebase { branch, from, to } => {
+                expect_head(repository, &branch, Some(&from))?;
+                repository.reset_keeping_changes(&to)?;
+                Ok(UndoableAction::Rebase { branch, from, to })
             }
         }
     }
@@ -160,18 +204,25 @@ pub fn reset_with_snapshot(
     target: &str,
     mode: ResetMode,
 ) -> GitResult<UndoableAction> {
+    let branch = repository.current_branch();
     let from = repository.head_id().ok_or_else(repository_changed)?;
     let to = repository.resolve(target)?;
-    let snapshots = match mode {
-        ResetMode::Hard => repository.discard_all()?,
-        ResetMode::Soft | ResetMode::Mixed => Vec::new(),
+    let snapshot = match mode {
+        ResetMode::Hard => repository.snapshot_tracked_changes()?,
+        ResetMode::Soft | ResetMode::Mixed => None,
     };
-    repository.reset(&to, mode)?;
+    if let Err(error) = repository.reset(&to, mode) {
+        if let Some(snapshot) = &snapshot {
+            repository.restore_snapshot(snapshot)?;
+        }
+        return Err(error);
+    }
     Ok(UndoableAction::Reset {
+        branch,
         from,
         to,
         mode,
-        snapshots,
+        snapshot,
     })
 }
 
@@ -182,8 +233,14 @@ fn checkout(repository: &Repository, target: &CheckoutTarget) -> GitResult<()> {
     }
 }
 
-fn expect_head(repository: &Repository, expected: &str) -> GitResult<()> {
-    if repository.head_id().as_deref() == Some(expected) {
+fn expect_head(
+    repository: &Repository,
+    branch: &Option<String>,
+    commit: Option<&str>,
+) -> GitResult<()> {
+    let same_branch = repository.current_branch() == *branch;
+    let same_commit = repository.head_id().as_deref() == commit;
+    if same_branch && same_commit {
         Ok(())
     } else {
         Err(repository_changed())
@@ -210,6 +267,7 @@ mod tests {
         let first = test.commit_file("a.txt", "a\n", "First");
         let second = test.commit_file("a.txt", "b\n", "Second");
         let action = UndoableAction::Commit {
+            branch: Some("main".to_string()),
             before: Some(first.clone()),
             after: second.clone(),
         };
@@ -228,6 +286,7 @@ mod tests {
         let test = TestRepository::new();
         let first = test.commit_file("a.txt", "a\n", "First");
         let action = UndoableAction::Commit {
+            branch: Some("main".to_string()),
             before: None,
             after: first.clone(),
         };
@@ -246,12 +305,32 @@ mod tests {
         let second = test.commit_file("a.txt", "b\n", "Second");
         test.commit_file("a.txt", "c\n", "Third");
         let action = UndoableAction::Commit {
+            branch: Some("main".to_string()),
             before: Some(first),
             after: second,
         };
 
         assert!(action.undo(&test.repository).is_err());
         assert_eq!(test.read("a.txt"), "c\n");
+    }
+
+    #[test]
+    fn refuses_to_undo_a_commit_from_another_branch() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("a.txt", "b\n", "Second");
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        let action = UndoableAction::Commit {
+            branch: Some("main".to_string()),
+            before: Some(first),
+            after: second.clone(),
+        };
+
+        assert!(action.undo(&test.repository).is_err());
+        assert_eq!(test.repository.resolve("feature").unwrap(), second);
+        assert_eq!(test.repository.resolve("main").unwrap(), second);
     }
 
     #[test]
@@ -280,11 +359,8 @@ mod tests {
         test.write("a.txt", "changed\n");
         test.write("new.txt", "new\n");
         let changes = test.repository.status().unwrap().status.unstaged;
-        let snapshots = test.repository.discard(&changes).unwrap();
-        let action = UndoableAction::Discard {
-            changes: Some(changes),
-            snapshots,
-        };
+        let snapshot = test.repository.discard(&changes).unwrap();
+        let action = UndoableAction::Discard { changes, snapshot };
 
         let action = action.undo(&test.repository).unwrap();
         assert_eq!(test.read("a.txt"), "changed\n");
@@ -325,17 +401,37 @@ mod tests {
         let second = test.commit_file("a.txt", "b\n", "Second");
         test.write("a.txt", "work in progress\n");
 
+        test.write("notes.txt", "untracked notes\n");
+
         let action = reset_with_snapshot(&test.repository, &first, ResetMode::Hard).unwrap();
         assert_eq!(test.repository.head_id(), Some(first.clone()));
         assert_eq!(test.read("a.txt"), "a\n");
+        assert_eq!(test.read("notes.txt"), "untracked notes\n");
 
         let action = action.undo(&test.repository).unwrap();
         assert_eq!(test.repository.head_id(), Some(second));
         assert_eq!(test.read("a.txt"), "work in progress\n");
+        assert_eq!(test.read("notes.txt"), "untracked notes\n");
 
         action.redo(&test.repository).unwrap();
         assert_eq!(test.repository.head_id(), Some(first));
         assert_eq!(test.read("a.txt"), "a\n");
+        assert_eq!(test.read("notes.txt"), "untracked notes\n");
+    }
+
+    #[test]
+    fn undoing_a_hard_reset_keeps_later_edits() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("b.txt", "b\n", "Second");
+        let action = reset_with_snapshot(&test.repository, &first, ResetMode::Hard).unwrap();
+        test.write("a.txt", "edited after the reset\n");
+
+        action.undo(&test.repository).unwrap();
+
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_eq!(test.read("a.txt"), "edited after the reset\n");
+        assert_eq!(test.read("b.txt"), "b\n");
     }
 
     #[test]
@@ -353,17 +449,28 @@ mod tests {
         test.repository
             .rebase_interactively(Some(&first), &[dropped])
             .unwrap();
+        test.write("a.txt", "local edit\n");
         let action = UndoableAction::Rebase {
+            branch: Some("main".to_string()),
             from: second.clone(),
             to: first.clone(),
         };
 
         let action = action.undo(&test.repository).unwrap();
-        assert_eq!(test.repository.head_id(), Some(second));
+        assert_eq!(test.repository.head_id(), Some(second.clone()));
         assert_eq!(test.read("b.txt"), "b\n");
+        assert_eq!(test.read("a.txt"), "local edit\n");
 
+        test.write("b.txt", "edited\n");
+        let blocked = action.clone().redo(&test.repository);
+        assert!(blocked.is_err());
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_eq!(test.read("b.txt"), "edited\n");
+
+        test.write("b.txt", "b\n");
         action.redo(&test.repository).unwrap();
         assert_eq!(test.repository.head_id(), Some(first));
+        assert_eq!(test.read("a.txt"), "local edit\n");
     }
 
     #[test]
@@ -382,18 +489,51 @@ mod tests {
 
     #[test]
     fn undoes_and_redoes_a_remote_removal() {
-        let test = TestRepository::new();
-        test.repository.add_remote("origin", "/some/where").unwrap();
+        let test = TestRepository::with_remote();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        test.git(&["remote", "add", "origin.mirror", "/some/where/else"]);
+        test.git(&["config", "remote.origin.pushurl", "/push/here"]);
+        let upstream = |test: &TestRepository| {
+            test.git(&[
+                "for-each-ref",
+                "--format=%(upstream:short)",
+                "refs/heads/main",
+            ])
+            .trim()
+            .to_string()
+        };
+        assert_eq!(upstream(&test), "origin/main");
+        let state = test.repository.remote_state("origin").unwrap();
         test.repository.remove_remote("origin").unwrap();
+        assert_eq!(upstream(&test), "");
         let action = UndoableAction::RemoveRemote {
             name: "origin".to_string(),
-            url: "/some/where".to_string(),
+            state,
         };
 
         let action = action.undo(&test.repository).unwrap();
-        assert_eq!(test.repository.remotes().unwrap()[0].url, "/some/where");
+        assert_eq!(upstream(&test), "origin/main");
+        assert_eq!(test.repository.resolve("origin/main").unwrap(), first);
+        assert_eq!(
+            test.git(&["config", "remote.origin.pushurl"]).trim(),
+            "/push/here"
+        );
+        assert_eq!(
+            test.git(&["config", "remote.origin.mirror.url"]).trim(),
+            "/some/where/else"
+        );
 
         action.redo(&test.repository).unwrap();
-        assert!(test.repository.remotes().unwrap().is_empty());
+        let names: Vec<String> = test
+            .repository
+            .remotes()
+            .unwrap()
+            .into_iter()
+            .map(|remote| remote.name)
+            .collect();
+        assert_eq!(names, vec!["origin.mirror"]);
     }
 }

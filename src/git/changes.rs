@@ -1,8 +1,20 @@
-use super::error::GitResult;
+use super::error::{GitError, GitResult};
 use super::model::{ChangeKind, FileChange};
 use super::repository::Repository;
 
 const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscardSnapshot {
+    pub tracked: Option<String>,
+    pub untracked: Option<String>,
+}
+
+impl DiscardSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.tracked.is_none() && self.untracked.is_none()
+    }
+}
 
 impl Repository {
     pub fn has_commits(&self) -> bool {
@@ -44,25 +56,61 @@ impl Repository {
         }
     }
 
-    pub fn discard(&self, changes: &[FileChange]) -> GitResult<Vec<String>> {
+    pub fn discard(&self, changes: &[FileChange]) -> GitResult<DiscardSnapshot> {
         if !self.has_commits() {
             self.discard_without_snapshot(changes)?;
-            return Ok(Vec::new());
+            return Ok(DiscardSnapshot::default());
         }
         let (untracked, tracked): (Vec<&FileChange>, Vec<&FileChange>) = changes
             .iter()
             .partition(|change| change.kind == ChangeKind::Untracked);
-        let mut snapshots = Vec::new();
+        let mut snapshot = DiscardSnapshot::default();
         if !tracked.is_empty() {
-            snapshots.extend(self.snapshot_into_dropped_stash("--keep-index", &tracked)?);
+            snapshot.tracked = self.snapshot_into_dropped_stash(&["--keep-index"], &tracked)?;
         }
         if !untracked.is_empty() {
-            snapshots.extend(self.snapshot_into_dropped_stash("--include-untracked", &untracked)?);
+            snapshot.untracked =
+                self.snapshot_into_dropped_stash(&["--include-untracked"], &untracked)?;
         }
-        Ok(snapshots)
+        Ok(snapshot)
     }
 
-    pub fn discard_all(&self) -> GitResult<Vec<String>> {
+    pub fn restore_discarded(
+        &self,
+        snapshot: &DiscardSnapshot,
+        changes: &[FileChange],
+    ) -> GitResult<()> {
+        if let Some(tracked) = &snapshot.tracked {
+            let paths: Vec<&String> = changes
+                .iter()
+                .filter(|change| change.kind != ChangeKind::Untracked)
+                .map(|change| &change.path)
+                .collect();
+            let edited = self
+                .git()
+                .args(["diff", "--name-only", "--"])
+                .args(&paths)
+                .text()?;
+            if !edited.trim().is_empty() {
+                return Err(GitError::Io(
+                    "These files changed since they were discarded, undoing would overwrite them"
+                        .to_string(),
+                ));
+            }
+            self.git()
+                .args(["restore", "--worktree"])
+                .arg(format!("--source={tracked}"))
+                .arg("--")
+                .args(&paths)
+                .run()?;
+        }
+        if let Some(untracked) = &snapshot.untracked {
+            self.apply_snapshot(untracked, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn discard_all(&self) -> GitResult<Option<String>> {
         if !self.has_commits() {
             self.git()
                 .args(["rm", "--cached", "--quiet", "-r", "--ignore-unmatch", "."])
@@ -70,23 +118,27 @@ impl Repository {
             self.git()
                 .args(["clean", "--force", "-d", "--quiet"])
                 .run()?;
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let snapshot = self.snapshot_into_dropped_stash("--include-untracked", &[])?;
-        Ok(snapshot.into_iter().collect())
+        self.snapshot_into_dropped_stash(&["--include-untracked"], &[])
     }
 
-    pub fn restore_snapshots(&self, snapshots: &[String], with_index: bool) -> GitResult<()> {
-        for snapshot in snapshots {
-            let command = self.git().args(["stash", "apply", "--quiet"]);
-            let command = if with_index {
-                command.arg("--index")
-            } else {
-                command
-            };
-            command.arg(snapshot).run()?;
-        }
-        Ok(())
+    pub fn snapshot_tracked_changes(&self) -> GitResult<Option<String>> {
+        self.snapshot_into_dropped_stash(&[], &[])
+    }
+
+    pub fn restore_snapshot(&self, snapshot: &str) -> GitResult<()> {
+        self.apply_snapshot(snapshot, true)
+    }
+
+    fn apply_snapshot(&self, snapshot: &str, with_index: bool) -> GitResult<()> {
+        let command = self.git().args(["stash", "apply", "--quiet"]);
+        let command = if with_index {
+            command.arg("--index")
+        } else {
+            command
+        };
+        command.arg(snapshot).run()
     }
 
     pub fn commit(&self, message: &str, amend: bool) -> GitResult<()> {
@@ -139,12 +191,13 @@ impl Repository {
 
     fn snapshot_into_dropped_stash(
         &self,
-        option: &str,
+        options: &[&str],
         changes: &[&FileChange],
     ) -> GitResult<Option<String>> {
         let before = self.stash_tip();
         self.git()
-            .args(["stash", "push", "--quiet", option])
+            .args(["stash", "push", "--quiet"])
+            .args(options)
             .args(["--message", DISCARD_STASH_MESSAGE, "--"])
             .args(changes.iter().map(|change| &change.path))
             .run()?;
@@ -235,19 +288,76 @@ mod tests {
             .filter(|change| change.path != "b.txt")
             .collect();
 
-        let snapshots = test.repository.discard(&chosen).unwrap();
+        let snapshot = test.repository.discard(&chosen).unwrap();
 
-        assert_eq!(snapshots.len(), 2);
+        assert!(snapshot.tracked.is_some() && snapshot.untracked.is_some());
         assert_eq!(test.read("a.txt"), "a\n");
         assert_eq!(test.read("b.txt"), "b changed\n");
         assert!(!test.repository.root().join("new.txt").exists());
         assert!(test.repository.stashes().unwrap().is_empty());
 
         test.repository
-            .restore_snapshots(&snapshots, false)
+            .restore_discarded(&snapshot, &chosen)
             .unwrap();
         assert_eq!(test.read("a.txt"), "a changed\n");
         assert_eq!(test.read("new.txt"), "new\n");
+        assert_eq!(test.read("b.txt"), "b changed\n");
+    }
+
+    #[test]
+    fn restores_a_discard_next_to_staged_lines_without_a_conflict() {
+        let test = TestRepository::new();
+        test.commit_file("f.txt", "1\n2\n3\n4\n", "First");
+        test.commit_file("gone.txt", "keep\n", "Second");
+        test.write("f.txt", "1\ntwo\n3\n4\n");
+        test.repository.stage(&["f.txt".to_string()]).unwrap();
+        test.write("f.txt", "1\ntwo\nthree\n4\n");
+        std::fs::remove_file(test.repository.root().join("gone.txt")).unwrap();
+        let chosen = status(&test).unstaged;
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+        assert_eq!(test.read("f.txt"), "1\ntwo\n3\n4\n");
+        assert_eq!(test.read("gone.txt"), "keep\n");
+
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("f.txt"), "1\ntwo\nthree\n4\n");
+        assert!(!test.repository.root().join("gone.txt").exists());
+        assert!(status(&test).conflicted.is_empty());
+        assert_eq!(paths(&status(&test).staged), vec!["f.txt"]);
+        assert_eq!(paths(&status(&test).unstaged), vec!["f.txt", "gone.txt"]);
+    }
+
+    #[test]
+    fn refuses_to_restore_over_later_edits() {
+        let test = repository_with_changes();
+        let chosen: Vec<FileChange> = status(&test)
+            .unstaged
+            .into_iter()
+            .filter(|change| change.path == "a.txt")
+            .collect();
+        let snapshot = test.repository.discard(&chosen).unwrap();
+        test.write("a.txt", "edited again\n");
+
+        assert!(
+            test.repository
+                .restore_discarded(&snapshot, &chosen)
+                .is_err()
+        );
+        assert_eq!(test.read("a.txt"), "edited again\n");
+    }
+
+    #[test]
+    fn discarding_without_commits_leaves_no_snapshot() {
+        let test = TestRepository::new();
+        test.write("draft.txt", "draft\n");
+        let chosen = status(&test).unstaged;
+
+        assert!(test.repository.discard(&chosen).unwrap().is_empty());
+        assert!(!test.repository.root().join("draft.txt").exists());
+        test.write("again.txt", "again\n");
+        assert_eq!(test.repository.discard_all().unwrap(), None);
     }
 
     #[test]
@@ -276,12 +386,12 @@ mod tests {
         test.git(&["stash", "push", "--quiet", "--", "b.txt"]);
         test.write("b.txt", "b again\n");
 
-        let snapshots = test.repository.discard_all().unwrap();
+        let snapshot = test.repository.discard_all().unwrap().unwrap();
 
         assert!(status(&test).is_clean());
         assert_eq!(test.repository.stashes().unwrap().len(), 1);
 
-        test.repository.restore_snapshots(&snapshots, true).unwrap();
+        test.repository.restore_snapshot(&snapshot).unwrap();
         assert_eq!(paths(&status(&test).staged), vec!["a.txt"]);
         assert_eq!(test.read("b.txt"), "b again\n");
         assert_eq!(test.read("new.txt"), "new\n");
@@ -292,9 +402,9 @@ mod tests {
         let test = repository_with_changes();
         test.git(&["stash", "push", "--quiet", "--include-untracked"]);
 
-        let snapshots = test.repository.discard_all().unwrap();
+        let snapshot = test.repository.discard_all().unwrap();
 
-        assert!(snapshots.is_empty());
+        assert_eq!(snapshot, None);
         assert_eq!(test.repository.stashes().unwrap().len(), 1);
     }
 

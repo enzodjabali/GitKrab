@@ -634,19 +634,31 @@ fn file_menu(
     file_view_items(menu.separator(), store, change, &area.source())
 }
 
+fn permanence_note(store: &Entity<RepositoryStore>, cx: &App) -> &'static str {
+    if store.read(cx).snapshot().head_id.is_none() {
+        " This repository has no commit yet, so this cannot be undone."
+    } else {
+        ""
+    }
+}
+
 fn confirm_discard(
     store: Entity<RepositoryStore>,
     change: FileChange,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let note = permanence_note(&store, cx);
     window.open_alert_dialog(cx, move |alert, _, _| {
         let store = store.clone();
         let change = change.clone();
         alert
             .confirm()
             .title("Discard changes")
-            .description(format!("Discard the changes made to {}?", change.path))
+            .description(format!(
+                "Discard the changes made to {}?{note}",
+                change.path
+            ))
             .ok_text("Discard")
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, _, cx| {
@@ -658,12 +670,15 @@ fn confirm_discard(
 }
 
 fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: &mut App) {
+    let note = permanence_note(&store, cx);
     window.open_alert_dialog(cx, move |alert, _, _| {
         let store = store.clone();
         alert
             .confirm()
             .title("Discard all changes")
-            .description("Discard every change in the working directory, staged or not?")
+            .description(format!(
+                "Discard every change in the working directory, staged or not?{note}"
+            ))
             .ok_text("Discard all")
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, _, cx| {

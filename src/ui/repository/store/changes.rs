@@ -32,21 +32,23 @@ impl RepositoryStore {
     }
 
     pub fn discard(&mut self, changes: Vec<FileChange>, cx: &mut Context<Self>) {
-        self.enqueue_recorded("Discarding", cx, move |repository| {
-            let snapshots = repository.discard(&changes)?;
-            Ok(UndoableAction::Discard {
-                changes: Some(changes),
-                snapshots,
+        self.enqueue_effect("Discarding", cx, move |repository| {
+            let snapshot = repository.discard(&changes)?;
+            Ok(if snapshot.is_empty() {
+                Effect::Nothing
+            } else {
+                Effect::Recorded(UndoableAction::Discard { changes, snapshot })
             })
         });
     }
 
     pub fn discard_all(&mut self, cx: &mut Context<Self>) {
-        self.enqueue_recorded("Discarding", cx, |repository| {
-            let snapshots = repository.discard_all()?;
-            Ok(UndoableAction::Discard {
-                changes: None,
-                snapshots,
+        self.enqueue_effect("Discarding", cx, |repository| {
+            Ok(match repository.discard_all()? {
+                Some(snapshot) => Effect::Recorded(UndoableAction::DiscardAll {
+                    snapshot: Some(snapshot),
+                }),
+                None => Effect::Nothing,
             })
         });
     }
@@ -62,13 +64,22 @@ impl RepositoryStore {
             Operation {
                 label: "Committing",
                 work: Box::new(move |repository| {
+                    let branch = repository.current_branch();
                     let before = repository.head_id();
+                    let concludes_operation = repository.pending_operation().is_some();
                     if stage_everything {
                         repository.stage_all()?;
                     }
                     repository.commit(&message, amend)?;
+                    if concludes_operation {
+                        return Ok(Effect::HistoryChanged);
+                    }
                     let after = repository.head_id().unwrap_or_default();
-                    Ok(Effect::Recorded(UndoableAction::Commit { before, after }))
+                    Ok(Effect::Recorded(UndoableAction::Commit {
+                        branch,
+                        before,
+                        after,
+                    }))
                 }),
                 on_success: Box::new(|_, cx| cx.emit(StoreEvent::Committed)),
                 on_failure: None,
