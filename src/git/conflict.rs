@@ -1,6 +1,8 @@
 use super::error::GitResult;
 use super::repository::Repository;
 
+const SUBMODULE_MODE: &str = "160000";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingOperation {
     Merge,
@@ -71,10 +73,17 @@ impl Repository {
     }
 
     pub fn take_side(&self, path: &str, side: ConflictSide) -> GitResult<()> {
-        let flag = match side {
-            ConflictSide::Current => "--ours",
-            ConflictSide::Incoming => "--theirs",
+        let (flag, stage) = match side {
+            ConflictSide::Current => ("--ours", "2"),
+            ConflictSide::Incoming => ("--theirs", "3"),
         };
+        if let Some(commit) = self.conflicted_submodule_commit(path, stage)? {
+            return self
+                .git()
+                .args(["update-index", "--cacheinfo"])
+                .arg(format!("{SUBMODULE_MODE},{commit},{path}"))
+                .run();
+        }
         let taken = self.git().args(["checkout", flag, "--", path]).run();
         match taken {
             Ok(()) => self.git().args(["add", "--", path]).run(),
@@ -83,6 +92,20 @@ impl Repository {
                 .args(["rm", "--quiet", "--force", "--", path])
                 .run(),
         }
+    }
+
+    fn conflicted_submodule_commit(&self, path: &str, stage: &str) -> GitResult<Option<String>> {
+        let entries = self
+            .git()
+            .args(["ls-files", "--unmerged", "-z", "--", path])
+            .text()?;
+        Ok(entries.split('\0').find_map(|entry| {
+            let (description, entry_path) = entry.split_once('\t')?;
+            let mut fields = description.split(' ');
+            let (mode, object, entry_stage) = (fields.next()?, fields.next()?, fields.next()?);
+            (entry_path == path && entry_stage == stage && mode == SUBMODULE_MODE)
+                .then(|| object.to_string())
+        }))
     }
 
     pub fn resolve_with(&self, path: &str, content: &str) -> GitResult<()> {
@@ -183,6 +206,68 @@ mod tests {
                 .trim(),
             "1"
         );
+    }
+
+    fn conflicted_submodule_merge() -> (TestRepository, String, String) {
+        let dependency = TestRepository::new();
+        dependency.commit_file("lib.txt", "base\n", "Base");
+        dependency.git(&["checkout", "--quiet", "-b", "current"]);
+        let current = dependency.commit_file("lib.txt", "current\n", "Current");
+        dependency.git(&["checkout", "--quiet", "-b", "incoming", "main"]);
+        let incoming = dependency.commit_file("lib.txt", "incoming\n", "Incoming");
+        dependency.git(&["checkout", "--quiet", "main"]);
+
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let url = dependency.repository.root().display().to_string();
+        test.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            &url,
+            "libs/dep",
+        ]);
+        test.git(&["commit", "--quiet", "-m", "Add the dependency"]);
+        let move_dependency = |commit: &str, message: &str| {
+            test.git(&["-C", "libs/dep", "checkout", "--quiet", "--detach", commit]);
+            test.git(&["add", "libs/dep"]);
+            test.git(&["commit", "--quiet", "-m", message]);
+        };
+        test.git(&["checkout", "--quiet", "-b", "feature"]);
+        move_dependency(&incoming, "Feature dependency");
+        test.git(&["checkout", "--quiet", "main"]);
+        move_dependency(&current, "Main dependency");
+        assert!(test.repository.merge("feature", true).is_err());
+        assert_eq!(conflicted_paths(&test), vec!["libs/dep"]);
+        (test, current, incoming)
+    }
+
+    #[test]
+    fn takes_one_side_of_a_conflicted_submodule() {
+        let (test, _, incoming) = conflicted_submodule_merge();
+
+        test.repository
+            .take_side("libs/dep", ConflictSide::Incoming)
+            .unwrap();
+        assert!(conflicted_paths(&test).is_empty());
+        test.repository
+            .continue_operation(PendingOperation::Merge)
+            .unwrap();
+
+        assert_eq!(test.repository.pending_operation(), None);
+        assert_eq!(test.git(&["rev-parse", "HEAD:libs/dep"]).trim(), incoming);
+
+        let (test, current, _) = conflicted_submodule_merge();
+        test.git(&["-C", "libs/dep", "checkout", "--quiet", "--detach", "main"]);
+
+        test.repository
+            .take_side("libs/dep", ConflictSide::Current)
+            .unwrap();
+
+        assert!(conflicted_paths(&test).is_empty());
+        assert_eq!(test.git(&["rev-parse", ":libs/dep"]).trim(), current);
     }
 
     #[test]
