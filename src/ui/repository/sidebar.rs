@@ -92,7 +92,8 @@ impl Sidebar {
 
     fn reveal(&mut self, reference: &SidebarReference, cx: &mut Context<Self>) {
         let target = reference.target().to_string();
-        self.store.update(cx, |store, cx| store.reveal(&target, cx));
+        self.store
+            .update(cx, |store, cx| store.reveal_commit(target, cx));
     }
 
     fn open_submodule(&mut self, submodule: &Submodule, cx: &mut Context<Self>) {

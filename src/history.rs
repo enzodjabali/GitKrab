@@ -50,7 +50,12 @@ impl RefFilter {
     }
 
     pub fn toggle_hidden(&mut self, reference: &str) {
-        self.solo.remove(reference);
+        if !self.solo.is_empty() {
+            if !self.solo.remove(reference) {
+                self.solo.insert(reference.to_string());
+            }
+            return;
+        }
         if !self.hidden.remove(reference) {
             self.hidden.insert(reference.to_string());
         }
@@ -635,6 +640,13 @@ mod tests {
         assert!(filter.is_solo("refs/heads/topic"));
         assert!(filter.shows("refs/heads/topic"));
         assert!(!filter.shows("refs/heads/main"));
+
+        filter.toggle_hidden("refs/heads/main");
+        assert!(filter.shows("refs/heads/main"));
+        assert!(filter.shows("refs/heads/topic"));
+        filter.toggle_hidden("refs/heads/main");
+        assert!(!filter.shows("refs/heads/main"));
+        assert!(filter.shows("refs/heads/topic"));
 
         filter.toggle_solo("refs/heads/topic");
         assert!(!filter.is_active());

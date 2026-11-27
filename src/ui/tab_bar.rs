@@ -3,11 +3,12 @@ use std::path::{Path, PathBuf};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable, h_flex};
+use gpui_kit::component::scroll::ScrollableMask;
+use gpui_kit::component::{Icon, InteractiveElementExt, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::settings::{SettingsStore, TabEntry};
@@ -44,11 +45,31 @@ impl Render for DraggedTab {
 pub struct TabBar;
 
 impl RenderOnce for TabBar {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = Palette::of(cx);
         let (entries, active) = SettingsStore::active_profile(cx)
             .map(|profile| (profile.tabs.clone(), profile.active_repository.clone()))
             .unwrap_or_default();
+        let scroll = window
+            .use_keyed_state("tab-strip-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let revealed = window.use_keyed_state("tab-strip-revealed", cx, |_, _| None::<PathBuf>);
+        if *revealed.read(cx) != active {
+            let index = active.as_deref().and_then(|active| {
+                entries.iter().position(|entry| match entry {
+                    TabEntry::Repository { path } => path == active,
+                    TabEntry::Folder { repositories, .. } => {
+                        repositories.iter().any(|path| path == active)
+                    }
+                })
+            });
+            if let Some(index) = index {
+                scroll.scroll_to_item(index);
+            }
+            let active = active.clone();
+            revealed.update(cx, |revealed, _| *revealed = active);
+        }
 
         let tabs = entries
             .iter()
@@ -71,8 +92,23 @@ impl RenderOnce for TabBar {
             .border_b_1()
             .border_color(palette.separator)
             .overflow_hidden()
-            .children(tabs)
-            .when(active.is_none(), |bar| bar.child(start_tab(&palette)))
+            .child(
+                div()
+                    .relative()
+                    .h_full()
+                    .min_w_0()
+                    .child(
+                        h_flex()
+                            .id("tab-strip")
+                            .h_full()
+                            .overflow_x_scroll()
+                            .lock_scroll_axis()
+                            .track_scroll(&scroll)
+                            .children(tabs)
+                            .when(active.is_none(), |strip| strip.child(start_tab(&palette))),
+                    )
+                    .child(ScrollableMask::vertical_wheel(&scroll)),
+            )
             .child(
                 Button::new("new-tab")
                     .ghost()

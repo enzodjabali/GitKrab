@@ -390,8 +390,9 @@ impl DetailsPanel {
                                             .hover(|link| link.underline())
                                             .child(label)
                                             .on_click(move |_, _, cx| {
+                                                let parent = parent.clone();
                                                 store.update(cx, |store, cx| {
-                                                    store.reveal(&parent, cx)
+                                                    store.reveal_commit(parent, cx)
                                                 });
                                             })
                                     },
