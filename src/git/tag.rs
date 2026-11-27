@@ -7,7 +7,8 @@ impl Repository {
             self.git().args(["tag", "--", name, target]).run()
         } else {
             self.git()
-                .args(["tag", "--annotate", "--file", "-", "--", name, target])
+                .args(["tag", "--annotate", "--cleanup=whitespace", "--file", "-"])
+                .args(["--", name, target])
                 .input(message.trim())
                 .run()
         }
@@ -69,6 +70,23 @@ mod tests {
 
         test.repository.delete_tag("1.0.0").unwrap();
         assert_eq!(self::tags(&test).len(), 1);
+    }
+
+    #[test]
+    fn keeps_the_lines_of_a_tag_message_that_start_with_a_hash() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let message = "#42 Hotfix release\n\n# Changes\n- fix crash";
+
+        test.repository
+            .create_tag("1.0.0", "HEAD", message)
+            .unwrap();
+
+        assert_eq!(
+            test.git(&["tag", "--list", "--format=%(contents)", "1.0.0"])
+                .trim(),
+            message
+        );
     }
 
     #[test]
