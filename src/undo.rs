@@ -120,7 +120,7 @@ impl UndoableAction {
                 match mode {
                     ResetMode::Hard => {
                         repository.reset_keeping_changes(from)?;
-                        repository.restore_overwritten_changes(snapshot)?;
+                        repository.put_back_after_undoing_hard_reset(to, snapshot)?;
                     }
                     ResetMode::Soft | ResetMode::Mixed => repository.reset(from, *mode)?,
                 }
@@ -631,6 +631,27 @@ mod tests {
             .stash_apply(&stashes[0].reference())
             .unwrap();
         assert_eq!(test.read("notes.txt"), "untracked notes\n");
+    }
+
+    #[test]
+    fn undoing_a_hard_reset_blocked_by_later_edits_can_be_retried() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("b.txt", "b\n", "Second");
+        test.write("a.txt", "work in progress\n");
+        let action = reset_with_snapshot(&test.repository, &first, ResetMode::Hard).unwrap();
+        test.write("a.txt", "edited after the reset\n");
+
+        assert!(action.clone().undo(&test.repository).is_err());
+        assert_eq!(test.repository.head_id(), Some(first));
+        assert_eq!(test.read("a.txt"), "edited after the reset\n");
+        assert!(test.repository.stashes().unwrap().is_empty());
+
+        test.git(&["checkout", "--quiet", "--", "a.txt"]);
+        action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_eq!(test.read("a.txt"), "work in progress\n");
+        assert_eq!(test.read("b.txt"), "b\n");
     }
 
     #[test]

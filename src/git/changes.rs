@@ -164,16 +164,6 @@ impl Repository {
         }
     }
 
-    pub fn restore_overwritten_changes(&self, snapshot: &DiscardSnapshot) -> GitResult<()> {
-        if let Some(tracked) = &snapshot.tracked {
-            self.restore_snapshot(tracked)?;
-        }
-        if let Some(untracked) = &snapshot.untracked {
-            self.apply_snapshot(untracked, false)?;
-        }
-        Ok(())
-    }
-
     pub fn put_back_after_failed_hard_reset(
         &self,
         head: &str,
@@ -195,6 +185,28 @@ impl Repository {
         self.keep_in_stash_list(&unrestored)
     }
 
+    pub fn put_back_after_undoing_hard_reset(
+        &self,
+        reset_to: &str,
+        snapshot: &DiscardSnapshot,
+    ) -> GitResult<()> {
+        if let Some(tracked) = &snapshot.tracked
+            && let Err(error) = self.restore_snapshot(tracked)
+        {
+            return match self.reset_keeping_changes(reset_to) {
+                Ok(()) => Err(error),
+                Err(_) => self.keep_in_stash_list(snapshot),
+            };
+        }
+        self.keep_in_stash_list(&DiscardSnapshot {
+            tracked: None,
+            untracked: snapshot
+                .untracked
+                .clone()
+                .filter(|untracked| self.apply_snapshot(untracked, false).is_err()),
+        })
+    }
+
     fn keep_in_stash_list(&self, snapshot: &DiscardSnapshot) -> GitResult<()> {
         for part in snapshot.tracked.iter().chain(&snapshot.untracked) {
             self.git()
@@ -206,7 +218,7 @@ impl Repository {
             Ok(())
         } else {
             Err(GitError::Io(
-                "Your local changes could not be put back, they are kept in the stash list"
+                "The local changes that could not be put back are kept in the stash list"
                     .to_string(),
             ))
         }
