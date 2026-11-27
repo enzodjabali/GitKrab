@@ -22,7 +22,7 @@ use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
 use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
-use crate::ui::repository::graph_canvas::{NodeKind, ROW_HEIGHT, RowPainter, graph_width};
+use crate::ui::repository::graph_canvas::{GraphColumn, NodeKind, ROW_HEIGHT, RowPainter};
 use crate::ui::repository::menus::{
     branch_menu, commit_menu, remote_branch_menu, stash_menu, tag_menu, working_tree_menu,
 };
@@ -34,7 +34,6 @@ const LABEL_HEIGHT: f32 = 20.;
 const LABEL_MAX_WIDTH: f32 = 150.;
 const TIME_WIDTH: f32 = 110.;
 const SUMMARY_MIN_WIDTH: f32 = 120.;
-const MAX_VISIBLE_LANES: usize = 12;
 const LOAD_MORE_MARGIN: usize = 50;
 const PAGE_ROWS: isize = 20;
 const WORKING_TREE_TITLE: &str = "// WIP";
@@ -271,7 +270,7 @@ impl GraphView {
         let selected = store.selected_index();
         let search = store.search();
         let current_time = now();
-        let lanes = snapshot.lane_count.min(MAX_VISIBLE_LANES);
+        let column = GraphColumn::new(snapshot.lane_count);
         range
             .filter_map(|index| {
                 let row = snapshot.rows.get(index)?;
@@ -279,7 +278,7 @@ impl GraphView {
                 content.selected = selected == Some(index);
                 content.dimmed =
                     search.is_active() && !row.id().is_some_and(|id| search.contains(id));
-                Some(self.render_row(row, content, lanes, &palette, cx))
+                Some(self.render_row(row, content, column, &palette, cx))
             })
             .collect()
     }
@@ -288,18 +287,19 @@ impl GraphView {
         &self,
         row: &HistoryRow,
         content: RowContent,
-        lanes: usize,
+        column: GraphColumn,
         palette: &Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let index = content.index;
         let selected = content.selected;
         let lane_color = palette.lane(content.graph.lane);
-        let graph_width = graph_width(lanes);
+        let graph_width = column.width;
         let painter = RowPainter {
             graph: content.graph,
             node: content.node,
             palette: *palette,
+            column,
             graph_left: px(LABELS_WIDTH),
             connector_left: (!content.labels.is_empty()).then_some(px(8.)),
             selected,
