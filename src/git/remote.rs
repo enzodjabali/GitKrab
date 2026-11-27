@@ -97,15 +97,27 @@ impl Repository {
         let mut fields = output.trim_end().split('\u{1f}');
         let push_remote = fields.next().unwrap_or_default();
         let upstream_remote = fields.next().unwrap_or_default();
-        let upstream_reference = fields.next().unwrap_or_default();
-        if push_remote.is_empty() {
+        let upstream_branch = fields
+            .next()
+            .unwrap_or_default()
+            .strip_prefix("refs/heads/");
+        if push_remote.is_empty() || push_remote == "." {
             return Ok(None);
         }
-        let remote_branch = match upstream_reference.strip_prefix("refs/heads/") {
-            Some(name) if push_remote == upstream_remote => name.to_string(),
-            _ => branch.to_string(),
+        let push_default = self
+            .git()
+            .args(["config", "--get", "push.default"])
+            .accept_exit_code(1)
+            .text()?;
+        let same_remote = push_remote == upstream_remote;
+        let remote_branch = match push_default.trim() {
+            "current" | "matching" => Some(branch),
+            "upstream" if same_remote => upstream_branch,
+            "upstream" => None,
+            _ if same_remote => upstream_branch.filter(|name| *name == branch),
+            _ => Some(branch),
         };
-        Ok(Some((push_remote.to_string(), remote_branch)))
+        Ok(remote_branch.map(|name| (push_remote.to_string(), name.to_string())))
     }
 
     pub fn delete_remote_branch(&self, remote: &str, branch: &str) -> GitResult<()> {
@@ -406,14 +418,15 @@ mod tests {
     #[test]
     fn pushes_where_git_itself_would_push() {
         let test = TestRepository::with_remote();
+        test.git(&["config", "push.default", "simple"]);
         test.commit_file("a.txt", "a\n", "First");
         assert_eq!(test.repository.push_destination("main").unwrap(), None);
         test.repository
-            .push_branch("origin", "main", "trunk", true, false)
+            .push_branch("origin", "main", "main", true, false)
             .unwrap();
         assert_eq!(
             test.repository.push_destination("main").unwrap(),
-            Some(("origin".to_string(), "trunk".to_string()))
+            Some(("origin".to_string(), "main".to_string()))
         );
 
         test.git(&["remote", "add", "fork", "/somewhere/fork.git"]);
@@ -427,6 +440,57 @@ mod tests {
         assert_eq!(
             test.repository.push_destination("main").unwrap(),
             Some(("fork".to_string(), "main".to_string()))
+        );
+    }
+
+    #[test]
+    fn asks_where_to_push_a_branch_whose_upstream_has_another_name() {
+        let test = TestRepository::with_remote();
+        test.git(&["config", "push.default", "simple"]);
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        test.git(&[
+            "switch",
+            "--quiet",
+            "--track",
+            "-c",
+            "feature",
+            "origin/main",
+        ]);
+        test.commit_file("b.txt", "b\n", "Unreviewed feature work");
+
+        assert_eq!(test.repository.push_destination("feature").unwrap(), None);
+
+        test.git(&["config", "push.default", "upstream"]);
+        assert_eq!(
+            test.repository.push_destination("feature").unwrap(),
+            Some(("origin".to_string(), "main".to_string()))
+        );
+        test.git(&["config", "push.default", "current"]);
+        assert_eq!(
+            test.repository.push_destination("feature").unwrap(),
+            Some(("origin".to_string(), "feature".to_string()))
+        );
+    }
+
+    #[test]
+    fn asks_where_to_push_a_branch_that_tracks_a_local_branch() {
+        let test = TestRepository::with_remote();
+        test.git(&["config", "push.default", "simple"]);
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--track", "-c", "feature", "main"]);
+        test.commit_file("b.txt", "b\n", "Feature");
+
+        assert_eq!(test.repository.push_destination("feature").unwrap(), None);
+        test.git(&["config", "push.default", "current"]);
+        assert_eq!(test.repository.push_destination("feature").unwrap(), None);
+
+        test.git(&["config", "branch.feature.pushRemote", "origin"]);
+        assert_eq!(
+            test.repository.push_destination("feature").unwrap(),
+            Some(("origin".to_string(), "feature".to_string()))
         );
     }
 
