@@ -43,6 +43,14 @@ impl Repository {
                 .is_ok()
     }
 
+    pub fn is_valid_tag_name(name: &str) -> bool {
+        !name.starts_with('-') && is_valid_reference(&format!("refs/tags/{name}"))
+    }
+
+    pub fn is_valid_remote_name(name: &str) -> bool {
+        is_valid_reference(&format!("refs/remotes/{name}/test"))
+    }
+
     pub fn init(path: &Path, default_branch: &str) -> GitResult<Self> {
         std::fs::create_dir_all(path)?;
         GitCommand::new()
@@ -101,4 +109,11 @@ impl Repository {
             None => command,
         }
     }
+}
+
+fn is_valid_reference(reference: &str) -> bool {
+    GitCommand::new()
+        .args(["check-ref-format", reference])
+        .run()
+        .is_ok()
 }

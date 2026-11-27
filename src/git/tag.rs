@@ -37,8 +37,8 @@ impl Repository {
 
 #[cfg(test)]
 mod tests {
-    use crate::git::Tag;
     use crate::git::test_support::TestRepository;
+    use crate::git::{Repository, Tag};
 
     fn tags(test: &TestRepository) -> Vec<Tag> {
         let remotes = test.repository.remotes().unwrap();
@@ -69,6 +69,17 @@ mod tests {
 
         test.repository.delete_tag("1.0.0").unwrap();
         assert_eq!(self::tags(&test).len(), 1);
+    }
+
+    #[test]
+    fn accepts_the_tag_names_git_accepts() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+
+        for name in ["1.0.0", "release/2", "v 1", "-v1", "v1.lock", "a..b", "v1/"] {
+            let created = test.repository.create_tag(name, "HEAD", "").is_ok();
+            assert_eq!(Repository::is_valid_tag_name(name), created, "{name}");
+        }
     }
 
     #[test]

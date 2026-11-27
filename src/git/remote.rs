@@ -298,6 +298,23 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn accepts_the_remote_names_git_accepts() {
+        let test = TestRepository::new();
+
+        for name in [
+            "upstream",
+            "team/fork",
+            "my fork",
+            "a..b",
+            "fork.lock",
+            "fork/",
+        ] {
+            let added = test.repository.add_remote(name, "/some/where").is_ok();
+            assert_eq!(Repository::is_valid_remote_name(name), added, "{name}");
+        }
+    }
+
     fn remote_branches(test: &TestRepository) -> Vec<RemoteBranch> {
         let remotes = test.repository.remotes().unwrap();
         test.repository
