@@ -51,7 +51,7 @@ pub struct ChangesPanel {
     staged_scroll: UniformListScrollHandle,
     summary: Entity<InputState>,
     description: Entity<TextareaState>,
-    amending: bool,
+    amended_head: Option<String>,
     draft: Option<(String, String)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -65,7 +65,10 @@ impl ChangesPanel {
         let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Summary"));
         let description = cx.new(|cx| TextareaState::new(window, cx).placeholder("Description"));
         let subscriptions = vec![
-            cx.observe(&store, |panel, _, cx| panel.rebuild(cx)),
+            cx.observe_in(&store, window, |panel, _, window, cx| {
+                panel.leave_amending_when_head_moves(window, cx);
+                panel.rebuild(cx);
+            }),
             cx.subscribe_in(&store, window, Self::on_store_event),
             cx.subscribe_in(&summary, window, Self::on_summary_event),
             cx.subscribe_in(&description, window, Self::on_description_event),
@@ -80,7 +83,7 @@ impl ChangesPanel {
             staged_scroll: UniformListScrollHandle::new(),
             summary,
             description,
-            amending: false,
+            amended_head: None,
             draft: None,
             _subscriptions: subscriptions,
         };
@@ -105,7 +108,7 @@ impl ChangesPanel {
         cx: &mut Context<Self>,
     ) {
         if matches!(event, StoreEvent::Committed) {
-            self.amending = false;
+            self.amended_head = None;
             self.draft = None;
             self.set_message("", "", window, cx);
         }
@@ -164,12 +167,19 @@ impl ChangesPanel {
         cx.notify();
     }
 
+    fn amending(&self) -> bool {
+        self.amended_head.is_some()
+    }
+
     fn set_amending(&mut self, amending: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if amending == self.amending {
+        if amending == self.amending() {
             return;
         }
-        self.amending = amending;
         if amending {
+            let Some(head) = self.store.read(cx).snapshot().head_id.clone() else {
+                return;
+            };
+            self.amended_head = Some(head);
             self.draft = Some((
                 self.summary.read(cx).value().to_string(),
                 self.description.read(cx).value().to_string(),
@@ -182,8 +192,19 @@ impl ChangesPanel {
                 .unwrap_or_default();
             let (summary, description) = split_message(&message);
             self.set_message(summary, description, window, cx);
-        } else if let Some((summary, description)) = self.draft.take() {
-            self.set_message(&summary, &description, window, cx);
+        } else {
+            self.amended_head = None;
+            if let Some((summary, description)) = self.draft.take() {
+                self.set_message(&summary, &description, window, cx);
+            }
+        }
+    }
+
+    fn leave_amending_when_head_moves(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let head_moved = self.amending()
+            && self.amended_head.as_deref() != self.store.read(cx).snapshot().head_id.as_deref();
+        if head_moved {
+            self.set_amending(false, window, cx);
         }
     }
 
@@ -215,7 +236,7 @@ impl ChangesPanel {
     fn commit(&mut self, cx: &mut Context<Self>) {
         let summary = self.summary.read(cx).value().trim().to_string();
         let nothing_to_commit =
-            !self.amending && self.staged_count(cx) == 0 && self.unstaged_count(cx) == 0;
+            !self.amending() && self.staged_count(cx) == 0 && self.unstaged_count(cx) == 0;
         if summary.is_empty() || nothing_to_commit {
             return;
         }
@@ -225,7 +246,7 @@ impl ChangesPanel {
         } else {
             format!("{summary}\n\n{description}")
         };
-        let amend = self.amending;
+        let amend = self.amending();
         let stage_everything = !amend && self.staged_count(cx) == 0;
         self.store.update(cx, |store, cx| {
             store.commit(message, amend, stage_everything, cx)
@@ -450,7 +471,7 @@ impl ChangesPanel {
         let unstaged = self.unstaged_count(cx);
         let has_summary = !self.summary.read(cx).value().trim().is_empty();
         let busy = self.store.read(cx).activity().is_some();
-        let (label, possible): (SharedString, bool) = if self.amending {
+        let (label, possible): (SharedString, bool) = if self.amending() {
             ("Amend previous commit".into(), true)
         } else if staged == 1 {
             ("Commit changes to 1 file".into(), true)
@@ -481,7 +502,7 @@ impl ChangesPanel {
                     .child(
                         Checkbox::new("amend")
                             .label("Amend")
-                            .checked(self.amending)
+                            .checked(self.amending())
                             .disabled(!self.can_amend(cx))
                             .on_click(cx.listener(|panel, checked: &bool, window, cx| {
                                 panel.set_amending(*checked, window, cx);
