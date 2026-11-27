@@ -262,6 +262,16 @@ impl Repository {
     }
 }
 
+pub fn rejected_as_non_fast_forward(error: &GitError) -> bool {
+    let GitError::CommandFailed { message, .. } = error else {
+        return false;
+    };
+    message.lines().map(str::trim).any(|line| {
+        line.starts_with("! [rejected]")
+            && (line.ends_with("(non-fast-forward)") || line.ends_with("(fetch first)"))
+    })
+}
+
 fn subsection<'a>(key: &'a str, section: &str) -> Option<&'a str> {
     let rest = key.strip_prefix(section)?.strip_prefix('.')?;
     rest.rfind('.').map(|end| &rest[..end])
@@ -357,6 +367,59 @@ mod tests {
             .push_branch("origin", "main", "main", false, true)
             .unwrap();
         assert_eq!(branch(&test, "main").ahead, 0);
+    }
+
+    #[test]
+    fn recognises_a_push_rejected_for_missing_remote_commits() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let colleague = test.clone_remote();
+        colleague.commit_file("b.txt", "b\n", "From a colleague");
+        colleague.git(&["push", "--quiet", "origin", "main"]);
+        test.commit_file("c.txt", "c\n", "Mine");
+
+        let unfetched = test
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap_err();
+        assert!(rejected_as_non_fast_forward(&unfetched));
+
+        test.repository.fetch_all().unwrap();
+        let fetched = test
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap_err();
+        assert!(rejected_as_non_fast_forward(&fetched));
+    }
+
+    #[test]
+    fn tells_refusals_by_the_remote_apart_from_missing_commits() {
+        let desk = TestRepository::new();
+        desk.git(&["config", "receive.denyCurrentBranch", "refuse"]);
+        desk.commit_file("a.txt", "a\n", "First");
+        let test = TestRepository::new();
+        test.repository
+            .add_remote("desk", &desk.repository.root().display().to_string())
+            .unwrap();
+        test.repository.fetch_remote("desk").unwrap();
+        test.git(&["reset", "--quiet", "--hard", "desk/main"]);
+        test.commit_file("b.txt", "b\n", "Second");
+
+        let refused = test
+            .repository
+            .push_branch("desk", "main", "main", false, false)
+            .unwrap_err();
+        assert!(refused.to_string().contains("[remote rejected]"));
+        assert!(!rejected_as_non_fast_forward(&refused));
+
+        let unauthenticated = GitError::CommandFailed {
+            command: "git push --quiet origin refs/heads/main:refs/heads/main".to_string(),
+            message: "fatal: Authentication failed for 'https://host/repo.git/'".to_string(),
+        };
+        assert!(!rejected_as_non_fast_forward(&unauthenticated));
     }
 
     #[test]

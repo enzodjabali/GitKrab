@@ -33,7 +33,7 @@ pub use identity::Identity;
 pub use model::*;
 pub use patch::{Hunk, HunkSide, PatchTarget};
 pub use rebase::{RebaseAction, RebaseStep};
-pub use remote::{PullMode, RemoteState};
+pub use remote::{PullMode, RemoteState, rejected_as_non_fast_forward};
 pub use repository::Repository;
 pub use search::SearchMatch;
 #[cfg(test)]
