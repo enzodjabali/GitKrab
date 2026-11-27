@@ -33,6 +33,7 @@ const LABELS_WIDTH: f32 = 200.;
 const LABEL_HEIGHT: f32 = 20.;
 const LABEL_MAX_WIDTH: f32 = 150.;
 const TIME_WIDTH: f32 = 110.;
+const SUMMARY_MIN_WIDTH: f32 = 120.;
 const MAX_VISIBLE_LANES: usize = 12;
 const LOAD_MORE_MARGIN: usize = 50;
 const PAGE_ROWS: isize = 20;
@@ -354,7 +355,13 @@ impl GraphView {
                     .when(!selected, |cell| {
                         cell.group_hover("commit-row", |cell| cell.bg(palette.hover))
                     })
-                    .child(div().flex_1().truncate().child(content.summary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(SUMMARY_MIN_WIDTH))
+                            .truncate()
+                            .child(content.summary),
+                    )
                     .children(
                         content
                             .changes
@@ -363,8 +370,10 @@ impl GraphView {
                     .child(
                         div()
                             .w(px(TIME_WIDTH))
+                            .min_w_0()
+                            .flex_shrink(1.)
                             .pr_3()
-                            .flex_shrink_0()
+                            .truncate()
                             .text_right()
                             .text_xs()
                             .text_color(palette.text_muted)
