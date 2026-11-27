@@ -106,6 +106,10 @@ impl Repository {
             .run()
     }
 
+    pub fn branch_tip(&self, name: &str) -> GitResult<String> {
+        self.resolve(&format!("refs/heads/{name}"))
+    }
+
     pub fn delete_branch(&self, name: &str, force: bool) -> GitResult<()> {
         let flag = if force { "-D" } else { "-d" };
         self.git().args(["branch", flag, "--", name]).run()

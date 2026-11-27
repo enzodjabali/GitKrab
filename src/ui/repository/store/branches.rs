@@ -152,10 +152,11 @@ impl RepositoryStore {
 
     pub fn delete_branch(&mut self, branch: Branch, cx: &mut Context<Self>) {
         self.enqueue_recorded("Deleting the branch", cx, move |repository| {
+            let target = repository.branch_tip(&branch.name)?;
             repository.delete_branch(&branch.name, true)?;
             Ok(UndoableAction::DeleteBranch {
                 name: branch.name,
-                target: branch.target,
+                target,
                 upstream: branch.upstream.filter(|_| !branch.upstream_gone),
             })
         });
