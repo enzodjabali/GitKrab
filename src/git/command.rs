@@ -132,6 +132,7 @@ impl GitCommand {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .envs(self.environment.iter().map(|(key, value)| (key, value)))
             .stdin(if self.input.is_some() {
                 Stdio::piped()
