@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, BorrowAppContext, Global};
@@ -347,12 +348,39 @@ impl Profile {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadProblem {
+    SetAside(PathBuf),
+    Unreadable(String),
+}
+
+impl LoadProblem {
+    fn message(&self) -> String {
+        match self {
+            LoadProblem::SetAside(kept) => format!(
+                "The settings could not be read. They were kept in {} and the application started with empty settings.",
+                kept.display()
+            ),
+            LoadProblem::Unreadable(error) => format!(
+                "The settings could not be read and will not be changed during this session: {error}"
+            ),
+        }
+    }
+}
+
 impl Settings {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|content| serde_json::from_str(&content).ok())
-            .unwrap_or_default()
+    pub fn load(path: &Path) -> (Self, Option<LoadProblem>) {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Err(error) => return (Self::default(), Some(set_aside(path, error.to_string()))),
+        };
+        match serde_json::from_str(&content) {
+            Ok(settings) => (settings, None),
+            Err(error) => (Self::default(), Some(set_aside(path, error.to_string()))),
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -361,7 +389,9 @@ impl Settings {
         }
         let content = serde_json::to_string_pretty(self)?;
         let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, content)?;
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
         std::fs::rename(temporary, path)
     }
 
@@ -418,6 +448,9 @@ impl Settings {
 pub struct SettingsStore {
     settings: Settings,
     path: PathBuf,
+    writable: bool,
+    load_problem: Option<String>,
+    save_problem: Option<String>,
 }
 
 impl Global for SettingsStore {}
@@ -425,8 +458,22 @@ impl Global for SettingsStore {}
 impl SettingsStore {
     pub fn init(cx: &mut App) {
         let path = settings_path();
-        let settings = Settings::load(&path);
-        cx.set_global(Self { settings, path });
+        let (settings, problem) = Settings::load(&path);
+        cx.set_global(Self {
+            settings,
+            path,
+            writable: !matches!(problem, Some(LoadProblem::Unreadable(_))),
+            load_problem: problem.as_ref().map(LoadProblem::message),
+            save_problem: None,
+        });
+    }
+
+    pub fn problem(cx: &App) -> Option<&str> {
+        let store = cx.global::<Self>();
+        store
+            .save_problem
+            .as_deref()
+            .or(store.load_problem.as_deref())
     }
 
     pub fn get(cx: &App) -> &Settings {
@@ -456,14 +503,43 @@ impl SettingsStore {
     pub fn update<R>(cx: &mut App, change: impl FnOnce(&mut Settings) -> R) -> R {
         let result = cx.update_global::<Self, R>(|store, _| {
             let result = change(&mut store.settings);
-            if let Err(error) = store.settings.save(&store.path) {
-                eprintln!("failed to save the settings: {error}");
+            if store.writable {
+                store.save_problem = store
+                    .settings
+                    .save(&store.path)
+                    .err()
+                    .map(|error| format!("The settings could not be saved: {error}"));
             }
             result
         });
         cx.refresh_windows();
         result
     }
+}
+
+fn set_aside(path: &Path, reason: String) -> LoadProblem {
+    let Some(name) = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return LoadProblem::Unreadable(reason);
+    };
+    for attempt in 1..100 {
+        let kept_name = if attempt == 1 {
+            format!("{name}.invalid")
+        } else {
+            format!("{name}.invalid-{attempt}")
+        };
+        let kept = path.with_file_name(kept_name);
+        if kept.exists() {
+            continue;
+        }
+        return match std::fs::rename(path, &kept) {
+            Ok(()) => LoadProblem::SetAside(kept),
+            Err(error) => LoadProblem::Unreadable(format!("{reason} ({error})")),
+        };
+    }
+    LoadProblem::Unreadable(reason)
 }
 
 fn settings_path() -> PathBuf {
@@ -702,7 +778,41 @@ mod tests {
         let loaded = Settings::load(&path);
         std::fs::remove_dir_all(&directory).unwrap();
 
-        assert_eq!(loaded, settings);
-        assert_eq!(Settings::load(&path), Settings::default());
+        assert_eq!(loaded, (settings, None));
+        assert_eq!(Settings::load(&path), (Settings::default(), None));
+    }
+
+    #[test]
+    fn keeps_an_unreadable_file_aside_instead_of_replacing_it() {
+        let directory =
+            std::env::temp_dir().join(format!("gitrsui-broken-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::fs::write(&path, r#"{"profiles":[{"id":1,"name":"Wo"#).unwrap();
+
+        let (settings, problem) = Settings::load(&path);
+        let kept = directory.join("settings.json.invalid");
+        assert_eq!(settings, Settings::default());
+        assert_eq!(problem, Some(LoadProblem::SetAside(kept.clone())));
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&kept).unwrap(),
+            r#"{"profiles":[{"id":1,"name":"Wo"#
+        );
+
+        std::fs::write(&path, "not json").unwrap();
+        let (_, second) = Settings::load(&path);
+        assert_eq!(
+            second,
+            Some(LoadProblem::SetAside(
+                directory.join("settings.json.invalid-2")
+            ))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).unwrap(),
+            r#"{"profiles":[{"id":1,"name":"Wo"#
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

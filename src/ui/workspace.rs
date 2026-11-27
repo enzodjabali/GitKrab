@@ -204,8 +204,20 @@ impl Workspace {
         }
     }
 
-    fn render_status_bar(&self) -> impl IntoElement {
-        StatusBar::new().right(format!("{APP_NAME} {VERSION}"))
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = Palette::of(cx).danger;
+        let problem = SettingsStore::problem(cx).map(|problem| {
+            div()
+                .text_color(danger)
+                .truncate()
+                .child(problem.to_string())
+        });
+        let status = StatusBar::new();
+        let status = match problem {
+            Some(problem) => status.left(problem),
+            None => status,
+        };
+        status.right(format!("{APP_NAME} {VERSION}"))
     }
 }
 
@@ -231,6 +243,6 @@ impl Render for Workspace {
             .size_full()
             .child(self.render_title_bar(cx))
             .child(body)
-            .child(self.render_status_bar())
+            .child(self.render_status_bar(cx))
     }
 }
