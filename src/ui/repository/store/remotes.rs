@@ -1,6 +1,6 @@
 use gpui_kit::{AppContext, Context, SharedString};
 
-use crate::git::{PullMode, Remote, RemoteBranch};
+use crate::git::{PullMode, Remote, RemoteBranch, rejected_as_non_fast_forward};
 use crate::undo::UndoableAction;
 
 use super::operations::{Effect, Operation};
@@ -122,19 +122,10 @@ impl RepositoryStore {
                 }),
                 on_success: Box::new(move |_, cx| cx.emit(StoreEvent::Succeeded(message))),
                 on_failure: Some(Box::new(move |_, error, cx| {
-                    let text = error.to_string();
-                    let rejected = [
-                        "rejected",
-                        "non-fast-forward",
-                        "fetch first",
-                        "updated since checkout",
-                    ]
-                    .iter()
-                    .any(|hint| text.contains(hint));
-                    if rejected && !force {
+                    if !force && rejected_as_non_fast_forward(error) {
                         cx.emit(StoreEvent::PushRejected(target));
                     } else {
-                        cx.emit(StoreEvent::Failed(text.into()));
+                        cx.emit(StoreEvent::Failed(error.to_string().into()));
                     }
                 })),
             },
