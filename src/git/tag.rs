@@ -16,6 +16,23 @@ impl Repository {
     pub fn delete_tag(&self, name: &str) -> GitResult<()> {
         self.git().args(["tag", "--delete", "--", name]).run()
     }
+
+    pub fn tag_object(&self, name: &str) -> GitResult<String> {
+        let id = self
+            .git()
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("refs/tags/{name}"))
+            .text()?;
+        Ok(id.trim().to_string())
+    }
+
+    pub fn restore_tag(&self, name: &str, object: &str) -> GitResult<()> {
+        self.git()
+            .args(["update-ref", "--"])
+            .arg(format!("refs/tags/{name}"))
+            .args([object, ""])
+            .run()
+    }
 }
 
 #[cfg(test)]

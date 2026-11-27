@@ -35,6 +35,10 @@ pub enum UndoableAction {
         target: String,
         upstream: Option<String>,
     },
+    DeleteTag {
+        name: String,
+        object: String,
+    },
     Reset {
         branch: Option<String>,
         from: String,
@@ -62,6 +66,7 @@ impl UndoableAction {
             | UndoableAction::DiscardAll { .. }
             | UndoableAction::DiscardHunk { .. } => "discard",
             UndoableAction::DeleteBranch { .. } => "branch deletion",
+            UndoableAction::DeleteTag { .. } => "tag deletion",
             UndoableAction::Reset { .. } => "reset",
             UndoableAction::RemoveRemote { .. } => "remote removal",
             UndoableAction::Rebase { .. } => "rebase",
@@ -103,6 +108,7 @@ impl UndoableAction {
                     let _ = repository.set_upstream(name, upstream);
                 }
             }
+            UndoableAction::DeleteTag { name, object } => repository.restore_tag(name, object)?,
             UndoableAction::Reset {
                 branch,
                 from,
@@ -174,6 +180,10 @@ impl UndoableAction {
                     target,
                     upstream,
                 })
+            }
+            UndoableAction::DeleteTag { name, object } => {
+                repository.delete_tag(&name)?;
+                Ok(UndoableAction::DeleteTag { name, object })
             }
             UndoableAction::Reset {
                 branch,
@@ -392,6 +402,37 @@ mod tests {
 
         action.redo(&test.repository).unwrap();
         assert!(test.repository.resolve("feature").is_err());
+    }
+
+    #[test]
+    fn undoes_and_redoes_an_annotated_tag_deletion() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_tag("1.0.0", "HEAD", "First release")
+            .unwrap();
+        let object = test.repository.tag_object("1.0.0").unwrap();
+        test.repository.delete_tag("1.0.0").unwrap();
+        let action = UndoableAction::DeleteTag {
+            name: "1.0.0".to_string(),
+            object: object.clone(),
+        };
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.tag_object("1.0.0").unwrap(), object);
+        assert_eq!(
+            test.git(&["tag", "--list", "--format=%(contents:subject)", "1.0.0"])
+                .trim(),
+            "First release"
+        );
+
+        let action = action.redo(&test.repository).unwrap();
+        assert!(test.repository.tag_object("1.0.0").is_err());
+
+        test.repository.create_tag("1.0.0", "HEAD", "").unwrap();
+        let replacement = test.repository.tag_object("1.0.0").unwrap();
+        assert!(action.undo(&test.repository).is_err());
+        assert_eq!(test.repository.tag_object("1.0.0").unwrap(), replacement);
     }
 
     #[test]
