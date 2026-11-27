@@ -359,6 +359,50 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_switch_branches_while_a_rebase_is_stopped() {
+        use crate::git::{ConflictSide, PendingOperation};
+
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "base\n", "Base");
+        test.repository
+            .create_branch("topic", "HEAD", false)
+            .unwrap();
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        let feature = test.commit_file("a.txt", "feature\n", "Feature edits a");
+        test.repository.checkout("topic").unwrap();
+        test.commit_file("a.txt", "topic\n", "Topic edits a");
+        let action = UndoableAction::Checkout {
+            from: CheckoutTarget::Branch("feature".to_string()),
+            to: CheckoutTarget::Branch("topic".to_string()),
+        };
+        assert!(test.repository.rebase("feature").is_err());
+        test.repository
+            .take_side("a.txt", ConflictSide::Incoming)
+            .unwrap();
+
+        assert!(action.clone().undo(&test.repository).is_err());
+        assert!(action.redo(&test.repository).is_err());
+        assert!(test.repository.checkout_detached(&feature).is_err());
+        assert!(
+            test.repository
+                .create_branch("other", "HEAD", true)
+                .is_err()
+        );
+        assert_eq!(
+            test.repository.pending_operation(),
+            Some(PendingOperation::Rebase)
+        );
+
+        test.repository
+            .continue_operation(PendingOperation::Rebase)
+            .unwrap();
+        assert_eq!(test.repository.resolve("feature").unwrap(), feature);
+        assert_eq!(head(&test), Head::Branch("topic".to_string()));
+    }
+
+    #[test]
     fn undoes_and_redoes_a_discard() {
         let test = TestRepository::new();
         test.commit_file("a.txt", "a\n", "First");

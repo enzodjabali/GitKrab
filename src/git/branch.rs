@@ -1,4 +1,4 @@
-use super::error::GitResult;
+use super::error::{GitError, GitResult};
 use super::model::RemoteBranch;
 use super::repository::Repository;
 
@@ -49,15 +49,27 @@ impl Repository {
     }
 
     pub fn checkout(&self, reference: &str) -> GitResult<()> {
+        self.ensure_no_pending_operation()?;
         self.git()
             .args(["checkout", "--quiet", reference, "--"])
             .run()
     }
 
     pub fn checkout_detached(&self, commit: &str) -> GitResult<()> {
+        self.ensure_no_pending_operation()?;
         self.git()
             .args(["checkout", "--quiet", "--detach", commit, "--"])
             .run()
+    }
+
+    fn ensure_no_pending_operation(&self) -> GitResult<()> {
+        match self.pending_operation() {
+            Some(operation) => Err(GitError::Io(format!(
+                "{} is in progress, continue or abort it before checking out",
+                operation.label()
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub fn checkout_remote_branch(&self, branch: &RemoteBranch) -> GitResult<()> {
@@ -70,6 +82,7 @@ impl Repository {
         if local_exists {
             return self.checkout(&branch.name);
         }
+        self.ensure_no_pending_operation()?;
         self.git()
             .args(["checkout", "--quiet", "-b", &branch.name, "--track"])
             .arg(branch.full_name())
@@ -78,6 +91,7 @@ impl Repository {
 
     pub fn create_branch(&self, name: &str, start_point: &str, checkout: bool) -> GitResult<()> {
         if checkout {
+            self.ensure_no_pending_operation()?;
             self.git()
                 .args(["checkout", "--quiet", "-b", name, start_point, "--"])
                 .run()
