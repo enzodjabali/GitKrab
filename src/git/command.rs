@@ -90,10 +90,7 @@ impl GitCommand {
     pub fn output(self) -> GitResult<Vec<u8>> {
         let description = self.describe();
         let mut command = self.build();
-        let mut child = command.spawn().map_err(|error| match error.kind() {
-            ErrorKind::NotFound => GitError::GitNotFound,
-            _ => GitError::Io(error.to_string()),
-        })?;
+        let mut child = command.spawn().map_err(|error| self.spawn_error(error))?;
 
         let writer = self.input.and_then(|input| {
             child.stdin.take().map(|mut stdin| {
@@ -119,6 +116,17 @@ impl GitCommand {
             command: description,
             message: if stderr.is_empty() { stdout } else { stderr },
         })
+    }
+
+    fn spawn_error(&self, error: std::io::Error) -> GitError {
+        match &self.directory {
+            Some(directory) if !directory.is_dir() => GitError::Io(format!(
+                "The folder {} cannot be found",
+                directory.display()
+            )),
+            _ if error.kind() == ErrorKind::NotFound => GitError::GitNotFound,
+            _ => GitError::Io(error.to_string()),
+        }
     }
 
     fn build(&self) -> Command {
@@ -175,3 +183,27 @@ fn hide_console_window(command: &mut Command) {
 
 #[cfg(not(windows))]
 fn hide_console_window(_command: &mut Command) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::test_support::TestRepository;
+
+    #[test]
+    fn reports_a_missing_folder_instead_of_a_missing_git() {
+        let test = TestRepository::new();
+        let missing = test.repository.root().join("renamed");
+
+        let error = GitCommand::new()
+            .directory(&missing)
+            .args(["status"])
+            .run()
+            .unwrap_err();
+
+        assert_ne!(error, GitError::GitNotFound);
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "{error}"
+        );
+    }
+}
