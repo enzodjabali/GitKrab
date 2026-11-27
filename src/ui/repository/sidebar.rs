@@ -91,9 +91,11 @@ impl Sidebar {
     }
 
     fn reveal(&mut self, reference: &SidebarReference, cx: &mut Context<Self>) {
-        let target = reference.target().to_string();
-        self.store
-            .update(cx, |store, cx| store.reveal_commit(target, cx));
+        if let Some(target) = reference.target() {
+            let target = target.to_string();
+            self.store
+                .update(cx, |store, cx| store.reveal_commit(target, cx));
+        }
     }
 
     fn open_submodule(&mut self, submodule: &Submodule, cx: &mut Context<Self>) {
@@ -155,7 +157,9 @@ impl Sidebar {
                         label,
                         depth,
                     } => {
-                        let is_selected = selected.as_deref() == Some(reference.target());
+                        let is_selected = reference
+                            .target()
+                            .is_some_and(|target| selected.as_deref() == Some(target));
                         self.render_reference(
                             index,
                             reference,
