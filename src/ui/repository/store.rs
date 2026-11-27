@@ -37,7 +37,10 @@ pub enum StoreEvent {
     Revealed,
     Committed,
     UpstreamNeeded(String),
-    PushRejected(PushTarget),
+    PushRejected {
+        target: PushTarget,
+        set_upstream: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

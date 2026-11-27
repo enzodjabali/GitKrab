@@ -167,8 +167,17 @@ impl RepositoryView {
             StoreEvent::UpstreamNeeded(branch) => {
                 open_upstream_dialog(self.store.clone(), branch.clone(), window, cx);
             }
-            StoreEvent::PushRejected(target) => {
-                open_force_push_dialog(self.store.clone(), target.clone(), window, cx);
+            StoreEvent::PushRejected {
+                target,
+                set_upstream,
+            } => {
+                open_force_push_dialog(
+                    self.store.clone(),
+                    target.clone(),
+                    *set_upstream,
+                    window,
+                    cx,
+                );
             }
             StoreEvent::Revealed | StoreEvent::Committed => {}
         }
