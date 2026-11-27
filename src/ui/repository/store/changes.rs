@@ -1,6 +1,6 @@
 use gpui_kit::Context;
 
-use crate::git::{ConflictSide, FileChange, PatchTarget};
+use crate::git::{ConflictSide, FileChange, GitError, PatchTarget};
 use crate::undo::UndoableAction;
 
 use super::operations::{Effect, Operation};
@@ -67,7 +67,7 @@ impl RepositoryStore {
                     let branch = repository.current_branch();
                     let before = repository.head_id();
                     let concludes_operation = repository.pending_operation().is_some();
-                    if stage_everything {
+                    if stage_everything && !repository.has_staged_changes()? {
                         repository.stage_all()?;
                     }
                     repository.commit(&message, amend)?;
@@ -88,11 +88,17 @@ impl RepositoryStore {
         );
     }
 
-    pub fn update_message(&mut self, message: String, cx: &mut Context<Self>) {
+    pub fn update_message(&mut self, commit: String, message: String, cx: &mut Context<Self>) {
         self.enqueue_operation(
             Operation {
                 label: "Updating the message",
                 work: Box::new(move |repository| {
+                    if repository.head_id().as_deref() != Some(commit.as_str()) {
+                        return Err(GitError::Io(
+                            "This commit is no longer the last one of the branch, its message was not changed"
+                                .to_string(),
+                        ));
+                    }
                     repository.amend_message(&message)?;
                     Ok(Effect::HistoryChanged)
                 }),

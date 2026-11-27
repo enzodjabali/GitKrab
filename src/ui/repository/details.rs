@@ -134,9 +134,10 @@ impl DetailsPanel {
         } else {
             format!("{summary}\n\n{description}")
         };
+        let commit = editor.commit.clone();
         self.editor = None;
         self.store
-            .update(cx, |store, cx| store.update_message(message, cx));
+            .update(cx, |store, cx| store.update_message(commit, message, cx));
     }
 
     fn render_message(&self, commit: &Commit, cx: &Context<Self>) -> AnyElement {

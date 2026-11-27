@@ -24,6 +24,14 @@ impl Repository {
             .is_ok()
     }
 
+    pub fn has_staged_changes(&self) -> GitResult<bool> {
+        let staged = self
+            .git()
+            .args(["diff", "--cached", "--name-only", "-z"])
+            .output()?;
+        Ok(!staged.is_empty())
+    }
+
     pub fn stage(&self, paths: &[String]) -> GitResult<()> {
         self.git().args(["add", "--all", "--"]).args(paths).run()
     }
@@ -346,6 +354,17 @@ mod tests {
                 .is_err()
         );
         assert_eq!(test.read("a.txt"), "edited again\n");
+    }
+
+    #[test]
+    fn tells_whether_something_is_staged() {
+        let test = TestRepository::new();
+        test.write("first.txt", "first\n");
+        assert!(!test.repository.has_staged_changes().unwrap());
+        test.repository.stage(&["first.txt".to_string()]).unwrap();
+        assert!(test.repository.has_staged_changes().unwrap());
+        test.repository.commit("First", false).unwrap();
+        assert!(!test.repository.has_staged_changes().unwrap());
     }
 
     #[test]

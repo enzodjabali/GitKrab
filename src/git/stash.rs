@@ -1,7 +1,16 @@
-use super::error::GitResult;
+use super::error::{GitError, GitResult};
+use super::model::Stash;
 use super::repository::Repository;
 
 impl Repository {
+    pub fn stash_reference(&self, id: &str) -> GitResult<String> {
+        self.stashes()?
+            .iter()
+            .find(|stash| stash.id == id)
+            .map(Stash::reference)
+            .ok_or_else(|| GitError::Io("This stash no longer exists".to_string()))
+    }
+
     pub fn stash_push(&self, message: &str) -> GitResult<()> {
         let command = self
             .git()
@@ -60,6 +69,26 @@ mod tests {
         test.repository.stash_pop("stash@{0}").unwrap();
         assert_eq!(test.read("new.txt"), "new\n");
         assert!(test.repository.stashes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_a_stash_after_others_were_added() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.write("a.txt", "old\n");
+        test.repository.stash_push("Old experiment").unwrap();
+        let old = test.repository.stashes().unwrap()[0].id.clone();
+        test.write("a.txt", "new\n");
+        test.repository.stash_push("Keep this one").unwrap();
+
+        assert_eq!(test.repository.stash_reference(&old).unwrap(), "stash@{1}");
+        test.repository
+            .stash_drop(&test.repository.stash_reference(&old).unwrap())
+            .unwrap();
+        let left = test.repository.stashes().unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].message.ends_with("Keep this one"));
+        assert!(test.repository.stash_reference(&old).is_err());
     }
 
     #[test]
