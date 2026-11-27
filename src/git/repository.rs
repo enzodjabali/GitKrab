@@ -4,6 +4,8 @@ use super::command::GitCommand;
 use super::error::{GitError, GitResult};
 use super::identity::Identity;
 
+const NOT_A_REPOSITORY: &str = "not a git repository";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {
     root: PathBuf,
@@ -22,7 +24,9 @@ impl Repository {
             .args(["rev-parse", "--show-toplevel", "--absolute-git-dir"])
             .text()
             .map_err(|error| match error {
-                GitError::CommandFailed { .. } => not_a_repository(),
+                GitError::CommandFailed { message, .. } if message.contains(NOT_A_REPOSITORY) => {
+                    not_a_repository()
+                }
                 other => other,
             })?;
         let mut lines = output.lines();
@@ -116,4 +120,23 @@ fn is_valid_reference(reference: &str) -> bool {
         .args(["check-ref-format", reference])
         .run()
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::test_support::TestRepository;
+
+    #[test]
+    fn keeps_the_reason_git_gives_for_not_opening_a_repository() {
+        let test = TestRepository::new();
+        let config = test.repository.git_directory().join("config");
+        let mut content = std::fs::read_to_string(&config).unwrap();
+        content.push_str("[core\n");
+        std::fs::write(&config, content).unwrap();
+
+        let error = Repository::open(test.repository.root()).unwrap_err();
+
+        assert!(error.to_string().contains("bad config line"), "{error}");
+    }
 }
