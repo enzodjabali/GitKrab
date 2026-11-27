@@ -94,6 +94,7 @@ fn open_confirmation(request: PromptRequest, window: &mut Window, cx: &mut App) 
         let dismissed = pending.clone();
         dialog
             .title("Unknown host")
+            .keyboard(false)
             .width(px(DIALOG_WIDTH))
             .child(
                 div()

@@ -32,8 +32,12 @@ impl PromptRequest {
     }
 
     pub fn is_secret(&self) -> bool {
-        let prompt = self.prompt.to_lowercase();
-        prompt.contains("password") || prompt.contains("passphrase")
+        !self.is_confirmation()
+            && !self
+                .prompt
+                .trim_start()
+                .to_lowercase()
+                .starts_with("username")
     }
 
     pub fn is_confirmation(&self) -> bool {
@@ -202,6 +206,20 @@ mod tests {
 
         assert_eq!(ask(&intruder, "Password: "), None);
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn masks_every_answer_except_user_names() {
+        let request = |prompt: &str| PromptRequest {
+            prompt: prompt.to_string(),
+            reply: mpsc::channel().0,
+        };
+
+        assert!(!request("Username for 'https://host': ").is_secret());
+        assert!(request("Password for 'https://ada@host': ").is_secret());
+        assert!(request("Enter PIN for ED25519-SK key /home/ada/.ssh/id_ed25519_sk: ").is_secret());
+        assert!(request("Mot de passe : ").is_secret());
+        assert!(request("Verification code: ").is_secret());
     }
 
     #[test]
