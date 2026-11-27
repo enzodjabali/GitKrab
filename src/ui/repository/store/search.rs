@@ -155,7 +155,7 @@ impl RepositoryStore {
                     match found {
                         Some(found) => store.load_and_reveal(found, cx),
                         None => cx.emit(StoreEvent::Failed(
-                            "This commit is not part of the graph".into(),
+                            "This commit is not in the graph, it may be on a hidden branch".into(),
                         )),
                     }
                 })
