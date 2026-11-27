@@ -32,11 +32,15 @@ impl RepositoryStore {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
+        self.is_idle() && !self.undo_stack.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        self.is_idle() && !self.redo_stack.is_empty()
+    }
+
+    fn is_idle(&self) -> bool {
+        self.activity.is_none() && self.operations.is_empty()
     }
 
     pub fn undo_label(&self) -> Option<&'static str> {
@@ -48,18 +52,44 @@ impl RepositoryStore {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if !self.can_undo() {
+            return;
+        }
         if let Some(action) = self.undo_stack.pop() {
-            self.enqueue_effect("Undoing", cx, move |repository| {
-                action.undo(repository).map(Effect::Undone)
-            });
+            let kept = action.clone();
+            self.enqueue_operation(
+                Operation {
+                    label: "Undoing",
+                    work: Box::new(move |repository| action.undo(repository).map(Effect::Undone)),
+                    on_success: Box::new(|_, _| {}),
+                    on_failure: Some(Box::new(move |store, error, cx| {
+                        store.undo_stack.push(kept);
+                        cx.emit(StoreEvent::Failed(error.to_string().into()));
+                    })),
+                },
+                cx,
+            );
         }
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if !self.can_redo() {
+            return;
+        }
         if let Some(action) = self.redo_stack.pop() {
-            self.enqueue_effect("Redoing", cx, move |repository| {
-                action.redo(repository).map(Effect::Redone)
-            });
+            let kept = action.clone();
+            self.enqueue_operation(
+                Operation {
+                    label: "Redoing",
+                    work: Box::new(move |repository| action.redo(repository).map(Effect::Redone)),
+                    on_success: Box::new(|_, _| {}),
+                    on_failure: Some(Box::new(move |store, error, cx| {
+                        store.redo_stack.push(kept);
+                        cx.emit(StoreEvent::Failed(error.to_string().into()));
+                    })),
+                },
+                cx,
+            );
         }
     }
 
