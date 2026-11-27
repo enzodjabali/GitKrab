@@ -46,7 +46,12 @@ impl Repository {
         self.write_reworded_messages(steps)?;
         let command = self
             .git()
-            .args(["rebase", "--interactive", "--autostash"])
+            .args([
+                "rebase",
+                "--interactive",
+                "--autostash",
+                "--reschedule-failed-exec",
+            ])
             .env("GIT_SEQUENCE_EDITOR", SEQUENCE_EDITOR)
             .env(TODO_VARIABLE, &build_todo(steps));
         match base {
@@ -233,6 +238,52 @@ mod tests {
             .unwrap();
         assert_eq!(summaries(&test), vec!["First", "Second", "Third"]);
         assert_eq!(test.read("notes.txt"), "local");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_a_rejected_reword_pending_until_it_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = TestRepository::new();
+        let base = test.commit_file("a.txt", "a", "feat: first");
+        let second = test.commit_file("b.txt", "b", "feat: second");
+        let third = test.commit_file("c.txt", "c", "feat: third");
+        let hook = test.repository.git_directory().join("hooks/commit-msg");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ngrep -q '^feat:' \"$1\"\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reworded = RebaseStep {
+            commit: second,
+            action: RebaseAction::Reword,
+            message: "Second, reworded".to_string(),
+        };
+
+        let steps = [reworded, step(&third, RebaseAction::Pick)];
+        assert!(
+            test.repository
+                .rebase_interactively(Some(&base), &steps)
+                .is_err()
+        );
+        assert!(
+            test.repository
+                .continue_operation(PendingOperation::Rebase)
+                .is_err()
+        );
+        assert_eq!(
+            test.repository.pending_operation(),
+            Some(PendingOperation::Rebase)
+        );
+
+        std::fs::remove_file(&hook).unwrap();
+        test.repository
+            .continue_operation(PendingOperation::Rebase)
+            .unwrap();
+
+        assert_eq!(test.repository.pending_operation(), None);
+        assert_eq!(
+            summaries(&test),
+            vec!["feat: first", "Second, reworded", "feat: third"]
+        );
     }
 
     #[test]
