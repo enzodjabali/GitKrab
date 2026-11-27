@@ -35,6 +35,14 @@ impl Repository {
         })
     }
 
+    pub fn is_valid_branch_name(name: &str) -> bool {
+        name != "@"
+            && GitCommand::new()
+                .args(["check-ref-format", "--branch", name])
+                .run()
+                .is_ok()
+    }
+
     pub fn init(path: &Path, default_branch: &str) -> GitResult<Self> {
         std::fs::create_dir_all(path)?;
         GitCommand::new()

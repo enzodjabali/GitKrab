@@ -113,6 +113,23 @@ fn target_folder(parent: &str, name: &str) -> Result<PathBuf, &'static str> {
     }
 }
 
+fn remove_created(target: &Path, existed: bool) {
+    if !existed {
+        let _ = std::fs::remove_dir_all(target);
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(target) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let _ = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+        }
+    }
+}
+
 fn folder_field(
     input: &Entity<InputState>,
     on_browse: impl Fn(&mut Window, &mut App) + 'static,
@@ -219,14 +236,28 @@ impl CloneForm {
             let result = cx
                 .background_spawn(async move { Repository::clone_from(&url, &target) })
                 .await;
-            form.update_in(cx, |form, window, cx| {
-                form.cloning = false;
-                match result {
-                    Ok(repository) => {
+            let form_is_shown = form
+                .update(cx, |form, cx| {
+                    form.cloning = false;
+                    cx.notify();
+                })
+                .is_ok();
+            cx.update(|window, cx| match result {
+                Ok(repository) => {
+                    if form_is_shown {
                         window.close_dialog(cx);
-                        open_repository(repository.root(), window, cx);
                     }
-                    Err(error) => form.fail(error.to_string(), cx),
+                    open_repository(repository.root(), window, cx);
+                }
+                Err(error) if form_is_shown => {
+                    form.update(cx, |form, cx| form.fail(error.to_string(), cx))
+                        .ok();
+                }
+                Err(error) => {
+                    window.push_notification(
+                        Notification::error(format!("The clone failed: {error}")),
+                        cx,
+                    );
                 }
             })
             .ok();
@@ -264,7 +295,7 @@ impl Render for CloneForm {
                     .text_sm()
                     .text_color(palette.text_muted)
                     .child(Spinner::new().small())
-                    .child("Cloning the repository")
+                    .child("Cloning, closing this dialog does not stop it")
             }))
             .children(error_line(&self.error, cx))
     }
@@ -304,7 +335,11 @@ impl InitForm {
         if branch.is_empty() {
             return self.fail("Enter the name of the first branch", cx);
         }
+        if !Repository::is_valid_branch_name(&branch) {
+            return self.fail("This is not a valid branch name", cx);
+        }
 
+        let existed = target.exists();
         let identity = SettingsStore::active_profile(cx).map(|profile| profile.identity());
         let created = Repository::init(&target, &branch).and_then(|repository| {
             let repository = repository.with_identity(identity);
@@ -318,7 +353,10 @@ impl InitForm {
                 open_repository(repository.root(), window, cx);
                 true
             }
-            Err(error) => self.fail(error.to_string(), cx),
+            Err(error) => {
+                remove_created(&target, existed);
+                self.fail(error.to_string(), cx)
+            }
         }
     }
 
@@ -382,6 +420,31 @@ mod tests {
             "project"
         );
         assert_eq!(repository_name_from_url("  "), "");
+    }
+
+    #[test]
+    fn checks_branch_names_and_cleans_up_after_a_failure() {
+        assert!(Repository::is_valid_branch_name("main"));
+        assert!(Repository::is_valid_branch_name("feature/login"));
+        assert!(!Repository::is_valid_branch_name("my branch"));
+        assert!(!Repository::is_valid_branch_name("main."));
+        assert!(!Repository::is_valid_branch_name("-main"));
+        assert!(!Repository::is_valid_branch_name("@"));
+
+        let parent = std::env::temp_dir().join(format!("gitrsui-cleanup-{}", std::process::id()));
+        let fresh = parent.join("fresh");
+        let empty = parent.join("empty");
+        std::fs::create_dir_all(empty.join(".git")).unwrap();
+        std::fs::write(empty.join("README.md"), "# empty\n").unwrap();
+        std::fs::create_dir_all(fresh.join(".git")).unwrap();
+
+        remove_created(&fresh, false);
+        remove_created(&empty, true);
+
+        assert!(!fresh.exists());
+        assert!(empty.exists());
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
