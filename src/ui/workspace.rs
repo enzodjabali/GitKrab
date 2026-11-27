@@ -5,8 +5,9 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{TitleBar, h_flex, status_bar::StatusBar, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window, WindowBounds, WindowDecorations, WindowOptions, div,
+    prelude::FluentBuilder, px, size,
 };
 
 use crate::git::Repository;
@@ -20,6 +21,24 @@ use crate::ui::tab_bar::{TabBar, repository_label};
 use crate::version::VERSION;
 
 const APP_NAME: &str = "gitrsui";
+const APP_ID: &str = "gitrsui";
+
+pub fn open_main_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(960.), px(600.))),
+        window_decorations: Some(WindowDecorations::Client),
+        app_id: Some(APP_ID.to_string()),
+        ..TitleBar::window_options()
+    };
+    if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| Workspace::new(window, cx))
+    }) {
+        eprintln!("failed to open the main window: {error}");
+        cx.quit();
+    }
+}
 
 enum OpenedRepository {
     Ready(Entity<RepositoryView>),

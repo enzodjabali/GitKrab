@@ -6,7 +6,7 @@ use crate::settings::SettingsStore;
 use crate::ui::app_dialogs::{open_about_dialog, open_preferences_dialog, open_shortcuts_dialog};
 use crate::ui::repository::{RepositoryCommand, RepositoryView};
 use crate::ui::repository_dialogs::{browse_for_repository, open_clone_dialog, open_init_dialog};
-use crate::ui::workspace::Workspace;
+use crate::ui::workspace::{Workspace, open_main_window};
 
 actions!(
     gitrsui,
@@ -237,14 +237,18 @@ fn without_dialog(cx: &mut App, action: impl FnOnce(&mut Window, &mut App) + 'st
         return;
     }
     cx.defer(move |cx| {
-        if let Some(window) = cx.active_window() {
-            window
-                .update(cx, |_, window, cx| {
-                    if !window.has_active_dialog(cx) {
-                        action(window, cx);
-                    }
-                })
-                .ok();
+        let window = cx.active_window().or_else(|| cx.windows().first().copied());
+        match window {
+            Some(window) => {
+                window
+                    .update(cx, |_, window, cx| {
+                        if !window.has_active_dialog(cx) {
+                            action(window, cx);
+                        }
+                    })
+                    .ok();
+            }
+            None => open_main_window(cx),
         }
     });
 }
