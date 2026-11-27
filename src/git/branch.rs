@@ -153,11 +153,29 @@ impl Repository {
     }
 
     pub fn cherry_pick(&self, commit: &str) -> GitResult<()> {
-        self.git().args(["cherry-pick", commit]).run()
+        self.git()
+            .arg("cherry-pick")
+            .args(self.mainline_arguments(commit))
+            .arg(commit)
+            .run()
     }
 
     pub fn revert(&self, commit: &str) -> GitResult<()> {
-        self.git().args(["revert", "--no-edit", commit]).run()
+        self.git()
+            .args(["revert", "--no-edit"])
+            .args(self.mainline_arguments(commit))
+            .arg(commit)
+            .run()
+    }
+
+    fn mainline_arguments(&self, commit: &str) -> &'static [&'static str] {
+        let is_merge = self
+            .git()
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{commit}^2"))
+            .run()
+            .is_ok();
+        if is_merge { &["--mainline", "1"] } else { &[] }
     }
 
     pub fn reset(&self, commit: &str, mode: ResetMode) -> GitResult<()> {
@@ -303,6 +321,30 @@ mod tests {
             test.git(&["merge-base", "feature", "main"]).trim(),
             test.repository.resolve("main").unwrap()
         );
+    }
+
+    #[test]
+    fn cherry_picks_and_reverts_a_merge_commit() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        test.commit_file("b.txt", "b\n", "Feature");
+        test.repository.checkout("main").unwrap();
+        test.commit_file("c.txt", "c\n", "Main work");
+        test.repository.merge("feature", false).unwrap();
+        let merge = test.repository.head_id().unwrap();
+
+        test.repository.revert(&merge).unwrap();
+        assert!(!test.repository.root().join("b.txt").exists());
+        assert_eq!(test.read("c.txt"), "c\n");
+
+        test.repository
+            .create_branch("other", &format!("{merge}~1"), true)
+            .unwrap();
+        test.repository.cherry_pick(&merge).unwrap();
+        assert_eq!(test.read("b.txt"), "b\n");
     }
 
     #[test]
