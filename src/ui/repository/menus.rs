@@ -277,9 +277,9 @@ pub fn tag_menu(menu: PopupMenu, store: &Store, tag: &Tag, cx: &App) -> PopupMen
 }
 
 pub fn stash_menu(menu: PopupMenu, store: &Store, stash: &Stash) -> PopupMenu {
-    let applied = stash.reference();
-    let popped = stash.reference();
-    let dropped = stash.reference();
+    let applied = stash.id.clone();
+    let popped = stash.id.clone();
+    let dropped = stash.id.clone();
     let message = stash.message.clone();
     menu.item(run("Apply stash", store, move |store, cx| {
         store.apply_stash(applied.clone(), cx)

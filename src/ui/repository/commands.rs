@@ -4,8 +4,6 @@ use crate::git::PullMode;
 use crate::ui::repository::dialogs::open_create_branch_dialog;
 use crate::ui::repository::store::RepositoryStore;
 
-const LATEST_STASH: &str = "stash@{0}";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RepositoryCommand {
     Undo,
@@ -54,7 +52,12 @@ impl RepositoryCommand {
             Self::Pull => store.pull(PullMode::FastForwardIfPossible, cx),
             Self::Push => store.push(cx),
             Self::Stash => store.stash(cx),
-            Self::PopStash => store.pop_stash(LATEST_STASH.to_string(), cx),
+            Self::PopStash => {
+                if let Some(latest) = store.snapshot().stashes.first() {
+                    let id = latest.id.clone();
+                    store.pop_stash(id, cx);
+                }
+            }
             Self::StageAll => store.stage_all(cx),
             Self::UnstageAll => store.unstage_all(cx),
             Self::Refresh => store.refresh(cx),

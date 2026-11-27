@@ -281,6 +281,7 @@ pub fn open_rebase_dialog(
     let base = commits
         .first()
         .and_then(|commit| commit.parents.first().cloned());
+    let planned_head = state.snapshot().head_id.clone();
     let rewrites_pushed_commits = state
         .current_branch()
         .is_some_and(|branch| branch.upstream.is_some() && commits.len() > branch.ahead);
@@ -290,6 +291,7 @@ pub fn open_rebase_dialog(
         let submitted = plan.clone();
         let store = store.clone();
         let base = base.clone();
+        let planned_head = planned_head.clone();
         dialog
             .title("Interactive rebase")
             .width(px(DIALOG_WIDTH))
@@ -299,7 +301,10 @@ pub fn open_rebase_dialog(
                 match steps {
                     Ok(steps) => {
                         let base = base.clone();
-                        store.update(cx, |store, cx| store.rebase_interactively(base, steps, cx));
+                        let planned_head = planned_head.clone();
+                        store.update(cx, |store, cx| {
+                            store.rebase_interactively(base, steps, planned_head, cx)
+                        });
                         true
                     }
                     Err(error) => {

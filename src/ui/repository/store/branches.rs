@@ -1,6 +1,6 @@
 use gpui_kit::Context;
 
-use crate::git::{Branch, Head, RebaseStep, RemoteBranch, ResetMode};
+use crate::git::{Branch, GitError, Head, RebaseStep, RemoteBranch, ResetMode};
 use crate::undo::{CheckoutTarget, UndoableAction, reset_with_snapshot};
 
 use super::RepositoryStore;
@@ -30,21 +30,21 @@ impl RepositoryStore {
         self.enqueue("Stashing", cx, |repository| repository.stash_push(""));
     }
 
-    pub fn pop_stash(&mut self, reference: String, cx: &mut Context<Self>) {
+    pub fn pop_stash(&mut self, id: String, cx: &mut Context<Self>) {
         self.enqueue("Applying the stash", cx, move |repository| {
-            repository.stash_pop(&reference)
+            repository.stash_pop(&repository.stash_reference(&id)?)
         });
     }
 
-    pub fn apply_stash(&mut self, reference: String, cx: &mut Context<Self>) {
+    pub fn apply_stash(&mut self, id: String, cx: &mut Context<Self>) {
         self.enqueue("Applying the stash", cx, move |repository| {
-            repository.stash_apply(&reference)
+            repository.stash_apply(&repository.stash_reference(&id)?)
         });
     }
 
-    pub fn drop_stash(&mut self, reference: String, cx: &mut Context<Self>) {
+    pub fn drop_stash(&mut self, id: String, cx: &mut Context<Self>) {
         self.enqueue("Deleting the stash", cx, move |repository| {
-            repository.stash_drop(&reference)
+            repository.stash_drop(&repository.stash_reference(&id)?)
         });
     }
 
@@ -85,11 +85,8 @@ impl RepositoryStore {
     }
 
     pub fn merge_into(&mut self, target: String, source: String, cx: &mut Context<Self>) {
-        let is_current = self
-            .current_branch()
-            .is_some_and(|branch| branch.name == target);
         self.enqueue_history_change("Merging", cx, move |repository| {
-            if !is_current {
+            if repository.current_branch().as_deref() != Some(target.as_str()) {
                 repository.checkout(&target)?;
             }
             repository.merge(&source, true)
@@ -106,11 +103,18 @@ impl RepositoryStore {
         &mut self,
         base: Option<String>,
         steps: Vec<RebaseStep>,
+        planned_head: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.enqueue_effect("Rebasing", cx, move |repository| {
             let branch = repository.current_branch();
             let from = repository.head_id();
+            if from != planned_head {
+                return Err(GitError::Io(
+                    "The branch moved since the rebase was planned, open the rebase again"
+                        .to_string(),
+                ));
+            }
             repository.rebase_interactively(base.as_deref(), &steps)?;
             Ok(match (from, repository.head_id()) {
                 (Some(from), Some(to)) if from == to => Effect::Nothing,
