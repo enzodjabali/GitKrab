@@ -616,7 +616,8 @@ fn render_label(
         Some(dragged) => with_reference_drop(chip, store, dragged, palette.drop_target),
         None => chip,
     };
-    chip.h(px(LABEL_HEIGHT))
+    let chip = chip
+        .h(px(LABEL_HEIGHT))
         .max_w(px(LABEL_MAX_WIDTH))
         .px_1p5()
         .gap_1()
@@ -637,8 +638,12 @@ fn render_label(
             if event.click_count() > 1 {
                 activate_label(&activated_store, &activated_label, cx);
             }
-        })
-        .context_menu(move |menu, _, cx| label_menu(menu, &menu_store, &menu_label, cx))
+        });
+    if label.kind == RefLabelKind::DetachedHead {
+        return chip.into_any_element();
+    }
+    chip.context_menu(move |menu, _, cx| label_menu(menu, &menu_store, &menu_label, cx))
+        .into_any_element()
 }
 
 fn activate_label(store: &Entity<RepositoryStore>, label: &RefLabel, cx: &mut App) {
