@@ -174,8 +174,10 @@ impl RepositoryStore {
     }
 
     pub fn delete_tag(&mut self, name: String, cx: &mut Context<Self>) {
-        self.enqueue("Deleting the tag", cx, move |repository| {
-            repository.delete_tag(&name)
+        self.enqueue_recorded("Deleting the tag", cx, move |repository| {
+            let object = repository.tag_object(&name)?;
+            repository.delete_tag(&name)?;
+            Ok(UndoableAction::DeleteTag { name, object })
         });
     }
 

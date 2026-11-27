@@ -260,16 +260,42 @@ pub fn tag_menu(menu: PopupMenu, store: &Store, tag: &Tag, cx: &App) -> PopupMen
     }
     menu = menu.separator();
     let deleted = tag.name.clone();
-    menu = menu.item(run(
+    menu = menu.item(open(
         format!("Delete {} locally", tag.name),
         store,
-        move |store, cx| store.delete_tag(deleted.clone(), cx),
+        move |store, window, cx| {
+            let deleted = deleted.clone();
+            confirm(
+                "Delete the tag",
+                format!("Delete the local tag {deleted}?"),
+                "Delete",
+                window,
+                cx,
+                move |cx| {
+                    let deleted = deleted.clone();
+                    store.update(cx, |store, cx| store.delete_tag(deleted, cx));
+                },
+            );
+        },
     ));
     for remote in remotes {
         let name = tag.name.clone();
         let label = format!("Delete {} from {remote}", tag.name);
-        menu = menu.item(run(label, store, move |store, cx| {
-            store.delete_remote_tag(remote.clone(), name.clone(), cx)
+        menu = menu.item(open(label, store, move |store, window, cx| {
+            let remote = remote.clone();
+            let name = name.clone();
+            confirm(
+                "Delete the remote tag",
+                format!("Delete {name} from {remote}? This cannot be undone."),
+                "Delete",
+                window,
+                cx,
+                move |cx| {
+                    let remote = remote.clone();
+                    let name = name.clone();
+                    store.update(cx, |store, cx| store.delete_remote_tag(remote, name, cx));
+                },
+            );
         }));
     }
     menu.separator()
