@@ -17,6 +17,7 @@ const LINE_WIDTH: f32 = 2.;
 const CORNER_RADIUS: f32 = 8.;
 const TINT_AMOUNT: f32 = 0.1;
 const MAX_VISIBLE_LANES: usize = 12;
+const MIN_VISIBLE_LANES: usize = 4;
 
 #[derive(Clone)]
 pub enum NodeKind {
@@ -33,18 +34,25 @@ pub struct GraphColumn {
 }
 
 impl GraphColumn {
-    pub fn new(lane_count: usize) -> Self {
+    pub fn new(lane_count: usize, available_width: Pixels) -> Self {
         let lanes = lane_count.max(1);
-        let visible_lanes = lanes.min(MAX_VISIBLE_LANES);
-        let lane_spacing = if lanes > visible_lanes {
-            LANE_WIDTH * (visible_lanes - 1) as f32 / (lanes - 1) as f32
+        let width = available_width.clamp(
+            Self::width_for(lanes.min(MIN_VISIBLE_LANES)),
+            Self::width_for(lanes.min(MAX_VISIBLE_LANES)),
+        );
+        let lane_spacing = if lanes > 1 {
+            (width.as_f32() - GRAPH_PADDING * 2. - LANE_WIDTH) / (lanes - 1) as f32
         } else {
             LANE_WIDTH
         };
         Self {
-            width: px(GRAPH_PADDING * 2. + visible_lanes as f32 * LANE_WIDTH),
+            width,
             lane_spacing,
         }
+    }
+
+    fn width_for(lanes: usize) -> Pixels {
+        px(GRAPH_PADDING * 2. + lanes as f32 * LANE_WIDTH)
     }
 
     fn lane_center(&self, lane: usize) -> Pixels {
@@ -225,7 +233,7 @@ mod tests {
 
     #[test]
     fn a_graph_with_few_lanes_keeps_the_full_lane_width() {
-        let column = GraphColumn::new(3);
+        let column = GraphColumn::new(3, Pixels::MAX);
 
         assert_eq!(column.width, px(GRAPH_PADDING * 2. + 3. * LANE_WIDTH));
         assert_eq!(
@@ -236,17 +244,27 @@ mod tests {
 
     #[test]
     fn every_lane_of_a_wide_graph_shows_its_whole_node_inside_the_column() {
-        let widest = GraphColumn::new(MAX_VISIBLE_LANES).width;
+        let widest = GraphColumn::new(MAX_VISIBLE_LANES, Pixels::MAX).width;
         for lane_count in 1..=60 {
-            let column = GraphColumn::new(lane_count);
-            let last = column.lane_center(lane_count - 1);
+            for available_width in [Pixels::MAX, px(150.), px(0.)] {
+                let column = GraphColumn::new(lane_count, available_width);
+                let last = column.lane_center(lane_count - 1);
 
-            assert!(column.width <= widest);
-            assert!(column.lane_center(0) - px(NODE_DIAMETER / 2.) >= px(0.));
-            assert!(last + px(NODE_DIAMETER / 2.) <= column.width);
-            if lane_count > 1 {
-                assert!(column.lane_center(1) > column.lane_center(0));
+                assert!(column.width <= widest);
+                assert!(column.lane_center(0) - px(NODE_DIAMETER / 2.) >= px(0.));
+                assert!(last + px(NODE_DIAMETER / 2.) <= column.width);
+                if lane_count > 1 {
+                    assert!(column.lane_center(1) > column.lane_center(0));
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_narrow_column_squeezes_its_lanes_into_the_width_it_gets() {
+        let column = GraphColumn::new(8, px(120.));
+
+        assert_eq!(column.width, px(120.));
+        assert!(column.lane_center(7) + px(NODE_DIAMETER / 2.) <= column.width);
     }
 }
