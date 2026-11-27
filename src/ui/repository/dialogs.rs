@@ -4,13 +4,14 @@ use std::rc::Rc;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{WindowExt, h_flex};
+use gpui_kit::component::{WindowExt, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, Styled,
-    Window, px,
+    App, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, SharedString,
+    Styled, Window, div, px,
 };
 
-use crate::git::Remote;
+use crate::git::{Remote, Repository};
+use crate::theme::Palette;
 use crate::ui::dialog::{TextPrompt, confirm_footer, open_text_prompt};
 use crate::ui::repository::store::{PushTarget, RepositoryStore};
 use crate::ui::segmented::SegmentedControl;
@@ -19,6 +20,31 @@ const DIALOG_WIDTH: f32 = 420.;
 
 pub fn branch_name_from_input(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+fn check_new_name(
+    kind: &str,
+    name: &str,
+    is_valid: bool,
+    is_taken: bool,
+) -> Result<(), SharedString> {
+    if !is_valid {
+        return Err(format!("{name} is not a valid {kind} name").into());
+    }
+    if is_taken {
+        return Err(format!("A {kind} named {name} already exists").into());
+    }
+    Ok(())
+}
+
+fn has_branch(store: &Entity<RepositoryStore>, name: &str, cx: &App) -> bool {
+    let references = &store.read(cx).snapshot().references;
+    references.branches.iter().any(|branch| branch.name == name)
+}
+
+fn has_remote(store: &Entity<RepositoryStore>, name: &str, cx: &App) -> bool {
+    let remotes = &store.read(cx).snapshot().remotes;
+    remotes.iter().any(|remote| remote.name == name)
 }
 
 pub fn open_create_branch_dialog(
@@ -35,6 +61,8 @@ pub fn open_create_branch_dialog(
     };
     open_text_prompt(prompt, window, cx, move |name, _, cx| {
         let name = branch_name_from_input(name);
+        let is_valid = Repository::is_valid_branch_name(&name);
+        check_new_name("branch", &name, is_valid, has_branch(&store, &name, cx))?;
         let start_point = start_point.clone();
         store.update(cx, |store, cx| store.create_branch(name, start_point, cx));
         Ok(())
@@ -132,6 +160,11 @@ pub fn open_rename_branch_dialog(
     };
     open_text_prompt(prompt, window, cx, move |name, _, cx| {
         let name = branch_name_from_input(name);
+        if name == branch {
+            return Ok(());
+        }
+        let is_valid = Repository::is_valid_branch_name(&name);
+        check_new_name("branch", &name, is_valid, has_branch(&store, &name, cx))?;
         let branch = branch.clone();
         store.update(cx, |store, cx| store.rename_branch(branch, name, cx));
         Ok(())
@@ -151,6 +184,11 @@ pub fn open_rename_remote_dialog(
         confirm_label: "Rename",
     };
     open_text_prompt(prompt, window, cx, move |name, _, cx| {
+        if name == remote {
+            return Ok(());
+        }
+        let is_valid = Repository::is_valid_remote_name(name);
+        check_new_name("remote", name, is_valid, has_remote(&store, name, cx))?;
         let name = name.to_string();
         let remote = remote.clone();
         store.update(cx, |store, cx| store.rename_remote(remote, name, cx));
@@ -188,10 +226,12 @@ pub fn open_add_remote_dialog(store: Entity<RepositoryStore>, window: &mut Windo
         cx,
         move |name, url, cx| {
             if name.is_empty() || url.is_empty() {
-                return false;
+                return Err("Enter a name and a URL".into());
             }
+            let is_valid = Repository::is_valid_remote_name(&name);
+            check_new_name("remote", &name, is_valid, has_remote(&store, &name, cx))?;
             store.update(cx, |store, cx| store.add_remote(name, url, cx));
-            true
+            Ok(())
         },
     );
 }
@@ -212,11 +252,14 @@ pub fn open_create_tag_dialog(
         cx,
         move |name, message, cx| {
             if name.is_empty() {
-                return false;
+                return Err("Enter a tag name".into());
             }
+            let tags = &store.read(cx).snapshot().references.tags;
+            let is_taken = tags.iter().any(|tag| tag.name == name);
+            check_new_name("tag", &name, Repository::is_valid_tag_name(&name), is_taken)?;
             let target = target.clone();
             store.update(cx, |store, cx| store.create_tag(name, target, message, cx));
-            true
+            Ok(())
         },
     );
 }
@@ -251,7 +294,7 @@ fn open_pair_dialog(
     form: Entity<PairForm>,
     window: &mut Window,
     cx: &mut App,
-    on_submit: impl Fn(String, String, &mut App) -> bool + 'static,
+    on_submit: impl Fn(String, String, &mut App) -> Result<(), SharedString> + 'static,
 ) {
     let needs_focus = Cell::new(true);
     let on_submit = Rc::new(on_submit);
@@ -269,7 +312,13 @@ fn open_pair_dialog(
                 let form = submitted_form.read(cx);
                 let first = form.first.read(cx).value().trim().to_string();
                 let second = form.second.read(cx).value().trim().to_string();
-                on_submit(first, second, cx)
+                let outcome = on_submit(first, second, cx);
+                let accepted = outcome.is_ok();
+                submitted_form.update(cx, |form, cx| {
+                    form.error = outcome.err();
+                    cx.notify();
+                });
+                accepted
             })
             .footer(confirm_footer(confirm_label))
     });
@@ -280,6 +329,7 @@ struct PairForm {
     second_label: &'static str,
     first: Entity<InputState>,
     second: Entity<InputState>,
+    error: Option<SharedString>,
 }
 
 impl PairForm {
@@ -296,22 +346,33 @@ impl PairForm {
             second_label,
             first: cx.new(|cx| InputState::new(window, cx).placeholder(first_placeholder)),
             second: cx.new(|cx| InputState::new(window, cx).placeholder(second_placeholder)),
+            error: None,
         }
     }
 }
 
 impl Render for PairForm {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_form()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = Palette::of(cx).danger;
+        v_flex()
+            .gap_2()
             .child(
-                field()
-                    .label(self.first_label)
-                    .child(Input::new(&self.first)),
+                v_form()
+                    .child(
+                        field()
+                            .label(self.first_label)
+                            .child(Input::new(&self.first)),
+                    )
+                    .child(
+                        field()
+                            .label(self.second_label)
+                            .child(Input::new(&self.second)),
+                    ),
             )
-            .child(
-                field()
-                    .label(self.second_label)
-                    .child(Input::new(&self.second)),
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| div().text_sm().text_color(danger).child(error)),
             )
     }
 }
