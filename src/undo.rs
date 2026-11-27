@@ -172,6 +172,9 @@ impl UndoableAction {
                 target,
                 upstream,
             } => {
+                if repository.branch_tip(&name).ok().as_deref() != Some(target.as_str()) {
+                    return Err(repository_changed());
+                }
                 repository.delete_branch(&name, true)?;
                 Ok(UndoableAction::DeleteBranch {
                     name,
@@ -442,6 +445,28 @@ mod tests {
 
         action.redo(&test.repository).unwrap();
         assert!(test.repository.resolve("feature").is_err());
+    }
+
+    #[test]
+    fn refuses_to_redo_a_branch_deletion_once_the_branch_moved() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_branch("feature", "HEAD", false)
+            .unwrap();
+        test.repository.delete_branch("feature", true).unwrap();
+        let action = UndoableAction::DeleteBranch {
+            name: "feature".to_string(),
+            target: first,
+            upstream: None,
+        };
+        let action = action.undo(&test.repository).unwrap();
+        test.git(&["checkout", "--quiet", "feature"]);
+        let important = test.commit_file("b.txt", "b\n", "Important work");
+        test.git(&["checkout", "--quiet", "main"]);
+
+        assert!(action.redo(&test.repository).is_err());
+        assert_eq!(test.repository.resolve("feature").unwrap(), important);
     }
 
     #[test]
