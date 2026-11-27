@@ -623,6 +623,29 @@ mod tests {
         assert_eq!(test.repository.resolve("origin/main").unwrap(), shared);
     }
 
+    #[test]
+    fn sets_the_upstream_while_forcing_a_push() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "fix", false, false)
+            .unwrap();
+        test.git(&["switch", "--quiet", "--no-track", "-c", "fix"]);
+        test.git(&["commit", "--quiet", "--amend", "-m", "First, reworded"]);
+        assert!(
+            test.repository
+                .push_branch("origin", "fix", "fix", true, false)
+                .is_err()
+        );
+
+        test.repository
+            .push_branch("origin", "fix", "fix", true, true)
+            .unwrap();
+
+        assert_eq!(branch(&test, "fix").upstream.as_deref(), Some("origin/fix"));
+        assert_eq!(branch(&test, "fix").ahead, 0);
+    }
+
     fn remote_tip(test: &TestRepository, branch: &str) -> String {
         let listed = test.git(&["ls-remote", "origin", &format!("refs/heads/{branch}")]);
         listed

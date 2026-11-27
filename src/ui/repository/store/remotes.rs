@@ -123,7 +123,10 @@ impl RepositoryStore {
                 on_success: Box::new(move |_, cx| cx.emit(StoreEvent::Succeeded(message))),
                 on_failure: Some(Box::new(move |_, error, cx| {
                     if !force && rejected_as_non_fast_forward(error) {
-                        cx.emit(StoreEvent::PushRejected(target));
+                        cx.emit(StoreEvent::PushRejected {
+                            target,
+                            set_upstream,
+                        });
                     } else {
                         cx.emit(StoreEvent::Failed(error.to_string().into()));
                     }

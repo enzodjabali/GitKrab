@@ -44,6 +44,7 @@ pub fn open_create_branch_dialog(
 pub fn open_force_push_dialog(
     store: Entity<RepositoryStore>,
     target: PushTarget,
+    set_upstream: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -61,7 +62,7 @@ pub fn open_force_push_dialog(
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, _, cx| {
                 let target = target.clone();
-                store.update(cx, |store, cx| store.push_to(target, false, true, cx));
+                store.update(cx, |store, cx| store.push_to(target, set_upstream, true, cx));
                 true
             })
     });
