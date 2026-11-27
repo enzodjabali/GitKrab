@@ -40,7 +40,7 @@ pub enum UndoableAction {
         from: String,
         to: String,
         mode: ResetMode,
-        snapshot: Option<String>,
+        snapshot: DiscardSnapshot,
     },
     RemoveRemote {
         name: String,
@@ -114,9 +114,7 @@ impl UndoableAction {
                 match mode {
                     ResetMode::Hard => {
                         repository.reset_keeping_changes(from)?;
-                        if let Some(snapshot) = snapshot {
-                            repository.restore_snapshot(snapshot)?;
-                        }
+                        repository.restore_overwritten_changes(snapshot)?;
                     }
                     ResetMode::Soft | ResetMode::Mixed => repository.reset(from, *mode)?,
                 }
@@ -208,13 +206,11 @@ pub fn reset_with_snapshot(
     let from = repository.head_id().ok_or_else(repository_changed)?;
     let to = repository.resolve(target)?;
     let snapshot = match mode {
-        ResetMode::Hard => repository.snapshot_tracked_changes()?,
-        ResetMode::Soft | ResetMode::Mixed => None,
+        ResetMode::Hard => repository.snapshot_changes_overwritten_by(&to)?,
+        ResetMode::Soft | ResetMode::Mixed => DiscardSnapshot::default(),
     };
     if let Err(error) = repository.reset(&to, mode) {
-        if let Some(snapshot) = &snapshot {
-            repository.restore_snapshot(snapshot)?;
-        }
+        repository.restore_overwritten_changes(&snapshot)?;
         return Err(error);
     }
     Ok(UndoableAction::Reset {
@@ -417,6 +413,50 @@ mod tests {
         assert_eq!(test.repository.head_id(), Some(first));
         assert_eq!(test.read("a.txt"), "a\n");
         assert_eq!(test.read("notes.txt"), "untracked notes\n");
+    }
+
+    #[test]
+    fn undoing_a_hard_reset_restores_the_untracked_files_it_replaced() {
+        let test = TestRepository::new();
+        test.write(".env", "API_KEY=placeholder\n");
+        test.write("cache/index", "tracked cache\n");
+        test.write("logs", "tracked log\n");
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["rm", "--quiet", "-r", "--", "cache", "logs"]);
+        test.git(&["rm", "--quiet", "--cached", "--", ".env"]);
+        let second = test.commit_file(".gitignore", ".env\n", "Keep local files out");
+        test.write(".env", "API_KEY=secret\n");
+        test.write("cache", "local cache\n");
+        test.write("logs/today.txt", "local log\n");
+        test.write("notes.txt", "untracked notes\n");
+        let assert_local_files = |test: &TestRepository| {
+            assert_eq!(test.read(".env"), "API_KEY=secret\n");
+            assert_eq!(test.read("cache"), "local cache\n");
+            assert_eq!(test.read("logs/today.txt"), "local log\n");
+            assert_eq!(test.read("notes.txt"), "untracked notes\n");
+        };
+        let assert_first_files = |test: &TestRepository| {
+            assert_eq!(test.read(".env"), "API_KEY=placeholder\n");
+            assert_eq!(test.read("cache/index"), "tracked cache\n");
+            assert_eq!(test.read("logs"), "tracked log\n");
+            assert_eq!(test.read("notes.txt"), "untracked notes\n");
+            assert!(test.repository.stashes().unwrap().is_empty());
+        };
+
+        let action = reset_with_snapshot(&test.repository, &first, ResetMode::Hard).unwrap();
+        assert_first_files(&test);
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second.clone()));
+        assert_local_files(&test);
+
+        let action = action.redo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(first));
+        assert_first_files(&test);
+
+        action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_local_files(&test);
     }
 
     #[test]

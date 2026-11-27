@@ -1,8 +1,12 @@
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
+
 use super::error::{GitError, GitResult};
 use super::model::{ChangeKind, FileChange};
 use super::repository::Repository;
 
 const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
+const EVERY_PATH: [&str; 0] = [];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscardSnapshot {
@@ -74,11 +78,16 @@ impl Repository {
             .partition(|change| change.kind == ChangeKind::Untracked);
         let mut snapshot = DiscardSnapshot::default();
         if !tracked.is_empty() {
-            snapshot.tracked = self.snapshot_into_dropped_stash(&["--keep-index"], &tracked)?;
+            snapshot.tracked = self.snapshot_into_dropped_stash(
+                &["--keep-index"],
+                tracked.iter().map(|change| &change.path),
+            )?;
         }
         if !untracked.is_empty() {
-            snapshot.untracked =
-                self.snapshot_into_dropped_stash(&["--include-untracked"], &untracked)?;
+            snapshot.untracked = self.snapshot_into_dropped_stash(
+                &["--include-untracked"],
+                untracked.iter().map(|change| &change.path),
+            )?;
         }
         Ok(snapshot)
     }
@@ -128,11 +137,39 @@ impl Repository {
                 .run()?;
             return Ok(None);
         }
-        self.snapshot_into_dropped_stash(&["--include-untracked"], &[])
+        self.snapshot_into_dropped_stash(&["--include-untracked"], EVERY_PATH)
     }
 
-    pub fn snapshot_tracked_changes(&self) -> GitResult<Option<String>> {
-        self.snapshot_into_dropped_stash(&[], &[])
+    pub fn snapshot_changes_overwritten_by(&self, commit: &str) -> GitResult<DiscardSnapshot> {
+        let tracked = self.snapshot_into_dropped_stash(&[], EVERY_PATH)?;
+        let untracked = self
+            .untracked_paths_in_the_way_of(commit)
+            .and_then(|paths| {
+                if paths.is_empty() {
+                    return Ok(None);
+                }
+                let pathspecs = paths.iter().map(|path| format!(":(literal){path}"));
+                self.snapshot_into_dropped_stash(&["--all"], pathspecs)
+            });
+        match untracked {
+            Ok(untracked) => Ok(DiscardSnapshot { tracked, untracked }),
+            Err(error) => {
+                if let Some(tracked) = &tracked {
+                    self.restore_snapshot(tracked)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn restore_overwritten_changes(&self, snapshot: &DiscardSnapshot) -> GitResult<()> {
+        if let Some(tracked) = &snapshot.tracked {
+            self.restore_snapshot(tracked)?;
+        }
+        if let Some(untracked) = &snapshot.untracked {
+            self.apply_snapshot(untracked, false)?;
+        }
+        Ok(())
     }
 
     pub fn restore_snapshot(&self, snapshot: &str) -> GitResult<()> {
@@ -197,17 +234,49 @@ impl Repository {
         Ok(())
     }
 
+    fn untracked_paths_in_the_way_of(&self, commit: &str) -> GitResult<Vec<String>> {
+        let index = self.git().args(["ls-files", "-z"]).text()?;
+        let tracked: HashSet<&str> = index.split('\0').collect();
+        let tree = self.git().args(["ls-tree", "-r", "-z", commit]).text()?;
+        let mut in_the_way = BTreeSet::new();
+        for entry in tree.split('\0') {
+            let Some((description, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            if description.split(' ').nth(1) != Some("blob") || tracked.contains(path) {
+                continue;
+            }
+            if let Some(occupied) = self.untracked_entry_at(path, &tracked) {
+                in_the_way.insert(occupied);
+            }
+        }
+        Ok(in_the_way.into_iter().collect())
+    }
+
+    fn untracked_entry_at(&self, path: &str, tracked: &HashSet<&str>) -> Option<String> {
+        for (end, _) in path.match_indices('/') {
+            let parent = &path[..end];
+            let metadata = std::fs::symlink_metadata(self.root().join(parent)).ok()?;
+            if !metadata.is_dir() {
+                return (!tracked.contains(parent)).then(|| parent.to_string());
+            }
+        }
+        std::fs::symlink_metadata(self.root().join(path))
+            .ok()
+            .map(|_| path.to_string())
+    }
+
     fn snapshot_into_dropped_stash(
         &self,
         options: &[&str],
-        changes: &[&FileChange],
+        pathspecs: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> GitResult<Option<String>> {
         let before = self.stash_tip();
         self.git()
             .args(["stash", "push", "--quiet"])
             .args(options)
             .args(["--message", DISCARD_STASH_MESSAGE, "--"])
-            .args(changes.iter().map(|change| &change.path))
+            .args(pathspecs)
             .run()?;
         let after = self.stash_tip();
         if after == before {
