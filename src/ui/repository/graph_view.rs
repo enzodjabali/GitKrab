@@ -12,7 +12,7 @@ use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollStrategy,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle,
     Window, canvas, div, px, uniform_list,
 };
@@ -30,6 +30,8 @@ use crate::ui::repository::reference_drop::{DraggedReference, with_reference_dro
 use crate::ui::repository::store::{RepositoryStore, StoreEvent};
 
 const LABELS_WIDTH: f32 = 200.;
+const LABELS_MIN_WIDTH: f32 = 48.;
+const MESSAGE_MIN_WIDTH: f32 = 150.;
 const LABEL_HEIGHT: f32 = 20.;
 const LABEL_MAX_WIDTH: f32 = 150.;
 const TIME_WIDTH: f32 = 110.;
@@ -38,6 +40,7 @@ const LOAD_MORE_MARGIN: usize = 50;
 const PAGE_ROWS: isize = 20;
 const WORKING_TREE_TITLE: &str = "// WIP";
 const SEARCH_WIDTH: f32 = 260.;
+const SEARCH_MIN_WIDTH: f32 = 100.;
 const SEARCH_DELAY: Duration = Duration::from_millis(150);
 const UNMATCHED_OPACITY: f32 = 0.35;
 
@@ -153,10 +156,8 @@ impl GraphView {
             (None, count) => count.to_string(),
         };
         let has_matches = search.count() > 0;
-        h_flex()
-            .absolute()
-            .top_2()
-            .right_4()
+        let bar = h_flex()
+            .min_w_0()
             .p_1()
             .gap_1()
             .rounded_md()
@@ -167,7 +168,7 @@ impl GraphView {
             .occlude()
             .on_key_down(cx.listener(Self::on_search_key_down))
             .child(
-                div().w(px(SEARCH_WIDTH)).child(
+                div().w(px(SEARCH_WIDTH)).min_w(px(SEARCH_MIN_WIDTH)).child(
                     Input::new(&self.search_input)
                         .small()
                         .prefix(Icon::new(IconName::Search).small()),
@@ -212,7 +213,14 @@ impl GraphView {
                     .icon(IconName::X)
                     .tooltip("Close the search")
                     .on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))),
-            )
+            );
+        h_flex()
+            .absolute()
+            .top_2()
+            .left_4()
+            .right_4()
+            .justify_end()
+            .child(bar)
     }
 
     fn select_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -270,7 +278,13 @@ impl GraphView {
         let selected = store.selected_index();
         let search = store.search();
         let current_time = now();
-        let column = GraphColumn::new(snapshot.lane_count);
+        let row_width = self
+            .scroll_handle
+            .0
+            .borrow()
+            .last_item_size
+            .map_or(Pixels::MAX, |size| size.item.width);
+        let layout = RowLayout::fit(snapshot.lane_count, row_width);
         range
             .filter_map(|index| {
                 let row = snapshot.rows.get(index)?;
@@ -278,7 +292,7 @@ impl GraphView {
                 content.selected = selected == Some(index);
                 content.dimmed =
                     search.is_active() && !row.id().is_some_and(|id| search.contains(id));
-                Some(self.render_row(row, content, column, &palette, cx))
+                Some(self.render_row(row, content, layout, &palette, cx))
             })
             .collect()
     }
@@ -287,20 +301,20 @@ impl GraphView {
         &self,
         row: &HistoryRow,
         content: RowContent,
-        column: GraphColumn,
+        layout: RowLayout,
         palette: &Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let index = content.index;
         let selected = content.selected;
         let lane_color = palette.lane(content.graph.lane);
-        let graph_width = column.width;
+        let graph_width = layout.column.width;
         let painter = RowPainter {
             graph: content.graph,
             node: content.node,
             palette: *palette,
-            column,
-            graph_left: px(LABELS_WIDTH),
+            column: layout.column,
+            graph_left: layout.labels_width,
             connector_left: (!content.labels.is_empty()).then_some(px(8.)),
             selected,
         };
@@ -332,11 +346,12 @@ impl GraphView {
                 .top_0()
                 .left_0()
                 .h_full()
-                .w(px(LABELS_WIDTH) + graph_width),
+                .w(layout.labels_width + graph_width),
             )
             .child(render_labels(
                 index,
                 &content.labels,
+                layout.labels_width,
                 lane_color,
                 palette,
                 &self.store,
@@ -425,6 +440,7 @@ impl Render for GraphView {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
+            .overflow_hidden()
             .bg(palette.canvas)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
@@ -437,6 +453,24 @@ impl Render for GraphView {
                 graph.child(self.render_search(&palette, cx))
             })
             .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowLayout {
+    labels_width: Pixels,
+    column: GraphColumn,
+}
+
+impl RowLayout {
+    fn fit(lane_count: usize, row_width: Pixels) -> Self {
+        let room = row_width - px(MESSAGE_MIN_WIDTH);
+        let full_graph_width = GraphColumn::new(lane_count, Pixels::MAX).width;
+        let labels_width = (room - full_graph_width).clamp(px(LABELS_MIN_WIDTH), px(LABELS_WIDTH));
+        Self {
+            labels_width,
+            column: GraphColumn::new(lane_count, room - labels_width),
+        }
     }
 }
 
@@ -539,6 +573,7 @@ impl RowContent {
 fn render_labels(
     index: usize,
     labels: &[RefLabel],
+    width: Pixels,
     lane_color: Hsla,
     palette: &Palette,
     store: &Entity<RepositoryStore>,
@@ -550,7 +585,7 @@ fn render_labels(
         .collect();
     let other_names: SharedString = others.join("\n").into();
     h_flex()
-        .w(px(LABELS_WIDTH))
+        .w(width)
         .h_full()
         .flex_shrink_0()
         .pl_2()
@@ -619,9 +654,9 @@ fn render_label(
     let chip = chip
         .h(px(LABEL_HEIGHT))
         .max_w(px(LABEL_MAX_WIDTH))
+        .min_w_0()
         .px_1p5()
         .gap_1()
-        .flex_shrink_0()
         .rounded_sm()
         .bg(mix(palette.canvas, lane_color, amount))
         .text_xs()
@@ -719,4 +754,41 @@ fn render_change_counts(changes: ChangeCounts, palette: &Palette) -> impl IntoEl
         .children(count(IconName::Pencil, changes.modified, palette.modified))
         .children(count(IconName::Plus, changes.added, palette.added))
         .children(count(IconName::Minus, changes.deleted, palette.danger))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_panel_keeps_the_full_labels_and_graph_columns() {
+        let layout = RowLayout::fit(8, px(1200.));
+
+        assert_eq!(layout.labels_width, px(LABELS_WIDTH));
+        assert_eq!(layout.column.width, GraphColumn::new(8, Pixels::MAX).width);
+    }
+
+    #[test]
+    fn a_narrow_panel_shrinks_the_labels_before_the_graph_and_the_messages() {
+        let layout = RowLayout::fit(8, px(394.));
+
+        assert!(layout.labels_width < px(LABELS_WIDTH));
+        assert_eq!(layout.column.width, GraphColumn::new(8, Pixels::MAX).width);
+        assert!(layout.labels_width + layout.column.width + px(MESSAGE_MIN_WIDTH) <= px(394.));
+    }
+
+    #[test]
+    fn messages_keep_their_room_in_any_panel_wide_enough_for_the_narrowest_graph() {
+        for lane_count in 1..=30 {
+            for row_width in (300..1600).step_by(10) {
+                let row_width = px(row_width as f32);
+                let layout = RowLayout::fit(lane_count, row_width);
+
+                assert!(layout.labels_width >= px(LABELS_MIN_WIDTH));
+                assert!(
+                    layout.labels_width + layout.column.width + px(MESSAGE_MIN_WIDTH) <= row_width
+                );
+            }
+        }
+    }
 }
