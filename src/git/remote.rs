@@ -76,13 +76,58 @@ impl Repository {
         if set_upstream {
             command = command.arg("--set-upstream");
         }
-        if force {
+        if force && branch == remote_branch {
             command = command.args(["--force-with-lease", "--force-if-includes"]);
+        } else if force {
+            command =
+                command.arg(self.lease_over_integrated_commits(remote, branch, remote_branch)?);
         }
         command
             .arg(remote)
             .arg(format!("refs/heads/{branch}:refs/heads/{remote_branch}"))
             .run()
+    }
+
+    fn lease_over_integrated_commits(
+        &self,
+        remote: &str,
+        branch: &str,
+        remote_branch: &str,
+    ) -> GitResult<String> {
+        let tracking = self
+            .git()
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("refs/remotes/{remote}/{remote_branch}^{{commit}}"))
+            .accept_exit_code(1)
+            .text()?;
+        let tracking = tracking.trim();
+        if !tracking.is_empty() {
+            let integrated = self
+                .git()
+                .args(["rev-list", "--walk-reflogs"])
+                .arg(format!("refs/heads/{branch}"))
+                .text()?;
+            let missing = self
+                .git()
+                .args(["rev-list", "--max-count=1", tracking])
+                .arg(format!("^refs/heads/{branch}"))
+                .arg("--stdin")
+                .input(
+                    integrated
+                        .lines()
+                        .map(|commit| format!("^{commit}\n"))
+                        .collect::<String>(),
+                )
+                .text()?;
+            if !missing.trim().is_empty() {
+                return Err(GitError::Io(format!(
+                    "{remote}/{remote_branch} has commits that {branch} never had, pull them before forcing the push"
+                )));
+            }
+        }
+        Ok(format!(
+            "--force-with-lease=refs/heads/{remote_branch}:{tracking}"
+        ))
     }
 
     pub fn push_destination(&self, branch: &str) -> GitResult<Option<(String, String)>> {
@@ -576,5 +621,55 @@ mod tests {
                 .is_err()
         );
         assert_eq!(test.repository.resolve("origin/main").unwrap(), shared);
+    }
+
+    fn remote_tip(test: &TestRepository, branch: &str) -> String {
+        let listed = test.git(&["ls-remote", "origin", &format!("refs/heads/{branch}")]);
+        listed
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn forces_a_rewritten_branch_onto_a_remote_branch_with_another_name() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "-c", "fix"]);
+        test.repository
+            .push_branch("origin", "fix", "feature/JIRA-1", true, false)
+            .unwrap();
+        test.git(&["commit", "--quiet", "--amend", "-m", "First, reworded"]);
+
+        test.repository
+            .push_branch("origin", "fix", "feature/JIRA-1", false, true)
+            .unwrap();
+
+        let rewritten = test.repository.resolve("fix").unwrap();
+        assert_eq!(remote_tip(&test, "feature/JIRA-1"), rewritten);
+        assert_eq!(branch(&test, "fix").ahead, 0);
+    }
+
+    #[test]
+    fn refuses_to_force_a_branch_over_remote_commits_it_never_had() {
+        let test = TestRepository::with_remote();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let colleague = test.clone_remote();
+        let shared = colleague.commit_file("b.txt", "b\n", "Colleague work");
+        colleague.git(&["push", "--quiet", "origin", "main"]);
+        test.repository.pull(PullMode::FastForwardOnly).unwrap();
+        test.git(&["switch", "--quiet", "-c", "feature", &first]);
+        test.commit_file("c.txt", "c\n", "Feature");
+
+        assert!(
+            test.repository
+                .push_branch("origin", "feature", "main", false, true)
+                .is_err()
+        );
+        assert_eq!(remote_tip(&test, "main"), shared);
     }
 }
