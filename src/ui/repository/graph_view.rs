@@ -165,6 +165,7 @@ impl GraphView {
             .border_color(palette.raised)
             .bg(palette.panel_header)
             .shadow_md()
+            .occlude()
             .on_key_down(cx.listener(Self::on_search_key_down))
             .child(
                 div().w(px(SEARCH_WIDTH)).child(
