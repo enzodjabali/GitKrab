@@ -16,6 +16,7 @@ const RING_WIDTH: f32 = 2.;
 const LINE_WIDTH: f32 = 2.;
 const CORNER_RADIUS: f32 = 8.;
 const TINT_AMOUNT: f32 = 0.1;
+const MAX_VISIBLE_LANES: usize = 12;
 
 #[derive(Clone)]
 pub enum NodeKind {
@@ -25,17 +26,40 @@ pub enum NodeKind {
     Stash,
 }
 
+#[derive(Clone, Copy)]
+pub struct GraphColumn {
+    pub width: Pixels,
+    lane_spacing: f32,
+}
+
+impl GraphColumn {
+    pub fn new(lane_count: usize) -> Self {
+        let lanes = lane_count.max(1);
+        let visible_lanes = lanes.min(MAX_VISIBLE_LANES);
+        let lane_spacing = if lanes > visible_lanes {
+            LANE_WIDTH * (visible_lanes - 1) as f32 / (lanes - 1) as f32
+        } else {
+            LANE_WIDTH
+        };
+        Self {
+            width: px(GRAPH_PADDING * 2. + visible_lanes as f32 * LANE_WIDTH),
+            lane_spacing,
+        }
+    }
+
+    fn lane_center(&self, lane: usize) -> Pixels {
+        px(GRAPH_PADDING + LANE_WIDTH / 2. + lane as f32 * self.lane_spacing)
+    }
+}
+
 pub struct RowPainter {
     pub graph: GraphRow,
     pub node: NodeKind,
     pub palette: Palette,
+    pub column: GraphColumn,
     pub graph_left: Pixels,
     pub connector_left: Option<Pixels>,
     pub selected: bool,
-}
-
-pub fn graph_width(lane_count: usize) -> Pixels {
-    px(GRAPH_PADDING * 2. + lane_count.max(1) as f32 * LANE_WIDTH)
 }
 
 impl RowPainter {
@@ -49,9 +73,7 @@ impl RowPainter {
     }
 
     fn lane_x(&self, bounds: Bounds<Pixels>, lane: usize) -> Pixels {
-        bounds.left()
-            + self.graph_left
-            + px(GRAPH_PADDING + LANE_WIDTH / 2. + lane as f32 * LANE_WIDTH)
+        bounds.left() + self.graph_left + self.column.lane_center(lane)
     }
 
     fn middle(&self, bounds: Bounds<Pixels>) -> Pixels {
@@ -96,7 +118,7 @@ impl RowPainter {
         let node = self.node_position(bounds);
         let top = bounds.top();
         let bottom = bounds.bottom();
-        let radius = px(CORNER_RADIUS);
+        let corner = |x: Pixels| px(CORNER_RADIUS).min((x - node.x).abs());
 
         for lane in &self.graph.passing {
             let x = self.lane_x(bounds, *lane);
@@ -113,6 +135,7 @@ impl RowPainter {
                 if *lane == self.graph.lane {
                     path.line_to(node);
                 } else {
+                    let radius = corner(x);
                     let toward_node = if x > node.x { -radius } else { radius };
                     path.line_to(point(x, node.y - radius));
                     path.curve_to(point(x + toward_node, node.y), point(x, node.y));
@@ -128,6 +151,7 @@ impl RowPainter {
                 if *lane == self.graph.lane {
                     path.line_to(point(x, bottom));
                 } else {
+                    let radius = corner(x);
                     let toward_node = if x > node.x { -radius } else { radius };
                     path.line_to(point(x + toward_node, node.y));
                     path.curve_to(point(x, node.y + radius), point(x, node.y));
@@ -192,5 +216,37 @@ fn stroke(window: &mut Window, color: Hsla, draw: impl FnOnce(&mut PathBuilder))
     draw(&mut path);
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_graph_with_few_lanes_keeps_the_full_lane_width() {
+        let column = GraphColumn::new(3);
+
+        assert_eq!(column.width, px(GRAPH_PADDING * 2. + 3. * LANE_WIDTH));
+        assert_eq!(
+            column.lane_center(2) - column.lane_center(1),
+            px(LANE_WIDTH)
+        );
+    }
+
+    #[test]
+    fn every_lane_of_a_wide_graph_shows_its_whole_node_inside_the_column() {
+        let widest = GraphColumn::new(MAX_VISIBLE_LANES).width;
+        for lane_count in 1..=60 {
+            let column = GraphColumn::new(lane_count);
+            let last = column.lane_center(lane_count - 1);
+
+            assert!(column.width <= widest);
+            assert!(column.lane_center(0) - px(NODE_DIAMETER / 2.) >= px(0.));
+            assert!(last + px(NODE_DIAMETER / 2.) <= column.width);
+            if lane_count > 1 {
+                assert!(column.lane_center(1) > column.lane_center(0));
+            }
+        }
     }
 }
