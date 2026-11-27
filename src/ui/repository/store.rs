@@ -135,7 +135,7 @@ impl RepositoryStore {
                     }
                     store.loading = false;
                     match loaded {
-                        Ok(snapshot) if snapshot == store.snapshot => {}
+                        Ok(snapshot) if snapshot == store.snapshot => store.follow_opened_file(cx),
                         Ok(snapshot) => {
                             store.apply(snapshot);
                             store.load_commit_changes(cx);

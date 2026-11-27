@@ -75,6 +75,11 @@ impl RepositoryStore {
             _ => conflicted.or(unstaged).or(staged),
         };
         match (followed, &mut self.opened_diff) {
+            (Some((change, source)), Some(opened))
+                if opened.change == change && opened.source == source =>
+            {
+                self.load_patch(cx);
+            }
             (Some((change, source)), Some(opened)) => {
                 opened.change = change;
                 opened.source = source;
@@ -136,10 +141,15 @@ impl RepositoryStore {
                     }
                     match (loaded, &mut store.opened_diff) {
                         (Ok((patch, hunks, not_text)), Some(opened)) => {
-                            opened.patch = Some(patch);
-                            opened.hunks = hunks;
-                            opened.not_text = not_text;
-                            store.diff_revision += 1;
+                            let changed = opened.patch.as_ref() != Some(&patch)
+                                || opened.hunks != hunks
+                                || opened.not_text != not_text;
+                            if changed {
+                                opened.patch = Some(patch);
+                                opened.hunks = hunks;
+                                opened.not_text = not_text;
+                                store.diff_revision += 1;
+                            }
                         }
                         (Err(error), _) => {
                             store.opened_diff = None;
