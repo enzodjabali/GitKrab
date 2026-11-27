@@ -25,6 +25,7 @@ fn main() {
         std::process::exit(exit_code);
     }
     gpui_kit::application().with_assets(AllAssets).run(|cx| {
+        actions::bind_keys(cx);
         gpui_kit::init(cx);
         theme::init(cx);
         SettingsStore::init(cx);
