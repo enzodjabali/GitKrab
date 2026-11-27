@@ -1,11 +1,13 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 
+use super::branch::ResetMode;
 use super::error::{GitError, GitResult};
 use super::model::{ChangeKind, FileChange};
 use super::repository::Repository;
 
 const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
+const KEPT_STASH_MESSAGE: &str = "Changes gitrsui could not put back";
 const EVERY_PATH: [&str; 0] = [];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -170,6 +172,44 @@ impl Repository {
             self.apply_snapshot(untracked, false)?;
         }
         Ok(())
+    }
+
+    pub fn put_back_after_failed_hard_reset(
+        &self,
+        head: &str,
+        snapshot: &DiscardSnapshot,
+    ) -> GitResult<()> {
+        if self.reset(head, ResetMode::Hard).is_err() {
+            return self.keep_in_stash_list(snapshot);
+        }
+        let unrestored = DiscardSnapshot {
+            tracked: snapshot
+                .tracked
+                .clone()
+                .filter(|tracked| self.restore_snapshot(tracked).is_err()),
+            untracked: snapshot
+                .untracked
+                .clone()
+                .filter(|untracked| self.apply_snapshot(untracked, false).is_err()),
+        };
+        self.keep_in_stash_list(&unrestored)
+    }
+
+    fn keep_in_stash_list(&self, snapshot: &DiscardSnapshot) -> GitResult<()> {
+        for part in snapshot.tracked.iter().chain(&snapshot.untracked) {
+            self.git()
+                .args(["stash", "store", "--quiet", "--message", KEPT_STASH_MESSAGE])
+                .arg(part)
+                .run()?;
+        }
+        if snapshot.is_empty() {
+            Ok(())
+        } else {
+            Err(GitError::Io(
+                "Your local changes could not be put back, they are kept in the stash list"
+                    .to_string(),
+            ))
+        }
     }
 
     pub fn restore_snapshot(&self, snapshot: &str) -> GitResult<()> {

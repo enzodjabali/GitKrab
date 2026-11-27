@@ -223,8 +223,14 @@ pub fn reset_with_snapshot(
         ResetMode::Soft | ResetMode::Mixed => DiscardSnapshot::default(),
     };
     if let Err(error) = repository.reset(&to, mode) {
-        repository.restore_overwritten_changes(&snapshot)?;
-        return Err(error);
+        let put_back = match mode {
+            ResetMode::Hard => repository.put_back_after_failed_hard_reset(&from, &snapshot),
+            ResetMode::Soft | ResetMode::Mixed => Ok(()),
+        };
+        return Err(match put_back {
+            Ok(()) => error,
+            Err(kept) => GitError::Io(format!("{error}\n{kept}")),
+        });
     }
     Ok(UndoableAction::Reset {
         branch,
@@ -567,6 +573,64 @@ mod tests {
         action.undo(&test.repository).unwrap();
         assert_eq!(test.repository.head_id(), Some(second));
         assert_local_files(&test);
+    }
+
+    #[cfg(unix)]
+    fn lock_directory(test: &TestRepository, directory: &str, locked: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if locked { 0o555 } else { 0o755 };
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(test.repository.root().join(directory), permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_reset_that_fails_midway_puts_the_local_changes_back() {
+        let test = TestRepository::new();
+        test.write("locked/b.txt", "b\n");
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.write("locked/b.txt", "b changed\n");
+        let second = test.commit_file("a.txt", "a changed\n", "Second");
+        test.write("a.txt", "work in progress\n");
+
+        lock_directory(&test, "locked", true);
+        let reset = reset_with_snapshot(&test.repository, &first, ResetMode::Hard);
+        lock_directory(&test, "locked", false);
+
+        assert!(reset.is_err());
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_eq!(test.read("a.txt"), "work in progress\n");
+        assert_eq!(test.read("locked/b.txt"), "b changed\n");
+        assert!(test.repository.stashes().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_reset_that_cannot_put_the_local_changes_back_keeps_them_in_the_stash_list() {
+        let test = TestRepository::new();
+        test.write("locked/b.txt", "b\n");
+        test.write("notes.txt", "tracked notes\n");
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["rm", "--quiet", "--", "notes.txt"]);
+        test.write("locked/b.txt", "b changed\n");
+        let second = test.commit_file("a.txt", "a changed\n", "Second");
+        test.write("a.txt", "work in progress\n");
+        test.write("notes.txt", "untracked notes\n");
+
+        lock_directory(&test, "locked", true);
+        let reset = reset_with_snapshot(&test.repository, &first, ResetMode::Hard);
+        lock_directory(&test, "locked", false);
+
+        assert!(reset.unwrap_err().to_string().contains("stash list"));
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_eq!(test.read("a.txt"), "work in progress\n");
+        let stashes = test.repository.stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        std::fs::remove_file(test.repository.root().join("notes.txt")).unwrap();
+        test.repository
+            .stash_apply(&stashes[0].reference())
+            .unwrap();
+        assert_eq!(test.read("notes.txt"), "untracked notes\n");
     }
 
     #[test]
