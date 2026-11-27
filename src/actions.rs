@@ -40,6 +40,17 @@ actions!(
     ]
 );
 
+const REDO_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-z"
+} else {
+    "ctrl-y"
+};
+const OPEN_FOLDER_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-alt-o"
+} else {
+    "alt-o"
+};
+
 pub struct Shortcut {
     pub keys: &'static str,
     pub description: &'static str,
@@ -68,7 +79,7 @@ pub const SHORTCUTS: [Shortcut; 23] = [
     shortcut("secondary-shift-n", "Start a local repository", || {
         Box::new(InitRepository)
     }),
-    shortcut("alt-o", "Open the repository folder", || {
+    shortcut(OPEN_FOLDER_KEYS, "Open the repository folder", || {
         Box::new(OpenFolder)
     }),
     shortcut("secondary-,", "Open the preferences", || {
@@ -76,7 +87,7 @@ pub const SHORTCUTS: [Shortcut; 23] = [
     }),
     shortcut("secondary-q", "Quit", || Box::new(Quit)),
     shortcut("secondary-z", "Undo", || Box::new(UndoLast)),
-    shortcut("secondary-y", "Redo", || Box::new(RedoLast)),
+    shortcut(REDO_KEYS, "Redo", || Box::new(RedoLast)),
     shortcut("secondary-l", "Fetch every remote", || Box::new(FetchAll)),
     shortcut("secondary-shift-l", "Pull", || Box::new(PullChanges)),
     shortcut("secondary-shift-p", "Push", || Box::new(PushChanges)),
@@ -114,7 +125,7 @@ const fn shortcut(
     }
 }
 
-pub fn init(cx: &mut App) {
+pub fn bind_keys(cx: &mut App) {
     let bindings: Vec<KeyBinding> = SHORTCUTS
         .iter()
         .filter_map(|shortcut| {
@@ -122,6 +133,9 @@ pub fn init(cx: &mut App) {
         })
         .collect();
     cx.bind_keys(bindings);
+}
+
+pub fn init(cx: &mut App) {
     register_workspace_actions(cx);
     register_repository_actions(cx);
 
@@ -132,27 +146,35 @@ pub fn init(cx: &mut App) {
 
 fn register_workspace_actions(cx: &mut App) {
     cx.on_action(|_: &NewTab, cx| {
-        SettingsStore::update_profile(cx, |profile| profile.active_repository = None);
+        without_dialog(cx, |_, cx| {
+            SettingsStore::update_profile(cx, |profile| profile.active_repository = None);
+        });
     });
     cx.on_action(|_: &CloseTab, cx| {
-        SettingsStore::update_profile(cx, |profile| {
-            if let Some(active) = profile.active_repository.clone() {
-                profile.close_repository(&active);
-            }
+        without_dialog(cx, |_, cx| {
+            SettingsStore::update_profile(cx, |profile| {
+                if let Some(active) = profile.active_repository.clone() {
+                    profile.close_repository(&active);
+                }
+            });
         });
     });
     cx.on_action(|_: &NextTab, cx| {
-        SettingsStore::update_profile(cx, |profile| profile.cycle_repository(true));
+        without_dialog(cx, |_, cx| {
+            SettingsStore::update_profile(cx, |profile| profile.cycle_repository(true));
+        });
     });
     cx.on_action(|_: &PreviousTab, cx| {
-        SettingsStore::update_profile(cx, |profile| profile.cycle_repository(false));
+        without_dialog(cx, |_, cx| {
+            SettingsStore::update_profile(cx, |profile| profile.cycle_repository(false));
+        });
     });
-    cx.on_action(|_: &OpenRepository, cx| in_active_window(cx, browse_for_repository));
-    cx.on_action(|_: &CloneRepository, cx| in_active_window(cx, open_clone_dialog));
-    cx.on_action(|_: &InitRepository, cx| in_active_window(cx, open_init_dialog));
-    cx.on_action(|_: &OpenPreferences, cx| in_active_window(cx, open_preferences_dialog));
-    cx.on_action(|_: &ShowShortcuts, cx| in_active_window(cx, open_shortcuts_dialog));
-    cx.on_action(|_: &ShowAbout, cx| in_active_window(cx, open_about_dialog));
+    cx.on_action(|_: &OpenRepository, cx| without_dialog(cx, browse_for_repository));
+    cx.on_action(|_: &CloneRepository, cx| without_dialog(cx, open_clone_dialog));
+    cx.on_action(|_: &InitRepository, cx| without_dialog(cx, open_init_dialog));
+    cx.on_action(|_: &OpenPreferences, cx| without_dialog(cx, open_preferences_dialog));
+    cx.on_action(|_: &ShowShortcuts, cx| without_dialog(cx, open_shortcuts_dialog));
+    cx.on_action(|_: &ShowAbout, cx| without_dialog(cx, open_about_dialog));
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &ToggleSidebar, cx| {
         SettingsStore::update_preferences(cx, |preferences| {
@@ -196,10 +218,7 @@ fn in_repository(
     cx: &mut App,
     action: impl FnOnce(&mut RepositoryView, &mut Window, &mut Context<RepositoryView>) + 'static,
 ) {
-    in_active_window(cx, move |window, cx| {
-        if window.has_active_dialog(cx) {
-            return;
-        }
+    without_dialog(cx, move |window, cx| {
         let workspace = Root::read(window, cx)
             .view()
             .clone()
@@ -213,13 +232,19 @@ fn in_repository(
     });
 }
 
-fn in_active_window(cx: &mut App, action: impl FnOnce(&mut Window, &mut App) + 'static) {
+fn without_dialog(cx: &mut App, action: impl FnOnce(&mut Window, &mut App) + 'static) {
     if SettingsStore::active_profile(cx).is_none() {
         return;
     }
     cx.defer(move |cx| {
         if let Some(window) = cx.active_window() {
-            window.update(cx, |_, window, cx| action(window, cx)).ok();
+            window
+                .update(cx, |_, window, cx| {
+                    if !window.has_active_dialog(cx) {
+                        action(window, cx);
+                    }
+                })
+                .ok();
         }
     });
 }
