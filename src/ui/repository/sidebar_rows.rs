@@ -45,13 +45,13 @@ pub enum SidebarReference {
 }
 
 impl SidebarReference {
-    pub fn target(&self) -> &str {
+    pub fn target(&self) -> Option<&str> {
         match self {
-            SidebarReference::Branch(branch) => &branch.target,
-            SidebarReference::RemoteBranch(branch) => &branch.target,
-            SidebarReference::Stash(stash) => &stash.id,
-            SidebarReference::Tag(tag) => &tag.target,
-            SidebarReference::Submodule(submodule) => &submodule.commit,
+            SidebarReference::Branch(branch) => Some(&branch.target),
+            SidebarReference::RemoteBranch(branch) => Some(&branch.target),
+            SidebarReference::Stash(stash) => Some(&stash.id),
+            SidebarReference::Tag(tag) => Some(&tag.target),
+            SidebarReference::Submodule(_) => None,
         }
     }
 
@@ -525,7 +525,29 @@ mod tests {
         let SidebarRow::Reference { reference, .. } = &rows[3] else {
             panic!("expected a stash row");
         };
-        assert_eq!(reference.target(), "stash-id");
+        assert_eq!(reference.target(), Some("stash-id"));
+    }
+
+    #[test]
+    fn submodules_have_no_commit_to_reveal() {
+        let references = References::default();
+        let submodules = vec![Submodule {
+            path: "libs/dep".to_string(),
+            commit: "submodule-commit".to_string(),
+            state: crate::git::SubmoduleState::UpToDate,
+        }];
+        let source = SidebarSource {
+            references: &references,
+            remotes: &[],
+            stashes: &[],
+            submodules: &submodules,
+        };
+        let rows = build_rows(&source, "", &HashSet::new());
+
+        let Some(SidebarRow::Reference { reference, .. }) = rows.last() else {
+            panic!("expected a submodule row");
+        };
+        assert_eq!(reference.target(), None);
     }
 
     #[test]
