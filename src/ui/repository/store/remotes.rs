@@ -1,4 +1,4 @@
-use gpui_kit::{Context, SharedString};
+use gpui_kit::{AppContext, Context, SharedString};
 
 use crate::git::{PullMode, Remote, RemoteBranch};
 use crate::undo::UndoableAction;
@@ -15,21 +15,28 @@ impl RepositoryStore {
     }
 
     pub fn fetch_in_background(&mut self, cx: &mut Context<Self>) {
-        if self.activity.is_some() || self.snapshot.remotes.is_empty() {
+        if self.fetching_in_background
+            || self.activity.is_some()
+            || self.snapshot.remotes.is_empty()
+        {
             return;
         }
-        self.enqueue_operation(
-            Operation {
-                label: "Fetching",
-                work: Box::new(|repository| {
-                    repository.fetch_all_without_prompts()?;
-                    Ok(Effect::Nothing)
-                }),
-                on_success: Box::new(|_, _| {}),
-                on_failure: Some(Box::new(|_, _, _| {})),
-            },
-            cx,
-        );
+        self.fetching_in_background = true;
+        let repository = self.repository.clone();
+        cx.spawn(async move |store, cx| {
+            let fetched = cx
+                .background_spawn(async move { repository.fetch_all_without_prompts() })
+                .await;
+            store
+                .update(cx, |store, cx| {
+                    store.fetching_in_background = false;
+                    if fetched.is_ok() {
+                        store.refresh_when_idle(cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub fn update_submodules(&mut self, path: Option<String>, cx: &mut Context<Self>) {
@@ -57,44 +64,38 @@ impl RepositoryStore {
     }
 
     pub fn push(&mut self, cx: &mut Context<Self>) {
-        let Some(branch) = self.current_branch() else {
+        let Some(branch) = self.current_branch().map(|branch| branch.name.clone()) else {
             cx.emit(StoreEvent::Failed(
                 "Check out a branch before pushing".into(),
             ));
             return;
         };
-        let remotes: Vec<&str> = self
-            .snapshot
-            .remotes
-            .iter()
-            .map(|remote| remote.name.as_str())
-            .collect();
-        if remotes.is_empty() {
+        if self.snapshot.remotes.is_empty() {
             cx.emit(StoreEvent::Failed("Add a remote before pushing".into()));
             return;
         }
-        let upstream = branch.upstream.as_deref().and_then(|upstream| {
-            remotes
-                .iter()
-                .filter(|remote| {
-                    upstream
-                        .strip_prefix(**remote)
-                        .is_some_and(|rest| rest.starts_with('/'))
+        let repository = self.repository.clone();
+        let looked_up = branch.clone();
+        cx.spawn(async move |store, cx| {
+            let destination = cx
+                .background_spawn(async move { repository.push_destination(&looked_up) })
+                .await;
+            store
+                .update(cx, |store, cx| match destination {
+                    Ok(Some((remote, remote_branch))) => {
+                        let target = PushTarget {
+                            branch,
+                            remote,
+                            remote_branch,
+                        };
+                        store.push_to(target, false, false, cx);
+                    }
+                    Ok(None) => cx.emit(StoreEvent::UpstreamNeeded(branch)),
+                    Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
                 })
-                .max_by_key(|remote| remote.len())
-                .map(|remote| (remote.to_string(), upstream[remote.len() + 1..].to_string()))
-        });
-        match upstream {
-            Some((remote, remote_branch)) => {
-                let target = PushTarget {
-                    branch: branch.name.clone(),
-                    remote,
-                    remote_branch,
-                };
-                self.push_to(target, false, false, cx);
-            }
-            None => cx.emit(StoreEvent::UpstreamNeeded(branch.name.clone())),
-        }
+                .ok();
+        })
+        .detach();
     }
 
     pub fn push_to(
@@ -122,9 +123,14 @@ impl RepositoryStore {
                 on_success: Box::new(move |_, cx| cx.emit(StoreEvent::Succeeded(message))),
                 on_failure: Some(Box::new(move |_, error, cx| {
                     let text = error.to_string();
-                    let rejected = ["rejected", "non-fast-forward", "fetch first"]
-                        .iter()
-                        .any(|hint| text.contains(hint));
+                    let rejected = [
+                        "rejected",
+                        "non-fast-forward",
+                        "fetch first",
+                        "updated since checkout",
+                    ]
+                    .iter()
+                    .any(|hint| text.contains(hint));
                     if rejected && !force {
                         cx.emit(StoreEvent::PushRejected(target));
                     } else {

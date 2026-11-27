@@ -77,12 +77,35 @@ impl Repository {
             command = command.arg("--set-upstream");
         }
         if force {
-            command = command.arg("--force-with-lease");
+            command = command.args(["--force-with-lease", "--force-if-includes"]);
         }
         command
             .arg(remote)
             .arg(format!("refs/heads/{branch}:refs/heads/{remote_branch}"))
             .run()
+    }
+
+    pub fn push_destination(&self, branch: &str) -> GitResult<Option<(String, String)>> {
+        let output = self
+            .git()
+            .args([
+                "for-each-ref",
+                "--format=%(push:remotename)%1f%(upstream:remotename)%1f%(upstream:remoteref)",
+            ])
+            .arg(format!("refs/heads/{branch}"))
+            .text()?;
+        let mut fields = output.trim_end().split('\u{1f}');
+        let push_remote = fields.next().unwrap_or_default();
+        let upstream_remote = fields.next().unwrap_or_default();
+        let upstream_reference = fields.next().unwrap_or_default();
+        if push_remote.is_empty() {
+            return Ok(None);
+        }
+        let remote_branch = match upstream_reference.strip_prefix("refs/heads/") {
+            Some(name) if push_remote == upstream_remote => name.to_string(),
+            _ => branch.to_string(),
+        };
+        Ok(Some((push_remote.to_string(), remote_branch)))
     }
 
     pub fn delete_remote_branch(&self, remote: &str, branch: &str) -> GitResult<()> {
@@ -311,20 +334,13 @@ mod tests {
         test.repository
             .push_branch("origin", "main", "main", true, false)
             .unwrap();
-        let other = test.clone_remote();
-        other.commit_file("b.txt", "b\n", "From a colleague");
-        other
-            .repository
-            .push_branch("origin", "main", "main", false, false)
-            .unwrap();
-        test.commit_file("c.txt", "c\n", "Mine");
+        test.git(&["commit", "--quiet", "--amend", "-m", "First, reworded"]);
 
         let rejected = test
             .repository
             .push_branch("origin", "main", "main", false, false);
         assert!(rejected.is_err());
 
-        test.repository.fetch_all().unwrap();
         test.repository
             .push_branch("origin", "main", "main", false, true)
             .unwrap();
@@ -385,5 +401,53 @@ mod tests {
 
         test.repository.remove_remote("fork").unwrap();
         assert_eq!(test.repository.remotes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pushes_where_git_itself_would_push() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        assert_eq!(test.repository.push_destination("main").unwrap(), None);
+        test.repository
+            .push_branch("origin", "main", "trunk", true, false)
+            .unwrap();
+        assert_eq!(
+            test.repository.push_destination("main").unwrap(),
+            Some(("origin".to_string(), "trunk".to_string()))
+        );
+
+        test.git(&["remote", "add", "fork", "/somewhere/fork.git"]);
+        test.git(&["config", "branch.main.pushRemote", "fork"]);
+        assert_eq!(
+            test.repository.push_destination("main").unwrap(),
+            Some(("fork".to_string(), "main".to_string()))
+        );
+        test.git(&["config", "--unset", "branch.main.pushRemote"]);
+        test.git(&["config", "remote.pushDefault", "fork"]);
+        assert_eq!(
+            test.repository.push_destination("main").unwrap(),
+            Some(("fork".to_string(), "main".to_string()))
+        );
+    }
+
+    #[test]
+    fn refuses_a_forced_push_over_commits_never_seen_locally() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let colleague = test.clone_remote();
+        let shared = colleague.commit_file("a.txt", "colleague\n", "Colleague work");
+        colleague.git(&["push", "--quiet", "origin", "main"]);
+        test.git(&["commit", "--quiet", "--amend", "-m", "Mine"]);
+        test.repository.fetch_all().unwrap();
+
+        assert!(
+            test.repository
+                .push_branch("origin", "main", "main", false, true)
+                .is_err()
+        );
+        assert_eq!(test.repository.resolve("origin/main").unwrap(), shared);
     }
 }
