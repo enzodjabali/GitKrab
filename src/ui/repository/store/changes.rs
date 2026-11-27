@@ -172,7 +172,7 @@ impl RepositoryStore {
         }
     }
 
-    fn hunk_patch(&self, index: usize) -> Option<String> {
+    fn hunk_patch(&self, index: usize) -> Option<Vec<u8>> {
         self.opened_diff
             .as_ref()
             .and_then(|opened| opened.hunks.get(index))

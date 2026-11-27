@@ -13,7 +13,7 @@ use gpui_kit::{
     div, px,
 };
 
-use crate::git::{HunkSide, short_id};
+use crate::git::{ConflictSide, HunkSide, short_id};
 use crate::theme::Palette;
 use crate::ui::repository::blame_view::BlameView;
 use crate::ui::repository::file_history::FileHistoryList;
@@ -86,6 +86,7 @@ impl DiffPanel {
         }
         self.shown_revision = revision;
         let opened = store.opened_diff();
+        let not_text = opened.is_some_and(|opened| opened.not_text);
         let patch = opened.and_then(|opened| opened.patch.clone());
         let conflicted_path = opened
             .filter(|opened| opened.source == DiffSource::Conflict)
@@ -96,6 +97,12 @@ impl DiffPanel {
         });
         let is_conflict = conflicted_path.is_some();
         let (files, content) = match parsed {
+            Some(_) if not_text => (
+                Vec::new(),
+                DiffContent::Message(
+                    "This file is not plain text, so it cannot be edited here. Keep the current or the incoming version.".into(),
+                ),
+            ),
             None => (Vec::new(), DiffContent::Loading),
             Some(Ok(files)) if files.iter().any(DiffFile::is_binary) => (
                 Vec::new(),
@@ -244,7 +251,57 @@ impl DiffPanel {
         }
     }
 
-    fn render_conflict_bar(&self, path: &str, cx: &Context<Self>) -> impl IntoElement {
+    fn render_side_choice(&self, path: &str, cx: &Context<Self>) -> AnyElement {
+        let palette = Palette::of(cx);
+        let keep = |id: &'static str, label: &'static str, side: ConflictSide| {
+            let store = self.store.clone();
+            let path = path.to_string();
+            Button::new(id)
+                .small()
+                .label(label)
+                .on_click(move |_, _, cx| {
+                    let path = path.clone();
+                    store.update(cx, |store, cx| store.take_side(path, side, cx));
+                })
+        };
+        h_flex()
+            .h(px(36.))
+            .flex_shrink_0()
+            .px_3()
+            .gap_2()
+            .bg(palette.panel_header)
+            .border_b_1()
+            .border_color(palette.separator)
+            .text_sm()
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .small()
+                    .text_color(palette.conflicted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(palette.text)
+                    .child("Choose the version to keep"),
+            )
+            .child(keep("keep-current", "Keep current", ConflictSide::Current))
+            .child(keep(
+                "keep-incoming",
+                "Keep incoming",
+                ConflictSide::Incoming,
+            ))
+            .into_any_element()
+    }
+
+    fn render_conflict_bar(&self, path: &str, cx: &Context<Self>) -> AnyElement {
+        if self
+            .store
+            .read(cx)
+            .opened_diff()
+            .is_some_and(|opened| opened.not_text)
+        {
+            return self.render_side_choice(path, cx);
+        }
         let palette = Palette::of(cx);
         let state = self.state.read(cx);
         let total = state
@@ -299,6 +356,7 @@ impl DiffPanel {
                     .disabled(unresolved > 0)
                     .on_click(cx.listener(|panel, _, _, cx| panel.save_resolution(cx))),
             )
+            .into_any_element()
     }
 
     fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {

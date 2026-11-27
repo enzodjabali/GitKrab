@@ -28,7 +28,7 @@ pub enum UndoableAction {
         snapshot: Option<String>,
     },
     DiscardHunk {
-        patch: String,
+        patch: Vec<u8>,
     },
     DeleteBranch {
         name: String,
