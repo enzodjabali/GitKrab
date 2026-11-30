@@ -37,9 +37,31 @@ fn check_new_name(
     Ok(())
 }
 
-fn has_branch(store: &Entity<RepositoryStore>, name: &str, cx: &App) -> bool {
-    let references = &store.read(cx).snapshot().references;
-    references.branches.iter().any(|branch| branch.name == name)
+fn check_new_reference_name<'a>(
+    kind: &str,
+    name: &str,
+    is_valid: bool,
+    existing: impl IntoIterator<Item = &'a str>,
+) -> Result<(), SharedString> {
+    let existing: Vec<&str> = existing.into_iter().collect();
+    check_new_name(kind, name, is_valid, existing.contains(&name))?;
+    match existing
+        .into_iter()
+        .find(|other| is_inside_folder(name, other) || is_inside_folder(other, name))
+    {
+        Some(other) => Err(format!("{name} cannot be used while the {kind} {other} exists").into()),
+        None => Ok(()),
+    }
+}
+
+fn is_inside_folder(name: &str, folder: &str) -> bool {
+    name.strip_prefix(folder)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn branch_names<'a>(store: &Entity<RepositoryStore>, cx: &'a App) -> impl Iterator<Item = &'a str> {
+    let branches = &store.read(cx).snapshot().references.branches;
+    branches.iter().map(|branch| branch.name.as_str())
 }
 
 fn has_remote(store: &Entity<RepositoryStore>, name: &str, cx: &App) -> bool {
@@ -62,7 +84,7 @@ pub fn open_create_branch_dialog(
     open_text_prompt(prompt, window, cx, move |name, _, cx| {
         let name = branch_name_from_input(name);
         let is_valid = Repository::is_valid_branch_name(&name);
-        check_new_name("branch", &name, is_valid, has_branch(&store, &name, cx))?;
+        check_new_reference_name("branch", &name, is_valid, branch_names(&store, cx))?;
         let start_point = start_point.clone();
         store.update(cx, |store, cx| store.create_branch(name, start_point, cx));
         Ok(())
@@ -164,7 +186,8 @@ pub fn open_rename_branch_dialog(
             return Ok(());
         }
         let is_valid = Repository::is_valid_branch_name(&name);
-        check_new_name("branch", &name, is_valid, has_branch(&store, &name, cx))?;
+        let other_branches = branch_names(&store, cx).filter(|other| *other != branch);
+        check_new_reference_name("branch", &name, is_valid, other_branches)?;
         let branch = branch.clone();
         store.update(cx, |store, cx| store.rename_branch(branch, name, cx));
         Ok(())
@@ -254,9 +277,10 @@ pub fn open_create_tag_dialog(
             if name.is_empty() {
                 return Err("Enter a tag name".into());
             }
+            let is_valid = Repository::is_valid_tag_name(&name);
             let tags = &store.read(cx).snapshot().references.tags;
-            let is_taken = tags.iter().any(|tag| tag.name == name);
-            check_new_name("tag", &name, Repository::is_valid_tag_name(&name), is_taken)?;
+            let tag_names = tags.iter().map(|tag| tag.name.as_str());
+            check_new_reference_name("tag", &name, is_valid, tag_names)?;
             let target = target.clone();
             store.update(cx, |store, cx| store.create_tag(name, target, message, cx));
             Ok(())
@@ -432,10 +456,58 @@ impl Render for UpstreamForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::test_support::TestRepository;
 
     #[test]
     fn turns_spaces_into_dashes_in_branch_names() {
         assert_eq!(branch_name_from_input("  fix the login "), "fix-the-login");
         assert_eq!(branch_name_from_input("feature/search"), "feature/search");
+    }
+
+    #[test]
+    fn refuses_a_name_used_as_a_folder_by_an_existing_reference_or_the_other_way_round() {
+        let check =
+            |name| check_new_reference_name("branch", name, true, ["main", "feature/login"]);
+
+        assert_eq!(
+            check("feature"),
+            Err("feature cannot be used while the branch feature/login exists".into())
+        );
+        assert_eq!(
+            check("feature/login/fix"),
+            Err("feature/login/fix cannot be used while the branch feature/login exists".into())
+        );
+        assert_eq!(
+            check("feature/login"),
+            Err("A branch named feature/login already exists".into())
+        );
+        assert_eq!(check("feature/signup"), Ok(()));
+        assert_eq!(check("feature-login"), Ok(()));
+        assert_eq!(check("main2"), Ok(()));
+    }
+
+    #[test]
+    fn accepts_exactly_the_names_git_can_store_next_to_the_existing_references() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["branch", "feature/login"]);
+        test.git(&["tag", "v1/rc"]);
+
+        for name in [
+            "feature",
+            "feature/login/fix",
+            "feature/signup",
+            "feature-login",
+        ] {
+            let accepted =
+                check_new_reference_name("branch", name, true, ["main", "feature/login"]).is_ok();
+            let created = test.repository.create_branch(name, "HEAD", false).is_ok();
+            assert_eq!(accepted, created, "{name}");
+        }
+        for name in ["v1", "v1/rc/2", "v1/final", "v1.1"] {
+            let accepted = check_new_reference_name("tag", name, true, ["v1/rc"]).is_ok();
+            let created = test.repository.create_tag(name, "HEAD", "").is_ok();
+            assert_eq!(accepted, created, "{name}");
+        }
     }
 }
