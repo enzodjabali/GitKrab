@@ -4,6 +4,12 @@ use super::repository::Repository;
 
 const HUNK_PREFIX: &[u8] = b"@@ ";
 const FILE_HEADER_PREFIX: &[u8] = b"diff --git ";
+const OLD_FILE_PREFIX: &[u8] = b"--- ";
+const RENAME_TO_PREFIX: &[u8] = b"rename to ";
+const RENAME_LINE_PREFIXES: [&[u8]; 3] = [b"similarity index ", b"rename from ", RENAME_TO_PREFIX];
+const OLD_SIDE_PREFIX: &[u8] = b"a/";
+const NEW_SIDE_PREFIX: &[u8] = b"b/";
+const QUOTE: &[u8] = b"\"";
 const HUNK_CONTEXT_LINES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +66,7 @@ pub fn split_hunks(patch: &[u8]) -> Vec<Hunk> {
     let Some(first_hunk) = lines.iter().position(|line| line.starts_with(HUNK_PREFIX)) else {
         return Vec::new();
     };
-    let header = lines[..first_hunk].join(&b'\n');
+    let header = header_for_the_new_path(&lines[..first_hunk]);
     let mut hunks = Vec::new();
     let mut start = first_hunk;
     while start < lines.len() {
@@ -79,6 +85,42 @@ pub fn split_hunks(patch: &[u8]) -> Vec<Hunk> {
         start = end;
     }
     hunks
+}
+
+fn header_for_the_new_path(lines: &[&[u8]]) -> Vec<u8> {
+    let Some(name) = lines
+        .iter()
+        .find_map(|line| line.strip_prefix(RENAME_TO_PREFIX))
+    else {
+        return lines.join(&b'\n');
+    };
+    let old_name = side_name(OLD_SIDE_PREFIX, name);
+    let new_name = side_name(NEW_SIDE_PREFIX, name);
+    let header: Vec<Vec<u8>> = lines
+        .iter()
+        .filter(|line| {
+            !RENAME_LINE_PREFIXES
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .map(|line| {
+            if line.starts_with(FILE_HEADER_PREFIX) {
+                [FILE_HEADER_PREFIX, &old_name, b" ", &new_name].concat()
+            } else if line.starts_with(OLD_FILE_PREFIX) {
+                [OLD_FILE_PREFIX, &old_name].concat()
+            } else {
+                line.to_vec()
+            }
+        })
+        .collect();
+    header.join(&b'\n')
+}
+
+fn side_name(side: &[u8], name: &[u8]) -> Vec<u8> {
+    match name.strip_prefix(QUOTE) {
+        Some(quoted) => [QUOTE, side, quoted].concat(),
+        None => [side, name].concat(),
+    }
 }
 
 fn build_hunk(header: &[u8], lines: &[&[u8]]) -> Option<Hunk> {
@@ -323,6 +365,38 @@ mod tests {
                 "{setting}"
             );
             assert_eq!(test.git(&["show", ":main.txt"]), file(&[]), "{setting}");
+        }
+    }
+
+    #[test]
+    fn unstages_a_hunk_of_a_renamed_file_without_undoing_the_rename() {
+        let mut renames = vec![("old name.txt", "new name.txt")];
+        if cfg!(unix) {
+            renames.push(("old.txt", "new \"quoted\"\tname.txt"));
+        }
+        for (old_path, new_path) in renames {
+            let test = TestRepository::new();
+            test.commit_file(old_path, &numbered_lines(&[]), "First");
+            test.git(&["mv", old_path, new_path]);
+            test.write(new_path, &numbered_lines(&[2, 25]));
+            test.repository.stage(&[new_path.to_string()]).unwrap();
+            let rename = test.repository.status().unwrap().status.staged[0].clone();
+            assert_eq!(rename.kind, ChangeKind::Renamed);
+            let hunks = test.repository.working_hunks(&rename, true).unwrap();
+            assert_eq!(hunks.len(), 2);
+
+            test.repository
+                .apply_patch(&hunks[0].patch, PatchTarget::Index, true)
+                .unwrap();
+
+            let status = test.repository.status().unwrap().status;
+            assert_eq!(status.staged, vec![rename], "{new_path}");
+            assert_eq!(
+                test.git(&["show", &format!(":{new_path}")]),
+                numbered_lines(&[25])
+            );
+            assert_eq!(status.unstaged.len(), 1, "{new_path}");
+            assert_eq!(status.unstaged[0].path, new_path);
         }
     }
 
