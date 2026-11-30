@@ -44,6 +44,7 @@ impl RepositoryStore {
         self.reset_file_view();
         self.diff_revision += 1;
         self.load_patch(cx);
+        cx.emit(StoreEvent::DiffOpened);
         cx.notify();
     }
 
