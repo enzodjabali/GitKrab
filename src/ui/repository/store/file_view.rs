@@ -2,7 +2,7 @@ use gpui_kit::{AppContext, Context, SharedString};
 
 use crate::git::{Blame, ChangeKind, FileRevision, GitResult};
 
-use super::{DiffSource, OpenedDiff, RepositoryStore};
+use super::{DiffSource, OpenedDiff, RepositoryStore, StoreEvent};
 
 const FILE_HISTORY_LIMIT: usize = 1000;
 const HEAD_REVISION: &str = "HEAD";
@@ -76,6 +76,7 @@ impl RepositoryStore {
         self.inspection.generation += 1;
         self.diff_revision += 1;
         self.load_patch(cx);
+        cx.emit(StoreEvent::DiffOpened);
         cx.notify();
     }
 

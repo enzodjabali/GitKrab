@@ -8,9 +8,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, ClickEvent, Context, Entity, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Window,
-    div, px,
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled,
+    Subscription, Window, div, px,
 };
 
 use crate::git::{ConflictSide, HunkSide, short_id};
@@ -556,6 +556,12 @@ impl DiffPanel {
                         choose(DiffLayout::Split),
                     ),
             )
+    }
+}
+
+impl Focusable for DiffPanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.state.focus_handle(cx)
     }
 }
 

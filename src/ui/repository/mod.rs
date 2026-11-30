@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt, h_resizable, resizable_panel, v_flex};
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
-    div, px,
+    AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, Styled,
+    Subscription, Window, div, px,
 };
 
 use crate::git::Repository;
@@ -178,6 +178,10 @@ impl RepositoryView {
                     window,
                     cx,
                 );
+            }
+            StoreEvent::DiffOpened => {
+                let focus = self.diff.focus_handle(cx);
+                window.focus(&focus, cx);
             }
             StoreEvent::Revealed | StoreEvent::Committed => {}
         }

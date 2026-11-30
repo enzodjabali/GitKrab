@@ -36,6 +36,7 @@ pub enum StoreEvent {
     Succeeded(SharedString),
     Revealed,
     Committed,
+    DiffOpened,
     UpstreamNeeded(String),
     PushRejected {
         target: PushTarget,
