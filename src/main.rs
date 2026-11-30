@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod brand;
 mod git;
 mod graph;
 mod history;
@@ -12,8 +13,6 @@ mod undo;
 mod version;
 mod watcher;
 
-use gpui_kit::assets::AllAssets;
-
 use settings::SettingsStore;
 use ui::workspace::open_main_window;
 
@@ -21,7 +20,7 @@ fn main() {
     if let Some(exit_code) = git::askpass::run_as_helper() {
         std::process::exit(exit_code);
     }
-    let application = gpui_kit::application().with_assets(AllAssets);
+    let application = gpui_kit::application().with_assets(brand::Assets);
     application.on_reopen(|cx| {
         if cx.windows().is_empty() {
             open_main_window(cx);

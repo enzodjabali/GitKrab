@@ -2,6 +2,7 @@ use gpui_kit::base::Root;
 use gpui_kit::component::{GlobalState, WindowExt};
 use gpui_kit::{Action, App, Context, KeyBinding, Keystroke, Menu, MenuItem, Window, actions};
 
+use crate::brand::APP_NAME;
 use crate::settings::SettingsStore;
 use crate::ui::app_dialogs::{open_about_dialog, open_preferences_dialog, open_shortcuts_dialog};
 use crate::ui::repository::{RepositoryCommand, RepositoryView};
@@ -254,8 +255,9 @@ fn without_dialog(cx: &mut App, action: impl FnOnce(&mut Window, &mut App) + 'st
 }
 
 fn menus() -> Vec<Menu> {
+    let about = format!("About {APP_NAME}");
     let application = [
-        MenuItem::action("About gitrsui", ShowAbout),
+        MenuItem::action(about.clone(), ShowAbout),
         MenuItem::separator(),
         MenuItem::action("Preferences...", OpenPreferences),
         MenuItem::separator(),
@@ -274,7 +276,7 @@ fn menus() -> Vec<Menu> {
     let mut help = vec![MenuItem::action("Keyboard Shortcuts", ShowShortcuts)];
     let mut menus = Vec::new();
     if cfg!(target_os = "macos") {
-        menus.push(Menu::new("gitrsui").items(application));
+        menus.push(Menu::new(APP_NAME).items(application));
     } else {
         file.extend([
             MenuItem::separator(),
@@ -282,7 +284,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Quit", Quit),
         ]);
-        help.push(MenuItem::action("About gitrsui", ShowAbout));
+        help.push(MenuItem::action(about, ShowAbout));
     }
     menus.extend([
         Menu::new("File").items(file),
@@ -313,4 +315,28 @@ fn menus() -> Vec<Menu> {
         Menu::new("Help").items(help),
     ]);
     menus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(menu: &Menu) -> Vec<String> {
+        menu.items
+            .iter()
+            .flat_map(|item| match item {
+                MenuItem::Action { name, .. } => vec![name.to_string()],
+                MenuItem::Submenu(submenu) => names(submenu),
+                MenuItem::Separator | MenuItem::SystemMenu(_) => Vec::new(),
+            })
+            .chain([menu.name.to_string()])
+            .collect()
+    }
+
+    #[test]
+    fn menus_spell_the_application_name_with_a_capital() {
+        let names: Vec<String> = menus().iter().flat_map(names).collect();
+        assert!(names.iter().any(|name| name == "About Gitrsui"));
+        assert!(names.iter().all(|name| !name.contains("gitrsui")));
+    }
 }

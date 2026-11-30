@@ -6,6 +6,7 @@ use gpui_kit::component::{StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::{App, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::actions::SHORTCUTS;
+use crate::brand::{APP_NAME, logo};
 use crate::settings::{Appearance, SettingsStore};
 use crate::theme::{Palette, set_appearance};
 use crate::ui::profile_menu::open_manage_profiles_dialog;
@@ -13,6 +14,7 @@ use crate::ui::segmented::SegmentedControl;
 use crate::version::VERSION;
 
 const DIALOG_WIDTH: f32 = 480.;
+const ABOUT_LOGO_SIZE: f32 = 96.;
 const PREFERENCES_WIDTH: f32 = 600.;
 const SHORTCUTS_HEIGHT: f32 = 420.;
 const AUTO_FETCH_CHOICES: [(u32, &str); 5] = [
@@ -146,7 +148,7 @@ pub fn open_shortcuts_dialog(window: &mut Window, cx: &mut App) {
 }
 
 pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
+    window.open_dialog(cx, |dialog, window, cx| {
         let palette = Palette::of(cx);
         dialog
             .title("About")
@@ -156,12 +158,14 @@ pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
                     .gap_1()
                     .items_center()
                     .py_4()
+                    .child(logo(px(ABOUT_LOGO_SIZE), window))
                     .child(
                         div()
+                            .pt_2()
                             .text_2xl()
                             .font_semibold()
                             .text_color(palette.text_strong)
-                            .child("gitrsui"),
+                            .child(APP_NAME),
                     )
                     .child(
                         div()
