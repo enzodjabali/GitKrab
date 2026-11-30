@@ -405,12 +405,12 @@ impl DetailsPanel {
     fn render_summary(&self, cx: &Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         let kinds: Vec<ChangeKind> = self
-            .files
+            .store
+            .read(cx)
+            .selected_changes()
+            .unwrap_or_default()
             .iter()
-            .filter_map(|listed| match &listed.row {
-                FileRow::File { change, .. } => Some(change.kind),
-                FileRow::Folder { .. } => None,
-            })
+            .map(|change| change.kind)
             .collect();
         let groups = [
             ChangeKind::Modified,
