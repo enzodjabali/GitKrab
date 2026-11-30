@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::branch::ResetMode;
 use super::error::{GitError, GitResult};
@@ -9,6 +10,9 @@ use super::repository::Repository;
 const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
 const KEPT_STASH_MESSAGE: &str = "Changes gitrsui could not put back";
 const EVERY_PATH: [&str; 0] = [];
+const INDEX_FILE_VARIABLE: &str = "GIT_INDEX_FILE";
+
+static NEXT_SNAPSHOT_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscardSnapshot {
@@ -75,21 +79,34 @@ impl Repository {
             self.discard_without_snapshot(changes)?;
             return Ok(DiscardSnapshot::default());
         }
-        let (untracked, tracked): (Vec<&FileChange>, Vec<&FileChange>) = changes
+        let (new_files, tracked) = new_and_tracked_paths(changes);
+        if let Some(parent) = tracked
             .iter()
-            .partition(|change| change.kind == ChangeKind::Untracked);
-        let mut snapshot = DiscardSnapshot::default();
-        if !tracked.is_empty() {
-            snapshot.tracked = self.snapshot_into_dropped_stash(
-                &["--keep-index"],
-                tracked.iter().map(|change| &change.path),
-            )?;
+            .find_map(|path| self.non_folder_parent_of(path))
+        {
+            return Err(GitError::Io(format!(
+                "Discarding these changes would delete {parent}, which now stands where a folder was"
+            )));
         }
-        if !untracked.is_empty() {
-            snapshot.untracked = self.snapshot_into_dropped_stash(
-                &["--include-untracked"],
-                untracked.iter().map(|change| &change.path),
-            )?;
+        let snapshot = DiscardSnapshot {
+            tracked: self.snapshot_into_tree(&["--add", "--remove"], &tracked)?,
+            untracked: self.snapshot_into_tree(&["--add"], &new_files)?,
+        };
+        if !tracked.is_empty() {
+            self.git()
+                .args(["restore", "--worktree"])
+                .literal_paths(&tracked)
+                .run()?;
+        }
+        let intent_to_add = intent_to_add_paths(changes);
+        if !intent_to_add.is_empty() {
+            self.git()
+                .args(["update-index", "--force-remove", "--"])
+                .args(&intent_to_add)
+                .run()?;
+        }
+        for path in new_files {
+            self.delete_with_emptied_folders(path)?;
         }
         Ok(snapshot)
     }
@@ -99,31 +116,31 @@ impl Repository {
         snapshot: &DiscardSnapshot,
         changes: &[FileChange],
     ) -> GitResult<()> {
-        let (untracked, tracked): (Vec<&FileChange>, Vec<&FileChange>) = changes
-            .iter()
-            .partition(|change| change.kind == ChangeKind::Untracked);
-        let tracked: Vec<&str> = tracked.iter().map(|change| change.path.as_str()).collect();
-        let untracked: Vec<&str> = untracked
-            .iter()
-            .map(|change| change.path.as_str())
-            .collect();
+        let (new_files, tracked) = new_and_tracked_paths(changes);
         let nothing_tracked = HashSet::new();
         let tracked_edited = snapshot.tracked.is_some() && self.edited_in_working_tree(&tracked)?;
-        let untracked_replaced = snapshot.untracked.is_some()
-            && untracked
+        let new_files_replaced = snapshot.untracked.is_some()
+            && new_files
                 .iter()
                 .any(|path| self.untracked_entry_at(path, &nothing_tracked).is_some());
-        if tracked_edited || untracked_replaced {
+        if tracked_edited || new_files_replaced {
             return Err(GitError::Io(
                 "These files changed since they were discarded, undoing would overwrite them"
                     .to_string(),
             ));
         }
-        if let Some(tracked_snapshot) = &snapshot.tracked {
-            self.restore_paths_from(tracked_snapshot, &tracked)?;
+        if let Some(tracked_tree) = &snapshot.tracked {
+            self.restore_paths_from(tracked_tree, &tracked)?;
         }
-        if let Some(untracked_snapshot) = &snapshot.untracked {
-            self.restore_paths_from(&format!("{untracked_snapshot}^3"), &untracked)?;
+        if let Some(new_files_tree) = &snapshot.untracked {
+            self.restore_paths_from(new_files_tree, &new_files)?;
+        }
+        let intent_to_add = intent_to_add_paths(changes);
+        if !intent_to_add.is_empty() {
+            self.git()
+                .args(["add", "--intent-to-add"])
+                .literal_paths(&intent_to_add)
+                .run()?;
         }
         Ok(())
     }
@@ -321,16 +338,59 @@ impl Repository {
     }
 
     fn untracked_entry_at(&self, path: &str, tracked: &HashSet<&str>) -> Option<String> {
-        for (end, _) in path.match_indices('/') {
-            let parent = &path[..end];
-            let metadata = std::fs::symlink_metadata(self.root().join(parent)).ok()?;
-            if !metadata.is_dir() {
-                return (!tracked.contains(parent)).then(|| parent.to_string());
-            }
+        if let Some(parent) = self.non_folder_parent_of(path) {
+            return (!tracked.contains(parent)).then(|| parent.to_string());
         }
         std::fs::symlink_metadata(self.root().join(path))
             .ok()
             .map(|_| path.to_string())
+    }
+
+    fn non_folder_parent_of<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.match_indices('/')
+            .map(|(end, _)| &path[..end])
+            .find(|parent| {
+                std::fs::symlink_metadata(self.root().join(parent))
+                    .is_ok_and(|metadata| !metadata.is_dir())
+            })
+    }
+
+    fn snapshot_into_tree(&self, options: &[&str], paths: &[&str]) -> GitResult<Option<String>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let index = self.git_directory().join(format!(
+            "gitrsui-snapshot-{}-{}.index",
+            std::process::id(),
+            NEXT_SNAPSHOT_INDEX.fetch_add(1, Ordering::Relaxed)
+        ));
+        let index_file = index.to_string_lossy();
+        let tree = self
+            .git()
+            .env(INDEX_FILE_VARIABLE, &index_file)
+            .arg("update-index")
+            .args(options)
+            .arg("--")
+            .args(paths)
+            .run()
+            .and_then(|()| {
+                self.git()
+                    .env(INDEX_FILE_VARIABLE, &index_file)
+                    .arg("write-tree")
+                    .text()
+            });
+        let _ = std::fs::remove_file(&index);
+        Ok(Some(tree?.trim().to_string()))
+    }
+
+    fn delete_with_emptied_folders(&self, path: &str) -> GitResult<()> {
+        std::fs::remove_file(self.root().join(path))?;
+        for (end, _) in path.rmatch_indices('/') {
+            if std::fs::remove_dir(self.root().join(&path[..end])).is_err() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn snapshot_into_dropped_stash(
@@ -361,6 +421,35 @@ impl Repository {
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
     }
+}
+
+fn is_intent_to_add(change: &FileChange) -> bool {
+    change.kind == ChangeKind::Added
+}
+
+fn is_new_file(change: &FileChange) -> bool {
+    change.kind == ChangeKind::Untracked || is_intent_to_add(change)
+}
+
+fn new_and_tracked_paths(changes: &[FileChange]) -> (Vec<&str>, Vec<&str>) {
+    let mut new_files = Vec::new();
+    let mut tracked = Vec::new();
+    for change in changes {
+        if is_new_file(change) {
+            new_files.push(change.path.as_str());
+        } else {
+            tracked.push(change.path.as_str());
+        }
+    }
+    (new_files, tracked)
+}
+
+fn intent_to_add_paths(changes: &[FileChange]) -> Vec<&str> {
+    changes
+        .iter()
+        .filter(|change| is_intent_to_add(change))
+        .map(|change| change.path.as_str())
+        .collect()
 }
 
 #[cfg(test)]
@@ -490,6 +579,130 @@ mod tests {
                 .is_err()
         );
         assert_eq!(test.read("a.txt"), "edited again\n");
+    }
+
+    #[test]
+    fn discards_an_edit_that_brings_a_staged_file_back_to_its_last_commit() {
+        let test = TestRepository::new();
+        test.commit_file("f.txt", "original\n", "First");
+        test.write("f.txt", "staged edit\n");
+        test.repository.stage(&["f.txt".to_string()]).unwrap();
+        test.write("f.txt", "original\n");
+        let chosen = status(&test).unstaged;
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+
+        assert_eq!(test.read("f.txt"), "staged edit\n");
+        assert_eq!(test.git(&["show", ":f.txt"]), "staged edit\n");
+        assert!(test.repository.stashes().unwrap().is_empty());
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("f.txt"), "original\n");
+        assert_eq!(test.git(&["show", ":f.txt"]), "staged edit\n");
+    }
+
+    #[test]
+    fn brings_back_a_staged_new_file_deleted_from_disk() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.write("build/new.txt", "new\n");
+        test.repository
+            .stage(&["build/new.txt".to_string()])
+            .unwrap();
+        std::fs::remove_dir_all(test.repository.root().join("build")).unwrap();
+        let chosen = status(&test).unstaged;
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+
+        assert_eq!(test.read("build/new.txt"), "new\n");
+        assert_eq!(paths(&status(&test).staged), vec!["build/new.txt"]);
+        assert!(status(&test).unstaged.is_empty());
+        assert!(test.repository.stashes().unwrap().is_empty());
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert!(!test.repository.root().join("build").exists());
+        assert_eq!(paths(&status(&test).staged), vec!["build/new.txt"]);
+        assert_eq!(status(&test).unstaged, chosen);
+    }
+
+    #[test]
+    fn discarding_an_untracked_copy_keeps_the_staged_deletion_of_its_path() {
+        let test = TestRepository::new();
+        test.write("secrets.env", "committed\n");
+        test.commit_file("config.local", "committed\n", "First");
+        test.git(&[
+            "rm",
+            "--quiet",
+            "--cached",
+            "--",
+            "config.local",
+            "secrets.env",
+        ]);
+        test.write("config.local", "local\n");
+        let deletions = status(&test).staged;
+        let chosen = status(&test).unstaged;
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+
+        assert!(!test.repository.root().join("config.local").exists());
+        assert!(!test.repository.root().join("secrets.env").exists());
+        assert_eq!(status(&test).staged, deletions);
+        assert!(status(&test).unstaged.is_empty());
+        assert!(test.repository.stashes().unwrap().is_empty());
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("config.local"), "local\n");
+        assert_eq!(test.read("secrets.env"), "committed\n");
+        assert_eq!(status(&test).staged, deletions);
+        assert_eq!(status(&test).unstaged, chosen);
+    }
+
+    #[test]
+    fn discards_a_file_marked_as_intent_to_add() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.write("drafts/today/plan.txt", "plan\n");
+        test.git(&["add", "--intent-to-add", "--", "drafts/today/plan.txt"]);
+        let chosen = status(&test).unstaged;
+        assert_eq!(chosen[0].kind, ChangeKind::Added);
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+
+        assert!(!test.repository.root().join("drafts").exists());
+        assert!(status(&test).is_clean());
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("drafts/today/plan.txt"), "plan\n");
+        assert_eq!(status(&test).unstaged, chosen);
+    }
+
+    #[test]
+    fn refuses_to_discard_over_what_stands_in_the_way_of_a_deleted_file() {
+        let test = TestRepository::new();
+        test.write("docs/guide.txt", "guide\n");
+        test.commit_file("tool", "tool\n", "First");
+        std::fs::remove_dir_all(test.repository.root().join("docs")).unwrap();
+        test.write("docs", "notes\n");
+        std::fs::remove_file(test.repository.root().join("tool")).unwrap();
+        test.write("tool/output.txt", "output\n");
+        let deleted: Vec<FileChange> = status(&test)
+            .unstaged
+            .into_iter()
+            .filter(|change| change.kind == ChangeKind::Deleted)
+            .collect();
+        assert_eq!(paths(&deleted), vec!["docs/guide.txt", "tool"]);
+
+        for change in deleted {
+            assert!(test.repository.discard(&[change]).is_err());
+        }
+
+        assert_eq!(test.read("docs"), "notes\n");
+        assert_eq!(test.read("tool/output.txt"), "output\n");
+        assert!(test.repository.stashes().unwrap().is_empty());
     }
 
     #[test]
