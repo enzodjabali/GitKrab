@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::error::GitResult;
 use super::model::Commit;
 use super::repository::Repository;
@@ -6,6 +8,7 @@ const FIELD_SEPARATOR: char = '\u{1f}';
 const RECORD_SEPARATOR: char = '\u{1e}';
 const LOG_FORMAT: &str =
     "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%s%x1f%b%x1e";
+const PARENTS_FORMAT: &str = "--format=%H %P";
 
 impl Repository {
     pub fn log(&self, revisions: &[String], limit: usize) -> GitResult<Vec<Commit>> {
@@ -21,6 +24,36 @@ impl Repository {
             .text()?;
         Ok(parse_log(&output))
     }
+
+    pub fn newest_first_parent_descendant(
+        &self,
+        revisions: &[String],
+        target: &str,
+    ) -> GitResult<String> {
+        let output = self
+            .git()
+            .args(["log", "--date-order", "--ancestry-path", PARENTS_FORMAT])
+            .arg(format!("^{target}"))
+            .arg("--stdin")
+            .input(revisions.join("\n"))
+            .text()?;
+        Ok(newest_reaching(&output, target).to_string())
+    }
+}
+
+fn newest_reaching<'a>(output: &'a str, target: &'a str) -> &'a str {
+    let mut reaching = HashSet::from([target]);
+    let mut newest = target;
+    for line in output.lines().rev() {
+        let mut ids = line.split_whitespace();
+        if let (Some(id), Some(parent)) = (ids.next(), ids.next())
+            && reaching.contains(parent)
+        {
+            reaching.insert(id);
+            newest = id;
+        }
+    }
+    newest
 }
 
 pub fn parse_log(output: &str) -> Vec<Commit> {
@@ -63,6 +96,7 @@ pub fn parse_commit(record: &str) -> Option<Commit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::test_support::TestRepository;
 
     #[test]
     fn parses_commits_with_parents_and_body() {
@@ -95,5 +129,31 @@ mod tests {
         let commits = parse_log(output);
 
         assert_eq!(commits[0].body, "body with \u{1f} inside");
+    }
+
+    #[test]
+    fn finds_the_newest_commit_whose_first_parent_line_reaches_the_target() {
+        let test = TestRepository::new();
+        let base = test.commit_file("a.txt", "a", "Base");
+        test.git(&["checkout", "--quiet", "-b", "topic"]);
+        let topic = test.commit_file("b.txt", "b", "Topic");
+        test.git(&["checkout", "--quiet", "main"]);
+        let main = test.commit_file("c.txt", "c", "Main");
+        test.git(&["merge", "--quiet", "--no-ff", "--no-edit", "topic"]);
+        let merge = test.repository.head_id().unwrap();
+        test.git(&["checkout", "--quiet", "-b", "later", &topic]);
+        let later = test.commit_file("d.txt", "d", "Later");
+        let newest = |revisions: &[&str], target: &str| {
+            let revisions: Vec<String> = revisions.iter().map(|name| name.to_string()).collect();
+            test.repository
+                .newest_first_parent_descendant(&revisions, target)
+                .unwrap()
+        };
+
+        assert_eq!(newest(&["main"], &base), merge);
+        assert_eq!(newest(&["main"], &main), merge);
+        assert_eq!(newest(&["main"], &merge), merge);
+        assert_eq!(newest(&["main"], &topic), topic);
+        assert_eq!(newest(&["main", "later"], &topic), later);
     }
 }

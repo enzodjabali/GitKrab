@@ -7,6 +7,7 @@ mod remotes;
 mod search;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
@@ -59,7 +60,7 @@ struct CommitChanges {
 
 pub struct RepositoryStore {
     repository: Repository,
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
     selection: Selection,
     commit_limit: usize,
     loading: bool,
@@ -85,7 +86,7 @@ impl RepositoryStore {
     pub fn new(repository: Repository, cx: &mut Context<Self>) -> Self {
         let mut store = Self {
             repository,
-            snapshot: Snapshot::default(),
+            snapshot: Arc::default(),
             selection: Selection::Nothing,
             commit_limit: INITIAL_COMMIT_LIMIT,
             loading: false,
@@ -131,9 +132,10 @@ impl RepositoryStore {
         let repository = self.repository.clone();
         let limit = self.commit_limit;
         let filter = self.ref_filter.clone();
+        let previous = self.snapshot.clone();
         cx.spawn(async move |store, cx| {
             let loaded = cx
-                .background_spawn(async move { Snapshot::load(&repository, limit, filter) })
+                .background_spawn(async move { previous.reload(&repository, limit, filter) })
                 .await;
             store
                 .update(cx, |store, cx| {
@@ -142,7 +144,7 @@ impl RepositoryStore {
                     }
                     store.loading = false;
                     match loaded {
-                        Ok(snapshot) if snapshot == store.snapshot => {
+                        Ok(snapshot) if snapshot == *store.snapshot => {
                             store.follow_opened_file(false, cx)
                         }
                         Ok(snapshot) => {
@@ -312,7 +314,7 @@ impl RepositoryStore {
     }
 
     fn apply(&mut self, snapshot: Snapshot) {
-        self.snapshot = snapshot;
+        self.snapshot = Arc::new(snapshot);
         if std::mem::take(&mut self.select_head_after_refresh)
             && let Some(head) = self.snapshot.head_id.clone()
         {
