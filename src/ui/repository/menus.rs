@@ -3,13 +3,16 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, ClipboardItem, Context, Entity, SharedString, Window};
 
 use crate::git::{
-    Branch, ChangeKind, Commit, FileChange, Head, Remote, RemoteBranch, ResetMode, Stash,
-    Submodule, SubmoduleState, Tag, short_id,
+    Branch, ChangeKind, Commit, FileChange, Remote, RemoteBranch, ResetMode, Stash, Submodule,
+    SubmoduleState, Tag,
 };
 use crate::settings::SettingsStore;
 use crate::ui::repository::dialogs::{
-    confirm, open_create_branch_dialog, open_create_tag_dialog, open_remote_url_dialog,
-    open_rename_branch_dialog, open_rename_remote_dialog,
+    confirm, open_create_annotated_tag_dialog, open_create_branch_dialog, open_create_tag_dialog,
+    open_remote_url_dialog, open_rename_branch_dialog, open_rename_remote_dialog,
+};
+use crate::ui::repository::menu_entries::{
+    self, MenuAction, MenuEntry, MenuSection, commit_sections,
 };
 use crate::ui::repository::rebase_dialog::open_rebase_dialog;
 use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
@@ -36,7 +39,7 @@ fn open(
     PopupMenuItem::new(label).on_click(move |_, window, cx| dialog(store.clone(), window, cx))
 }
 
-fn copy(label: &'static str, text: String) -> PopupMenuItem {
+fn copy(label: impl Into<SharedString>, text: String) -> PopupMenuItem {
     PopupMenuItem::new(label).on_click(move |_, _, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     })
@@ -128,11 +131,7 @@ pub fn file_view_items(
 }
 
 fn current_name(store: &Store, cx: &App) -> String {
-    match &store.read(cx).snapshot().head {
-        Some(Head::Branch(name)) | Some(Head::Unborn(name)) => name.clone(),
-        Some(Head::Detached(id)) => short_id(id).to_string(),
-        None => "HEAD".to_string(),
-    }
+    menu_entries::current_name(store.read(cx).snapshot())
 }
 
 fn integration_items(
@@ -371,70 +370,101 @@ pub fn commit_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let id = commit.id.clone();
-    let current = current_name(store, cx);
-    let checked_out = id.clone();
-    let branched = id.clone();
-    let tagged = id.clone();
-    let picked = id.clone();
-    let reverted = id.clone();
-    let reset_store = store.clone();
-    let reset_target = id.clone();
-    let rebased = id.clone();
-    let snapshot = store.read(cx).snapshot();
-    let can_rebase = matches!(snapshot.head, Some(Head::Branch(_)))
-        && snapshot.pending.is_none()
-        && snapshot.linear_commits_from(&id).is_some();
-    menu.item(run("Checkout this commit", store, move |store, cx| {
-        store.checkout_commit(checked_out.clone(), cx)
-    }))
-    .separator()
-    .item(open(
-        "Create branch here...",
-        store,
-        move |store, window, cx| open_create_branch_dialog(store, branched.clone(), window, cx),
-    ))
-    .item(open(
-        "Create tag here...",
-        store,
-        move |store, window, cx| open_create_tag_dialog(store, tagged.clone(), window, cx),
-    ))
-    .separator()
-    .item(run("Cherry pick commit", store, move |store, cx| {
-        store.cherry_pick(picked.clone(), cx)
-    }))
-    .item(run("Revert commit", store, move |store, cx| {
-        store.revert(reverted.clone(), cx)
-    }))
-    .when(can_rebase, |menu| {
-        menu.item(open(
-            "Rebase interactively from here...",
-            store,
-            move |store, window, cx| open_rebase_dialog(store, rebased.clone(), window, cx),
-        ))
+    let sections = commit_sections(store.read(cx).snapshot(), &commit.id);
+    sections_menu(menu, store, sections, window, cx)
+}
+
+fn sections_menu(
+    menu: PopupMenu,
+    store: &Store,
+    sections: Vec<MenuSection>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    sections
+        .into_iter()
+        .filter(|section| !section.is_empty())
+        .fold(menu, |menu, section| {
+            section.into_iter().fold(menu.separator(), |menu, entry| {
+                entry_item(menu, store, entry, window, cx)
+            })
+        })
+}
+
+fn entry_item(
+    menu: PopupMenu,
+    store: &Store,
+    entry: MenuEntry,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let label = entry.label;
+    match entry.action {
+        MenuAction::Rebase(onto) => menu.item(run(label, store, move |store, cx| {
+            store.rebase(onto.clone(), cx)
+        })),
+        MenuAction::CheckoutCommit(id) => menu.item(run(label, store, move |store, cx| {
+            store.checkout_commit(id.clone(), cx)
+        })),
+        MenuAction::CreateBranch(start_point) => {
+            menu.item(open(label, store, move |store, window, cx| {
+                open_create_branch_dialog(store, start_point.clone(), window, cx)
+            }))
+        }
+        MenuAction::CherryPick(id) => menu.item(run(label, store, move |store, cx| {
+            store.cherry_pick(id.clone(), cx)
+        })),
+        MenuAction::Reset(target) => reset_submenu(menu, label, store, target, window, cx),
+        MenuAction::EditMessage(id) => menu.item(run(label, store, move |store, cx| {
+            store.edit_message(id.clone(), cx)
+        })),
+        MenuAction::Revert(id) => menu.item(run(label, store, move |store, cx| {
+            store.revert(id.clone(), cx)
+        })),
+        MenuAction::RebaseInteractively(id) => {
+            menu.item(open(label, store, move |store, window, cx| {
+                open_rebase_dialog(store, id.clone(), window, cx)
+            }))
+        }
+        MenuAction::Copy(text) => menu.item(copy(label, text)),
+        MenuAction::CreateTag(target) => menu.item(open(label, store, move |store, window, cx| {
+            open_create_tag_dialog(store, target.clone(), window, cx)
+        })),
+        MenuAction::CreateAnnotatedTag(target) => {
+            menu.item(open(label, store, move |store, window, cx| {
+                open_create_annotated_tag_dialog(store, target.clone(), window, cx)
+            }))
+        }
+    }
+}
+
+fn reset_submenu(
+    menu: PopupMenu,
+    label: String,
+    store: &Store,
+    target: String,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let store = store.clone();
+    menu.submenu(label, window, cx, move |menu, _, _| {
+        [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard]
+            .into_iter()
+            .fold(menu, |menu, mode| {
+                let target = target.clone();
+                menu.item(run(reset_label(mode), &store, move |store, cx| {
+                    store.reset(target.clone(), mode, cx)
+                }))
+            })
     })
-    .submenu(
-        format!("Reset {current} to this commit"),
-        window,
-        cx,
-        move |menu, _, _| {
-            [ResetMode::Soft, ResetMode::Mixed, ResetMode::Hard]
-                .into_iter()
-                .fold(menu, |menu, mode| {
-                    let target = reset_target.clone();
-                    let description = match mode {
-                        ResetMode::Soft => "Soft, keep every change staged",
-                        ResetMode::Mixed => "Mixed, keep every change unstaged",
-                        ResetMode::Hard => "Hard, discard every change",
-                    };
-                    menu.item(run(description, &reset_store, move |store, cx| {
-                        store.reset(target.clone(), mode, cx)
-                    }))
-                })
-        },
-    )
-    .separator()
-    .item(copy("Copy commit sha", id))
+}
+
+fn reset_label(mode: ResetMode) -> &'static str {
+    match mode {
+        ResetMode::Soft => "Soft - keep all changes",
+        ResetMode::Mixed => "Mixed - keep working copy but reset index",
+        ResetMode::Hard => "Hard - discard all changes",
+    }
 }
 
 pub fn working_tree_menu(menu: PopupMenu, store: &Store) -> PopupMenu {

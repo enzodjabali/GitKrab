@@ -4,7 +4,7 @@ use crate::git::{ConflictSide, FileChange, GitError, PatchTarget};
 use crate::undo::UndoableAction;
 
 use super::operations::{Effect, Operation};
-use super::{RepositoryStore, StoreEvent};
+use super::{RepositoryStore, Selection, StoreEvent};
 
 impl RepositoryStore {
     pub fn stage(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
@@ -84,6 +84,11 @@ impl RepositoryStore {
             },
             cx,
         );
+    }
+
+    pub fn edit_message(&mut self, commit: String, cx: &mut Context<Self>) {
+        self.select(Selection::Commit(commit.clone()), cx);
+        cx.emit(StoreEvent::MessageEditRequested(commit));
     }
 
     pub fn update_message(&mut self, commit: String, message: String, cx: &mut Context<Self>) {

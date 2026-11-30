@@ -249,6 +249,28 @@ impl Snapshot {
         }
     }
 
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+        let parents: HashMap<&str, &[String]> = self
+            .rows
+            .iter()
+            .filter_map(HistoryRow::commit)
+            .map(|commit| (commit.id.as_str(), commit.parents.as_slice()))
+            .collect();
+        let mut pending = vec![descendant];
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if id == ancestor {
+                return true;
+            }
+            if visited.insert(id)
+                && let Some(parents) = parents.get(id)
+            {
+                pending.extend(parents.iter().map(String::as_str));
+            }
+        }
+        false
+    }
+
     pub fn row_index(&self, id: &str) -> Option<usize> {
         self.rows.iter().position(|row| row.id() == Some(id))
     }
@@ -742,6 +764,26 @@ mod tests {
         filter.toggle_hidden("refs/heads/main");
         let current = Snapshot::load(&test.repository, 100, filter).unwrap();
         assert_eq!(label_names(&current.rows[1]), vec!["main"]);
+    }
+
+    #[test]
+    fn tells_whether_a_commit_is_an_ancestor_of_another_through_every_parent() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a", "First");
+        test.git(&["checkout", "--quiet", "-b", "topic"]);
+        let topic = test.commit_file("b.txt", "b", "Topic work");
+        test.git(&["checkout", "--quiet", "main"]);
+        let main = test.commit_file("c.txt", "c", "Main work");
+        test.git(&["merge", "--quiet", "--no-ff", "--no-edit", "topic"]);
+        let merge = test.repository.head_id().unwrap();
+
+        let snapshot = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
+
+        assert!(snapshot.is_ancestor(&topic, &merge));
+        assert!(snapshot.is_ancestor(&first, &merge));
+        assert!(snapshot.is_ancestor(&merge, &merge));
+        assert!(!snapshot.is_ancestor(&main, &topic));
+        assert!(!snapshot.is_ancestor(&merge, &first));
     }
 
     #[test]

@@ -265,10 +265,32 @@ pub fn open_create_tag_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let form =
-        cx.new(|cx| PairForm::new("Tag name", "1.0.0", "Message (optional)", "", window, cx));
+    let prompt = TextPrompt {
+        title: "Create a tag",
+        label: "Tag name",
+        value: String::new(),
+        confirm_label: "Create tag",
+    };
+    open_text_prompt(prompt, window, cx, move |name, _, cx| {
+        check_new_tag_name(&store, name, cx)?;
+        let name = name.to_string();
+        let target = target.clone();
+        store.update(cx, |store, cx| {
+            store.create_tag(name, target, String::new(), cx)
+        });
+        Ok(())
+    });
+}
+
+pub fn open_create_annotated_tag_dialog(
+    store: Entity<RepositoryStore>,
+    target: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let form = cx.new(|cx| PairForm::new("Tag name", "1.0.0", "Message", "", window, cx));
     open_pair_dialog(
-        "Create a tag",
+        "Create an annotated tag",
         "Create tag",
         form,
         window,
@@ -277,15 +299,26 @@ pub fn open_create_tag_dialog(
             if name.is_empty() {
                 return Err("Enter a tag name".into());
             }
-            let is_valid = Repository::is_valid_tag_name(&name);
-            let tags = &store.read(cx).snapshot().references.tags;
-            let tag_names = tags.iter().map(|tag| tag.name.as_str());
-            check_new_reference_name("tag", &name, is_valid, tag_names)?;
+            if message.is_empty() {
+                return Err("Enter a message for the tag".into());
+            }
+            check_new_tag_name(&store, &name, cx)?;
             let target = target.clone();
             store.update(cx, |store, cx| store.create_tag(name, target, message, cx));
             Ok(())
         },
     );
+}
+
+fn check_new_tag_name(
+    store: &Entity<RepositoryStore>,
+    name: &str,
+    cx: &App,
+) -> Result<(), SharedString> {
+    let is_valid = Repository::is_valid_tag_name(name);
+    let tags = &store.read(cx).snapshot().references.tags;
+    let tag_names = tags.iter().map(|tag| tag.name.as_str());
+    check_new_reference_name("tag", name, is_valid, tag_names)
 }
 
 pub fn confirm(

@@ -96,6 +96,13 @@ impl DetailsPanel {
         cx.notify();
     }
 
+    pub fn edit_message(&mut self, commit: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.store.read(cx).selected_commit().cloned();
+        if let Some(selected) = selected.filter(|selected| selected.id == commit) {
+            self.start_editing(&selected, window, cx);
+        }
+    }
+
     fn start_editing(&mut self, commit: &Commit, window: &mut Window, cx: &mut Context<Self>) {
         let summary = cx.new(|cx| {
             InputState::new(window, cx)
