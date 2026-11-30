@@ -111,10 +111,7 @@ impl Repository {
         } else {
             command
         };
-        command
-            .arg("--")
-            .args(change.old_path.as_ref())
-            .arg(&change.path)
+        command.literal_paths(change.old_path.iter().chain([&change.path]))
     }
 
     fn changes_between(&self, base: &str, target: &str) -> GitResult<Vec<FileChange>> {
@@ -139,9 +136,7 @@ impl Repository {
             .arg(format!("--unified={context_lines}"))
             .arg(base)
             .arg(target)
-            .arg("--")
-            .args(change.old_path.as_ref())
-            .arg(&change.path)
+            .literal_paths(change.old_path.iter().chain([&change.path]))
             .text()
     }
 
@@ -309,6 +304,36 @@ mod tests {
         assert_eq!(changes[0].old_path.as_deref(), Some("old.txt"));
         assert!(patch.contains("rename from old.txt"));
         assert!(patch.contains("+four"));
+    }
+
+    #[test]
+    fn produces_patches_only_for_the_named_file() {
+        let test = TestRepository::new();
+        test.write("file1.txt", "one\n");
+        test.commit_file("file[1].txt", "one\n", "First");
+        test.write("file1.txt", "two\n");
+        test.commit_file("file[1].txt", "two\n", "Second");
+        test.write("file1.txt", "three\n");
+        test.write("file[1].txt", "three\n");
+        let change = FileChange {
+            path: "file[1].txt".to_string(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+        };
+
+        let commit_patch = test
+            .repository
+            .commit_file_patch(&commit_at(&test, "HEAD"), &change, 3)
+            .unwrap();
+        let working_patch = test
+            .repository
+            .working_file_patch(&change, false, 3)
+            .unwrap();
+
+        assert!(commit_patch.contains("+two"));
+        assert!(working_patch.contains("+three"));
+        assert!(!commit_patch.contains("file1.txt"), "{commit_patch}");
+        assert!(!working_patch.contains("file1.txt"), "{working_patch}");
     }
 
     #[test]

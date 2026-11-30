@@ -43,7 +43,7 @@ impl Repository {
             .git()
             .args(["submodule", "update", "--init", "--recursive"]);
         match path {
-            Some(path) => command.arg("--").arg(path).run(),
+            Some(path) => command.literal_paths([path]).run(),
             None => command.run(),
         }
     }
@@ -143,5 +143,46 @@ mod tests {
             SubmoduleState::UpToDate
         );
         assert_eq!(test.read("libs/dep/lib.txt"), "library\n");
+    }
+
+    #[test]
+    fn updates_only_the_named_submodule() {
+        let dependency = TestRepository::new();
+        dependency.commit_file("lib.txt", "library\n", "Add the library");
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let url = dependency.repository.root().display().to_string();
+        for path in ["libs/dep[1]", "libs/dep1"] {
+            test.git(&[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                &url,
+                path,
+            ]);
+        }
+        test.git(&["commit", "--quiet", "-m", "Add the dependencies"]);
+        test.git(&["submodule", "deinit", "--quiet", "--force", "--all"]);
+
+        test.repository
+            .update_submodules(Some("libs/dep[1]"))
+            .unwrap();
+
+        let states: Vec<(String, SubmoduleState)> = test
+            .repository
+            .submodules()
+            .unwrap()
+            .into_iter()
+            .map(|submodule| (submodule.path, submodule.state))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("libs/dep1".to_string(), SubmoduleState::Uninitialized),
+                ("libs/dep[1]".to_string(), SubmoduleState::UpToDate),
+            ]
+        );
     }
 }

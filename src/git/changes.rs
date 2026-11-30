@@ -39,7 +39,7 @@ impl Repository {
     }
 
     pub fn stage(&self, paths: &[String]) -> GitResult<()> {
-        self.git().args(["add", "--all", "--"]).args(paths).run()
+        self.git().args(["add", "--all"]).literal_paths(paths).run()
     }
 
     pub fn stage_all(&self) -> GitResult<()> {
@@ -49,13 +49,13 @@ impl Repository {
     pub fn unstage(&self, paths: &[String]) -> GitResult<()> {
         if self.has_commits() {
             self.git()
-                .args(["reset", "--quiet", "HEAD", "--"])
-                .args(paths)
+                .args(["reset", "--quiet", "HEAD"])
+                .literal_paths(paths)
                 .run()
         } else {
             self.git()
-                .args(["rm", "--cached", "--quiet", "-r", "--"])
-                .args(paths)
+                .args(["rm", "--cached", "--quiet", "-r"])
+                .literal_paths(paths)
                 .run()
         }
     }
@@ -107,8 +107,8 @@ impl Repository {
                 .collect();
             let edited = self
                 .git()
-                .args(["diff", "--name-only", "--"])
-                .args(&paths)
+                .args(["diff", "--name-only"])
+                .literal_paths(&paths)
                 .text()?;
             if !edited.trim().is_empty() {
                 return Err(GitError::Io(
@@ -119,8 +119,7 @@ impl Repository {
             self.git()
                 .args(["restore", "--worktree"])
                 .arg(format!("--source={tracked}"))
-                .arg("--")
-                .args(&paths)
+                .literal_paths(&paths)
                 .run()?;
         }
         if let Some(untracked) = &snapshot.untracked {
@@ -150,8 +149,7 @@ impl Repository {
                 if paths.is_empty() {
                     return Ok(None);
                 }
-                let pathspecs = paths.iter().map(|path| format!(":(literal){path}"));
-                self.snapshot_into_dropped_stash(&["--all"], pathspecs)
+                self.snapshot_into_dropped_stash(&["--all"], &paths)
             });
         match untracked {
             Ok(untracked) => Ok(DiscardSnapshot { tracked, untracked }),
@@ -278,8 +276,8 @@ impl Repository {
                 std::fs::remove_file(self.root().join(&change.path))?;
             } else {
                 self.git()
-                    .args(["checkout", "--quiet", "--"])
-                    .arg(&change.path)
+                    .args(["checkout", "--quiet"])
+                    .literal_paths([&change.path])
                     .run()?;
             }
         }
@@ -321,14 +319,14 @@ impl Repository {
     fn snapshot_into_dropped_stash(
         &self,
         options: &[&str],
-        pathspecs: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        paths: impl IntoIterator<Item = impl AsRef<OsStr>>,
     ) -> GitResult<Option<String>> {
         let before = self.stash_tip();
         self.git()
             .args(["stash", "push", "--quiet"])
             .args(options)
-            .args(["--message", DISCARD_STASH_MESSAGE, "--"])
-            .args(pathspecs)
+            .args(["--message", DISCARD_STASH_MESSAGE])
+            .literal_paths(paths)
             .run()?;
         let after = self.stash_tip();
         if after == before {
@@ -475,6 +473,63 @@ mod tests {
                 .is_err()
         );
         assert_eq!(test.read("a.txt"), "edited again\n");
+    }
+
+    #[test]
+    fn acts_only_on_the_named_file_when_its_name_looks_like_a_pattern() {
+        let test = TestRepository::new();
+        test.commit_file("file[1].txt", "one\n", "First");
+        test.commit_file("file1.txt", "one\n", "Second");
+        test.write("file[1].txt", "two\n");
+        test.write("file1.txt", "two\n");
+        let named = vec!["file[1].txt".to_string()];
+
+        test.repository.stage(&named).unwrap();
+        assert_eq!(paths(&status(&test).staged), vec!["file[1].txt"]);
+        test.repository.stage_all().unwrap();
+        test.repository.unstage(&named).unwrap();
+        assert_eq!(paths(&status(&test).staged), vec!["file1.txt"]);
+        test.repository.unstage_all().unwrap();
+
+        let chosen: Vec<FileChange> = status(&test)
+            .unstaged
+            .into_iter()
+            .filter(|change| change.path == "file[1].txt")
+            .collect();
+        let snapshot = test.repository.discard(&chosen).unwrap();
+        assert_eq!(test.read("file[1].txt"), "one\n");
+        assert_eq!(test.read("file1.txt"), "two\n");
+
+        test.write("file1.txt", "three\n");
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("file[1].txt"), "two\n");
+        assert_eq!(test.read("file1.txt"), "three\n");
+    }
+
+    #[test]
+    fn acts_only_on_the_named_file_before_the_first_commit() {
+        let test = TestRepository::new();
+        test.write("file[1].txt", "one\n");
+        test.write("file1.txt", "one\n");
+        test.repository.stage_all().unwrap();
+        test.write("file[1].txt", "two\n");
+        test.write("file1.txt", "two\n");
+        let chosen: Vec<FileChange> = status(&test)
+            .unstaged
+            .into_iter()
+            .filter(|change| change.path == "file[1].txt")
+            .collect();
+
+        test.repository.discard(&chosen).unwrap();
+        assert_eq!(test.read("file[1].txt"), "one\n");
+        assert_eq!(test.read("file1.txt"), "two\n");
+
+        test.repository
+            .unstage(&["file[1].txt".to_string()])
+            .unwrap();
+        assert_eq!(paths(&status(&test).staged), vec!["file1.txt"]);
     }
 
     #[test]

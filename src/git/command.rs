@@ -15,6 +15,7 @@ const BASE_ARGUMENTS: [&str; 6] = [
     "-c",
     "log.showSignature=false",
 ];
+const LITERAL_PATHSPEC: &str = ":(literal)";
 
 pub struct GitCommand {
     directory: Option<PathBuf>,
@@ -54,6 +55,20 @@ impl GitCommand {
     {
         for argument in arguments {
             self.arguments.push(argument.as_ref().to_os_string());
+        }
+        self
+    }
+
+    pub fn literal_paths<I, S>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.arguments.push(OsString::from("--"));
+        for path in paths {
+            let mut pathspec = OsString::from(LITERAL_PATHSPEC);
+            pathspec.push(path.as_ref());
+            self.arguments.push(pathspec);
         }
         self
     }
