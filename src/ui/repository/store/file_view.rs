@@ -30,10 +30,17 @@ impl<T> Loadable<T> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistorySubject {
+    path: String,
+    commit: Option<String>,
+}
+
 #[derive(Default)]
 pub struct FileInspection {
     view: FileView,
     history: Option<Loadable<Vec<FileRevision>>>,
+    history_subject: Option<HistorySubject>,
     blame: Option<Loadable<Blame>>,
     history_generation: usize,
     blame_generation: usize,
@@ -41,8 +48,25 @@ pub struct FileInspection {
 
 impl FileInspection {
     fn forget_history(&mut self) {
+        self.history_subject = None;
+        self.outdate_history();
+    }
+
+    fn outdate_history(&mut self) {
         self.history = None;
         self.history_generation += 1;
+    }
+
+    fn history_subject(&mut self, opened: &OpenedDiff) -> HistorySubject {
+        self.history_subject
+            .get_or_insert_with(|| HistorySubject {
+                path: opened.change.path.clone(),
+                commit: match &opened.source {
+                    DiffSource::Commit(id) => Some(id.clone()),
+                    _ => None,
+                },
+            })
+            .clone()
     }
 
     fn forget_blame(&mut self) {
@@ -106,7 +130,7 @@ impl RepositoryStore {
     }
 
     pub(super) fn reload_file_history(&mut self, cx: &mut Context<Self>) {
-        self.inspection.forget_history();
+        self.inspection.outdate_history();
         self.load_file_view(cx);
     }
 
@@ -139,19 +163,18 @@ impl RepositoryStore {
         if self.inspection.history.is_some() {
             return;
         }
+        let subject = self.inspection.history_subject(opened);
         let mut revisions = Vec::new();
         if self.snapshot.head_id.is_some() {
             revisions.push(HEAD_REVISION.to_string());
         }
-        if let DiffSource::Commit(id) = &opened.source {
-            revisions.push(id.clone());
-        }
+        revisions.extend(subject.commit);
         if revisions.is_empty() {
             self.inspection.history = Some(Loadable::Ready(Vec::new()));
             return;
         }
         self.inspection.history = Some(Loadable::Loading);
-        let path = opened.change.path.clone();
+        let path = subject.path;
         let repository = self.repository.clone();
         let generation = self.inspection.history_generation;
         cx.spawn(async move |store, cx| {
@@ -204,5 +227,48 @@ impl RepositoryStore {
                 .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::FileChange;
+
+    fn opened(path: &str, commit: &str) -> OpenedDiff {
+        OpenedDiff {
+            change: FileChange {
+                path: path.to_string(),
+                old_path: None,
+                kind: ChangeKind::Modified,
+            },
+            source: DiffSource::Commit(commit.to_string()),
+            patch: None,
+            hunks: Vec::new(),
+            not_text: false,
+            deleting_side: None,
+            working_file: None,
+        }
+    }
+
+    #[test]
+    fn reloads_the_history_of_the_file_it_was_listed_for() {
+        let mut inspection = FileInspection::default();
+        let listed = inspection.history_subject(&opened("new.txt", "extend"));
+        let revision_before_the_rename = opened("old.txt", "add");
+
+        inspection.outdate_history();
+
+        assert_eq!(
+            inspection.history_subject(&revision_before_the_rename),
+            listed
+        );
+        assert_eq!(listed.path, "new.txt");
+        assert_eq!(listed.commit.as_deref(), Some("extend"));
+        inspection.forget_history();
+        assert_eq!(
+            inspection.history_subject(&revision_before_the_rename).path,
+            "old.txt"
+        );
     }
 }
