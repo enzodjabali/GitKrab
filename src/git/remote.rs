@@ -248,18 +248,7 @@ impl Repository {
                 "A remote named {name} exists again, remove it before undoing"
             )));
         }
-        for (key, value) in &state.settings {
-            let existing = self
-                .git()
-                .args(["config", "--local", "--null", "--get-all", "--", key])
-                .accept_exit_code(1)
-                .text()?;
-            if !existing.split('\0').any(|current| current == value) {
-                self.git()
-                    .args(["config", "--local", "--add", "--", key, value])
-                    .run()?;
-            }
-        }
+        self.restore_settings(&state.settings)?;
         let (direct, symbolic): (Vec<&TrackingReference>, Vec<&TrackingReference>) = state
             .references
             .iter()
@@ -278,7 +267,23 @@ impl Repository {
         Ok(())
     }
 
-    fn local_settings(&self, pattern: &str) -> GitResult<Vec<(String, String)>> {
+    pub fn restore_settings(&self, settings: &[(String, String)]) -> GitResult<()> {
+        for (key, value) in settings {
+            let existing = self
+                .git()
+                .args(["config", "--local", "--null", "--get-all", "--", key])
+                .accept_exit_code(1)
+                .text()?;
+            if !existing.split('\0').any(|current| current == value) {
+                self.git()
+                    .args(["config", "--local", "--add", "--", key, value])
+                    .run()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn local_settings(&self, pattern: &str) -> GitResult<Vec<(String, String)>> {
         let output = self
             .git()
             .args(["config", "--local", "--null", "--get-regexp", pattern])
@@ -317,7 +322,7 @@ pub fn rejected_as_non_fast_forward(error: &GitError) -> bool {
     })
 }
 
-fn subsection<'a>(key: &'a str, section: &str) -> Option<&'a str> {
+pub(super) fn subsection<'a>(key: &'a str, section: &str) -> Option<&'a str> {
     let rest = key.strip_prefix(section)?.strip_prefix('.')?;
     rest.rfind('.').map(|end| &rest[..end])
 }

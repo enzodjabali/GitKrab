@@ -1,5 +1,6 @@
 use super::error::{GitError, GitResult};
 use super::model::RemoteBranch;
+use super::remote::subsection;
 use super::repository::Repository;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +162,12 @@ impl Repository {
             .arg(format!("branch.{branch}.merge"))
             .arg(format!("refs/heads/{remote_branch}"))
             .run()
+    }
+
+    pub fn branch_settings(&self, branch: &str) -> GitResult<Vec<(String, String)>> {
+        let mut settings = self.local_settings(r"^branch\.")?;
+        settings.retain(|(key, _)| subsection(key, "branch") == Some(branch));
+        Ok(settings)
     }
 
     pub fn fast_forward(&self, reference: &str) -> GitResult<()> {

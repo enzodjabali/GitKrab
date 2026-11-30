@@ -1,6 +1,6 @@
 use crate::git::{
-    DiscardSnapshot, FileChange, GitError, GitResult, PatchTarget, RemoteState, Repository,
-    ResetMode,
+    DiscardSnapshot, FileChange, GitError, GitResult, PatchTarget, RemoteBranch, RemoteState,
+    Repository, ResetMode,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub enum UndoableAction {
     DeleteBranch {
         name: String,
         target: String,
-        upstream: Option<String>,
+        settings: Vec<(String, String)>,
     },
     DeleteTag {
         name: String,
@@ -107,12 +107,10 @@ impl UndoableAction {
             UndoableAction::DeleteBranch {
                 name,
                 target,
-                upstream,
+                settings,
             } => {
                 repository.create_branch(name, target, false)?;
-                if let Some(upstream) = upstream {
-                    let _ = repository.set_upstream(name, upstream);
-                }
+                let _ = repository.restore_settings(settings);
             }
             UndoableAction::DeleteTag { name, object } => repository.restore_tag(name, object)?,
             UndoableAction::Reset {
@@ -174,20 +172,11 @@ impl UndoableAction {
                 repository.apply_patch(&patch, PatchTarget::WorkingTree, true)?;
                 Ok(UndoableAction::DiscardHunk { patch })
             }
-            UndoableAction::DeleteBranch {
-                name,
-                target,
-                upstream,
-            } => {
+            UndoableAction::DeleteBranch { name, target, .. } => {
                 if repository.branch_tip(&name).ok().as_deref() != Some(target.as_str()) {
                     return Err(repository_changed());
                 }
-                repository.delete_branch(&name, true)?;
-                Ok(UndoableAction::DeleteBranch {
-                    name,
-                    target,
-                    upstream,
-                })
+                delete_branch(repository, &name)
             }
             UndoableAction::DeleteTag { name, object } => {
                 if repository.tag_object(&name).ok().as_deref() != Some(object.as_str()) {
@@ -258,6 +247,31 @@ pub fn reset_with_snapshot(
         mode,
         snapshot,
     })
+}
+
+pub fn delete_branch(repository: &Repository, name: &str) -> GitResult<UndoableAction> {
+    let action = UndoableAction::DeleteBranch {
+        name: name.to_string(),
+        target: repository.branch_tip(name)?,
+        settings: repository.branch_settings(name)?,
+    };
+    repository.delete_branch(name, true)?;
+    Ok(action)
+}
+
+pub fn delete_branch_and_remote(
+    repository: &Repository,
+    name: &str,
+    remote: &RemoteBranch,
+) -> GitResult<UndoableAction> {
+    let action = delete_branch(repository, name)?;
+    match repository.delete_remote_branch(&remote.remote, &remote.name) {
+        Ok(()) => Ok(action),
+        Err(error) => Err(match action.undo(repository) {
+            Ok(_) => error,
+            Err(kept) => GitError::Io(format!("{error}\n{kept}")),
+        }),
+    }
 }
 
 fn checkout(repository: &Repository, target: &CheckoutTarget) -> GitResult<()> {
@@ -462,7 +476,7 @@ mod tests {
         let action = UndoableAction::DeleteBranch {
             name: "feature".to_string(),
             target: first.clone(),
-            upstream: None,
+            settings: Vec::new(),
         };
 
         let action = action.undo(&test.repository).unwrap();
@@ -483,7 +497,7 @@ mod tests {
         let action = UndoableAction::DeleteBranch {
             name: "feature".to_string(),
             target: first,
-            upstream: None,
+            settings: Vec::new(),
         };
         let action = action.undo(&test.repository).unwrap();
         test.git(&["checkout", "--quiet", "feature"]);
@@ -492,6 +506,112 @@ mod tests {
 
         assert!(action.redo(&test.repository).is_err());
         assert_eq!(test.repository.resolve("feature").unwrap(), important);
+    }
+
+    fn publish_dev(test: &TestRepository) -> RemoteBranch {
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        test.git(&["switch", "--quiet", "--create", "dev"]);
+        let tip = test.commit_file("b.txt", "b\n", "Dev work");
+        test.repository
+            .push_branch("origin", "dev", "dev", true, false)
+            .unwrap();
+        test.git(&["switch", "--quiet", "main"]);
+        RemoteBranch {
+            remote: "origin".to_string(),
+            name: "dev".to_string(),
+            target: tip,
+        }
+    }
+
+    fn dev_on_origin(test: &TestRepository) -> String {
+        test.git(&["ls-remote", "origin", "refs/heads/dev"])
+    }
+
+    fn dev_upstream(test: &TestRepository) -> (String, String) {
+        let setting = |key: &str| test.git(&["config", key]).trim().to_string();
+        (setting("branch.dev.remote"), setting("branch.dev.merge"))
+    }
+
+    #[test]
+    fn undoes_deleting_a_branch_and_its_remote_branch_with_the_upstream() {
+        let test = TestRepository::with_remote();
+        let remote = publish_dev(&test);
+
+        let action = delete_branch_and_remote(&test.repository, "dev", &remote).unwrap();
+        assert!(test.repository.branch_tip("dev").is_err());
+        assert_eq!(dev_on_origin(&test), "");
+
+        action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.branch_tip("dev").unwrap(), remote.target);
+        assert_eq!(
+            dev_upstream(&test),
+            ("origin".to_string(), "refs/heads/dev".to_string())
+        );
+        assert_eq!(
+            test.repository.push_destination("dev").unwrap(),
+            Some(("origin".to_string(), "dev".to_string()))
+        );
+    }
+
+    #[test]
+    fn deletes_neither_branch_when_the_local_one_is_checked_out_in_another_work_tree() {
+        let test = TestRepository::with_remote();
+        let remote = publish_dev(&test);
+        test.repository
+            .git()
+            .args(["worktree", "add", "--quiet"])
+            .arg(test.repository.root().join("linked"))
+            .arg("dev")
+            .run()
+            .unwrap();
+
+        assert!(delete_branch_and_remote(&test.repository, "dev", &remote).is_err());
+        assert_ne!(dev_on_origin(&test), "");
+        assert_eq!(test.repository.branch_tip("dev").unwrap(), remote.target);
+    }
+
+    #[test]
+    fn puts_the_branch_back_when_the_remote_branch_cannot_be_deleted() {
+        let test = TestRepository::with_remote();
+        let remote = publish_dev(&test);
+        test.git(&["config", "branch.dev.rebase", "true"]);
+        test.git(&["config", "branch.dev.pushRemote", "origin"]);
+        let missing = test.repository.root().join("missing.git");
+        test.git(&[
+            "config",
+            "remote.origin.pushurl",
+            &missing.display().to_string(),
+        ]);
+
+        assert!(delete_branch_and_remote(&test.repository, "dev", &remote).is_err());
+        assert_ne!(dev_on_origin(&test), "");
+        assert_eq!(test.repository.branch_tip("dev").unwrap(), remote.target);
+        assert_eq!(
+            test.git(&["config", "--get-regexp", r"^branch\.dev\."]),
+            "branch.dev.remote origin\nbranch.dev.merge refs/heads/dev\n\
+             branch.dev.rebase true\nbranch.dev.pushremote origin\n"
+        );
+    }
+
+    #[test]
+    fn undoing_a_branch_deletion_restores_an_upstream_that_is_gone() {
+        let test = TestRepository::with_remote();
+        let remote = publish_dev(&test);
+        test.repository
+            .delete_remote_branch("origin", "dev")
+            .unwrap();
+
+        let action = delete_branch(&test.repository, "dev").unwrap();
+        action.undo(&test.repository).unwrap();
+
+        assert_eq!(test.repository.branch_tip("dev").unwrap(), remote.target);
+        assert_eq!(
+            dev_upstream(&test),
+            ("origin".to_string(), "refs/heads/dev".to_string())
+        );
     }
 
     #[test]

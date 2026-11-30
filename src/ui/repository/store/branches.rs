@@ -1,7 +1,9 @@
 use gpui_kit::Context;
 
 use crate::git::{Branch, GitError, Head, RebaseStep, RemoteBranch, ResetMode};
-use crate::undo::{CheckoutTarget, UndoableAction, reset_with_snapshot};
+use crate::undo::{
+    CheckoutTarget, UndoableAction, delete_branch, delete_branch_and_remote, reset_with_snapshot,
+};
 
 use super::operations::Effect;
 use super::{RepositoryStore, StoreEvent};
@@ -167,13 +169,7 @@ impl RepositoryStore {
 
     pub fn delete_branch(&mut self, branch: Branch, cx: &mut Context<Self>) {
         self.enqueue_recorded("Deleting the branch", cx, move |repository| {
-            let target = repository.branch_tip(&branch.name)?;
-            repository.delete_branch(&branch.name, true)?;
-            Ok(UndoableAction::DeleteBranch {
-                name: branch.name,
-                target,
-                upstream: branch.upstream.filter(|_| !branch.upstream_gone),
-            })
+            delete_branch(repository, &branch.name)
         });
     }
 
@@ -184,14 +180,7 @@ impl RepositoryStore {
         cx: &mut Context<Self>,
     ) {
         self.enqueue_recorded("Deleting the branches", cx, move |repository| {
-            let target = repository.branch_tip(&branch.name)?;
-            repository.delete_remote_branch(&remote.remote, &remote.name)?;
-            repository.delete_branch(&branch.name, true)?;
-            Ok(UndoableAction::DeleteBranch {
-                name: branch.name,
-                target,
-                upstream: branch.upstream.filter(|_| !branch.upstream_gone),
-            })
+            delete_branch_and_remote(repository, &branch.name, &remote)
         });
     }
 
