@@ -178,7 +178,7 @@ impl GraphView {
                 div()
                     .min_w(px(70.))
                     .px_1()
-                    .text_xs()
+                    .text_sm()
                     .text_color(palette.text_muted)
                     .child(position),
             )
@@ -366,6 +366,7 @@ impl GraphView {
                     .gap_2()
                     .border_l_2()
                     .border_color(lane_color)
+                    .text_sm()
                     .text_color(message_color)
                     .when(selected, |cell| cell.bg(palette.selection))
                     .when(!selected, |cell| {
@@ -391,7 +392,6 @@ impl GraphView {
                             .pr_3()
                             .truncate()
                             .text_right()
-                            .text_xs()
                             .text_color(palette.text_muted)
                             .children(content.starts_period.then_some(content.period)),
                     ),
@@ -605,7 +605,7 @@ fn render_labels(
                     .flex_shrink_0()
                     .rounded_sm()
                     .bg(mix(palette.canvas, lane_color, 0.25))
-                    .text_xs()
+                    .text_sm()
                     .text_color(palette.text)
                     .child(format!("+{}", others.len()))
                     .tooltip(move |window, cx| Tooltip::new(other_names.clone()).build(window, cx)),
@@ -655,7 +655,7 @@ fn render_label(
         .gap_1()
         .rounded_sm()
         .bg(mix(palette.canvas, lane_color, amount))
-        .text_xs()
+        .text_sm()
         .text_color(text_color)
         .when(label.is_current, |chip| {
             chip.child(Icon::new(IconName::Check).xsmall())
@@ -746,7 +746,6 @@ fn render_change_counts(changes: ChangeCounts, palette: &Palette) -> impl IntoEl
     h_flex()
         .gap_3()
         .flex_shrink_0()
-        .text_xs()
         .children(count(IconName::Pencil, changes.modified, palette.modified))
         .children(count(IconName::Plus, changes.added, palette.added))
         .children(count(IconName::Minus, changes.deleted, palette.danger))

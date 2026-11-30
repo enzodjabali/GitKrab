@@ -6,7 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
@@ -28,7 +28,7 @@ use crate::ui::repository::sidebar_rows::{
 };
 use crate::ui::repository::store::{RepositoryStore, Selection};
 
-const ROW_HEIGHT: f32 = 26.;
+const ROW_HEIGHT: f32 = 24.;
 const INDENT: f32 = 14.;
 const ROW_GROUP: &str = "sidebar-row";
 const HIDDEN_OPACITY: f32 = 0.45;
@@ -201,8 +201,7 @@ impl Sidebar {
             .border_b_1()
             .border_color(palette.separator)
             .cursor_pointer()
-            .text_xs()
-            .font_semibold()
+            .text_sm()
             .text_color(palette.text)
             .child(Icon::new(icon).small().text_color(palette.text_muted))
             .child(div().flex_1().child(section.title()))
@@ -236,7 +235,6 @@ impl Sidebar {
             })
             .child(
                 div()
-                    .font_normal()
                     .text_color(palette.count)
                     .child(format!("{shown}/{total}")),
             )
@@ -414,14 +412,14 @@ impl Sidebar {
             .gap_2()
             .border_b_1()
             .border_color(palette.separator)
-            .text_xs()
+            .text_sm()
             .text_color(palette.text_muted)
             .child(Icon::new(IconName::EyeOff).small())
             .child(div().flex_1().truncate().child("The graph is filtered"))
             .child(
                 Button::new("show-every-reference")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .label("Show all")
                     .on_click(cx.listener(move |_, _, _, cx| {
                         store.update(cx, |store, cx| store.show_every_reference(cx));

@@ -89,7 +89,7 @@ impl RenderOnce for SegmentedControl {
                     .px_2()
                     .gap_1()
                     .bg(background)
-                    .text_xs()
+                    .text_sm()
                     .text_color(color)
                     .cursor_pointer()
                     .hover(|segment| segment.text_color(palette.text_strong))

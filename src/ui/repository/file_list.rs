@@ -46,7 +46,7 @@ pub fn list_row(
         .pr_2()
         .gap_2()
         .cursor_pointer()
-        .text_sm()
+        .text_base()
         .text_color(palette.text)
         .hover(move |row| row.bg(hover))
 }

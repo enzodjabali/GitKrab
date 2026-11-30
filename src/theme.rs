@@ -1,11 +1,12 @@
-use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Global, Hsla, Rgba, rgb};
+use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, ThemeRegistry};
+use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Window, rgb};
 
 use crate::settings::Appearance;
 
 const THEME_FILE: &str = include_str!("../assets/themes/gitrsui.json");
 const DARK_THEME: &str = "Gitrsui Dark";
 const LIGHT_THEME: &str = "Gitrsui Light";
+const MONO_REFERENCE_REM: f32 = 16.;
 const LANE_COLORS: [u32; 10] = [
     0x15a0bf, 0x0669f7, 0x8e00c2, 0xc517b6, 0xd90171, 0xcd0101, 0xf25d2e, 0xf2ca33, 0x7bd938,
     0x2ece9d,
@@ -121,6 +122,10 @@ pub fn mix(base: Hsla, tint: Hsla, amount: f32) -> Hsla {
     })
 }
 
+pub fn code_font_size(window: &Window, cx: &App) -> Pixels {
+    window.rem_size() * (f32::from(cx.theme().mono_font_size) / MONO_REFERENCE_REM)
+}
+
 pub fn init(cx: &mut App) {
     if let Err(error) = ThemeRegistry::global_mut(cx).load_themes_from_str(THEME_FILE) {
         eprintln!("failed to load the bundled themes: {error}");
@@ -147,4 +152,52 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
     Theme::change(mode, None, cx);
     cx.set_global(palette);
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use gpui_kit::component::{ThemeConfig, ThemeConfigColors, ThemeSet};
+    use serde_json::Value;
+
+    use super::THEME_FILE;
+
+    fn keys_of(value: &Value) -> BTreeSet<String> {
+        value
+            .as_object()
+            .map(|object| object.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn unknown_keys(value: &Value, known: &BTreeSet<String>) -> Vec<String> {
+        keys_of(value).difference(known).cloned().collect()
+    }
+
+    #[test]
+    fn the_bundled_themes_only_hold_settings_the_toolkit_reads() {
+        let known = keys_of(&serde_json::to_value(ThemeConfig::default()).unwrap());
+        let known_colors = keys_of(&serde_json::to_value(ThemeConfigColors::default()).unwrap());
+        let file: Value = serde_json::from_str(THEME_FILE).unwrap();
+        let themes = file["themes"].as_array().unwrap();
+
+        assert_eq!(themes.len(), 2);
+        for theme in themes {
+            assert_eq!(unknown_keys(theme, &known), Vec::<String>::new());
+            assert_eq!(
+                unknown_keys(&theme["colors"], &known_colors),
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn the_bundled_themes_set_the_compact_text_sizes() {
+        let themes: ThemeSet = serde_json::from_str(THEME_FILE).unwrap();
+
+        for theme in themes.themes {
+            assert_eq!(theme.font_size, Some(14.));
+            assert_eq!(theme.mono_font_size, Some(14.));
+        }
+    }
 }

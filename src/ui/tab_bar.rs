@@ -34,7 +34,7 @@ impl Render for DraggedTab {
             .gap_2()
             .rounded_md()
             .bg(palette.toolbar)
-            .text_sm()
+            .text_base()
             .text_color(palette.text_strong)
             .child(Icon::new(IconName::FolderGit2).small())
             .child(self.label.clone())
@@ -156,7 +156,7 @@ fn tab_frame(active: bool, palette: &Palette) -> gpui_kit::Div {
         .gap_2()
         .border_r_1()
         .border_color(palette.separator)
-        .text_sm()
+        .text_base()
         .map(|tab| {
             if active {
                 tab.bg(palette.toolbar).text_color(palette.text_strong)
@@ -331,6 +331,7 @@ fn folder_tab(
                 .child(
                     h_flex()
                         .gap_2()
+                        .text_base()
                         .child(Icon::new(IconName::Folder).small())
                         .child(div().truncate().child(label))
                         .child(

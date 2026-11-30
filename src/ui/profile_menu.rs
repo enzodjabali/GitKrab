@@ -40,7 +40,6 @@ impl RenderOnce for ProfileMenu {
                             .child(
                                 div()
                                     .text_sm()
-                                    .font_medium()
                                     .text_color(palette.text_strong)
                                     .child(profile.name.clone()),
                             )

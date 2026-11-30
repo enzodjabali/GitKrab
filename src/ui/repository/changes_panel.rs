@@ -435,7 +435,7 @@ impl ChangesPanel {
                     .child(div().flex_1().child(format!("{title} ({count})")))
                     .child(
                         Button::new(button)
-                            .xsmall()
+                            .small()
                             .outline()
                             .map(|button| match area {
                                 Area::Unstaged => button.success(),
@@ -586,7 +586,7 @@ fn row_action(
         .group_hover(ROW_GROUP, |action| action.visible())
         .child(
             Button::new(id)
-                .xsmall()
+                .small()
                 .outline()
                 .label(label)
                 .on_click(move |_, window, cx| {

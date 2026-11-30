@@ -3,11 +3,11 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Anchor, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    Anchor, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px, relative,
 };
 
 use crate::git::{Head, PullMode, short_id};
@@ -18,6 +18,7 @@ use crate::ui::repository::store::RepositoryStore;
 
 pub const TOOLBAR_HEIGHT: f32 = 50.;
 const TOOL_WIDTH: f32 = 54.;
+const CAPTION_LINE_HEIGHT: f32 = 1.25;
 
 pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoElement {
     let palette = Palette::of(cx);
@@ -53,7 +54,12 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
                 .flex_1()
                 .min_w_0()
                 .gap_3()
-                .child(caption("repository", state.repository().name(), &palette))
+                .child(caption(
+                    "repository",
+                    state.repository().name(),
+                    FontWeight::SEMIBOLD,
+                    &palette,
+                ))
                 .child(
                     Icon::new(IconName::ChevronRight)
                         .small()
@@ -144,14 +150,21 @@ fn tip(action: &str, subject: Option<&'static str>) -> SharedString {
     }
 }
 
-fn caption(label: &'static str, value: String, palette: &Palette) -> impl IntoElement {
+fn caption(
+    label: &'static str,
+    value: String,
+    weight: FontWeight,
+    palette: &Palette,
+) -> impl IntoElement {
     v_flex()
         .min_w_0()
+        .line_height(relative(CAPTION_LINE_HEIGHT))
         .child(div().text_xs().text_color(palette.text_muted).child(label))
         .child(
             div()
                 .truncate()
-                .font_semibold()
+                .text_base()
+                .font_weight(weight)
                 .text_color(palette.text_strong)
                 .child(value),
         )
@@ -162,10 +175,11 @@ fn branch_menu(store: &Entity<RepositoryStore>, current: String, cx: &App) -> im
     let store = store.clone();
     Button::new("branch-menu")
         .ghost()
+        .h_auto()
         .child(
             h_flex()
                 .gap_2()
-                .child(caption("branch", current, &palette))
+                .child(caption("branch", current, FontWeight::NORMAL, &palette))
                 .child(
                     Icon::new(IconName::ChevronDown)
                         .small()
