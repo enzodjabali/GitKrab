@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use super::error::GitResult;
 use super::model::{ChangeKind, FileChange};
 use super::repository::Repository;
@@ -24,6 +26,30 @@ pub enum HunkSide {
     Modified,
 }
 
+impl HunkSide {
+    pub fn other(self) -> Self {
+        match self {
+            HunkSide::Original => HunkSide::Modified,
+            HunkSide::Modified => HunkSide::Original,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HunkLine {
+    pub original: Option<usize>,
+    pub modified: Option<usize>,
+}
+
+impl HunkLine {
+    pub fn on(&self, side: HunkSide) -> Option<usize> {
+        match side {
+            HunkSide::Original => self.original,
+            HunkSide::Modified => self.modified,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hunk {
     pub patch: Vec<u8>,
@@ -31,6 +57,15 @@ pub struct Hunk {
     pub line: usize,
     pub added: usize,
     pub removed: usize,
+    pub lines: Vec<HunkLine>,
+}
+
+impl Hunk {
+    pub fn span(&self, side: HunkSide) -> Option<RangeInclusive<usize>> {
+        let mut lines = self.lines.iter().filter_map(|line| line.on(side));
+        let first = lines.next()?;
+        Some(first..=lines.next_back().unwrap_or(first))
+    }
 }
 
 impl Repository {
@@ -131,20 +166,33 @@ fn build_hunk(header: &[u8], lines: &[&[u8]]) -> Option<Hunk> {
     let mut last_removed = None;
     let mut added = 0;
     let mut removed = 0;
+    let mut hunk_lines = Vec::new();
     for line in &lines[1..] {
         match line.first() {
             Some(b'+') => {
+                hunk_lines.push(HunkLine {
+                    original: None,
+                    modified: Some(new_line),
+                });
                 last_added = Some(new_line);
                 new_line += 1;
                 added += 1;
             }
             Some(b'-') => {
+                hunk_lines.push(HunkLine {
+                    original: Some(old_line),
+                    modified: None,
+                });
                 last_removed = Some(old_line);
                 old_line += 1;
                 removed += 1;
             }
             Some(b'\\') => {}
             _ => {
+                hunk_lines.push(HunkLine {
+                    original: Some(old_line),
+                    modified: Some(new_line),
+                });
                 old_line += 1;
                 new_line += 1;
             }
@@ -165,6 +213,7 @@ fn build_hunk(header: &[u8], lines: &[&[u8]]) -> Option<Hunk> {
         line,
         added,
         removed,
+        lines: hunk_lines,
     })
 }
 
@@ -208,6 +257,29 @@ mod tests {
         );
         assert_eq!((hunks[1].side, hunks[1].line), (HunkSide::Original, 11));
         assert!(!text(&hunks[1].patch).contains("-two"));
+    }
+
+    #[test]
+    fn numbers_the_lines_of_each_hunk_on_both_sides() {
+        let hunks = split_hunks(PATCH.as_bytes());
+        let line = |original, modified| HunkLine { original, modified };
+
+        assert_eq!(
+            hunks[0].lines,
+            vec![
+                line(Some(1), Some(1)),
+                line(Some(2), None),
+                line(None, Some(2)),
+                line(Some(3), Some(3)),
+                line(Some(4), Some(4)),
+            ]
+        );
+        assert_eq!(hunks[1].span(HunkSide::Original), Some(10..=12));
+        assert_eq!(hunks[1].span(HunkSide::Modified), Some(10..=11));
+        let added_file =
+            split_hunks(b"--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n");
+        assert_eq!(added_file[0].span(HunkSide::Original), None);
+        assert_eq!(added_file[0].span(HunkSide::Modified), Some(1..=2));
     }
 
     #[test]

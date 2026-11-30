@@ -16,7 +16,7 @@ use gpui_kit::{
     Styled, Subscription, Window, canvas, div, px,
 };
 
-use crate::git::{ConflictSide, HunkSide, short_id};
+use crate::git::{ConflictSide, Hunk, HunkLine, HunkSide, short_id};
 use crate::theme::Palette;
 use crate::ui::repository::blame_view::BlameView;
 use crate::ui::repository::file_history::FileHistoryList;
@@ -45,38 +45,99 @@ enum DiffContent {
 struct DiffViewport {
     top: Pixels,
     row_height: Pixels,
-    first_hunk: Option<(DiffLinePosition, Pixels)>,
+    hunks: Rc<[Hunk]>,
+    first_hunk: Option<(usize, Pixels)>,
 }
 
 impl DiffViewport {
-    fn see_hunk(&mut self, position: DiffLinePosition, top: Pixels) {
-        if self
-            .first_hunk
-            .as_ref()
-            .is_none_or(|(_, first_top)| top < *first_top)
-        {
-            self.first_hunk = Some((position, top));
+    fn see_hunk(&mut self, index: usize, top: Pixels) {
+        if self.first_hunk.is_none_or(|(_, first_top)| top < first_top) {
+            self.first_hunk = Some((index, top));
         }
     }
 
-    fn first_line(&self, most_rows_above_hunk: Option<usize>) -> Option<DiffLinePosition> {
-        let (position, top) = self.first_hunk.as_ref()?;
+    fn first_line(&self, layout: DiffLayout) -> Option<(HunkSide, usize)> {
+        let (index, top) = self.first_hunk?;
+        let hunk = self.hunks.get(index)?;
         if self.row_height <= px(0.) {
             return None;
         }
-        let rows_to_hunk = ((*top - self.top) / self.row_height).floor() - 1.;
-        let rows_above_hunk = rows_to_hunk.max(0.) as usize;
-        let rows_above_hunk =
-            most_rows_above_hunk.map_or(rows_above_hunk, |most| rows_above_hunk.min(most));
-        let line = position
-            .line()
-            .checked_sub(rows_above_hunk)
-            .filter(|line| *line > 0)?;
-        Some(DiffLinePosition::new(
-            position.path().clone(),
-            position.side(),
-            line,
-        ))
+        let rows_to_hunk = ((top - self.top) / self.row_height).floor() - 1.;
+        line_above_hunk(hunk, rows_to_hunk.max(0.) as usize, layout)
+    }
+}
+
+fn line_above_hunk(
+    hunk: &Hunk,
+    rows_above_hunk: usize,
+    layout: DiffLayout,
+) -> Option<(HunkSide, usize)> {
+    let rows = hunk_rows(hunk, layout == DiffLayout::Split);
+    let hunk_row = rows
+        .iter()
+        .position(|row| row.on(hunk.side) == Some(hunk.line))?;
+    let line_of = |row: &HunkLine| {
+        [hunk.side, hunk.side.other()]
+            .into_iter()
+            .find_map(|side| row.on(side).map(|line| (side, line)))
+    };
+    match hunk_row.checked_sub(rows_above_hunk) {
+        Some(top_row) => line_of(&rows[top_row]),
+        None if layout == DiffLayout::Hunks => line_of(rows.first()?),
+        None => rows
+            .first()?
+            .on(hunk.side)?
+            .checked_sub(rows_above_hunk - hunk_row)
+            .filter(|line| *line > 0)
+            .map(|line| (hunk.side, line)),
+    }
+}
+
+fn hunk_rows(hunk: &Hunk, paired: bool) -> Vec<HunkLine> {
+    if !paired {
+        return hunk.lines.clone();
+    }
+    let mut rows = Vec::new();
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+    for line in &hunk.lines {
+        match (line.original, line.modified) {
+            (Some(original), None) => removed.push(original),
+            (None, Some(modified)) => added.push(modified),
+            _ => {
+                pair_changes(&mut rows, &mut removed, &mut added);
+                rows.push(*line);
+            }
+        }
+    }
+    pair_changes(&mut rows, &mut removed, &mut added);
+    rows
+}
+
+fn pair_changes(rows: &mut Vec<HunkLine>, removed: &mut Vec<usize>, added: &mut Vec<usize>) {
+    for index in 0..removed.len().max(added.len()) {
+        rows.push(HunkLine {
+            original: removed.get(index).copied(),
+            modified: added.get(index).copied(),
+        });
+    }
+    removed.clear();
+    added.clear();
+}
+
+fn shown_line(side: HunkSide, line: usize, hunks: &[Hunk]) -> Option<usize> {
+    let spans: Vec<_> = hunks.iter().filter_map(|hunk| hunk.span(side)).collect();
+    spans
+        .iter()
+        .find(|span| *span.end() >= line)
+        .map(|span| line.max(*span.start()))
+        .or_else(|| spans.last().map(|span| *span.end()))
+}
+
+fn diff_side(side: HunkSide) -> DiffSide {
+    match side {
+        HunkSide::Original => DiffSide::Original,
+        HunkSide::Modified => DiffSide::Modified,
     }
 }
 
@@ -88,6 +149,7 @@ pub struct DiffPanel {
     layout: DiffLayout,
     content: DiffContent,
     shown: Option<(String, DiffSource)>,
+    hunks: Rc<[Hunk]>,
     viewport: Rc<RefCell<DiffViewport>>,
     shown_revision: usize,
     refresh_after_layout: bool,
@@ -117,6 +179,7 @@ impl DiffPanel {
             layout: DiffLayout::Split,
             content: DiffContent::Loading,
             shown: None,
+            hunks: Rc::from([]),
             viewport: Rc::default(),
             shown_revision: usize::MAX,
             refresh_after_layout: false,
@@ -173,21 +236,31 @@ impl DiffPanel {
         let shown = opened
             .filter(|_| matches!(content, DiffContent::Ready))
             .map(|opened| (opened.change.path.clone(), opened.source.clone()));
+        let hunks: Rc<[Hunk]> =
+            opened.map_or_else(|| Rc::from([]), |opened| opened.hunks.clone().into());
         let kept_line = if shown.is_some() && shown == self.shown {
-            let most_rows_above_hunk =
-                (self.layout == DiffLayout::Hunks).then_some(HUNK_CONTEXT_LINES);
-            self.viewport.borrow().first_line(most_rows_above_hunk)
+            self.viewport
+                .borrow()
+                .first_line(self.layout)
+                .and_then(|(side, line)| match self.layout {
+                    DiffLayout::Hunks => shown_line(side, line, &hunks).map(|line| (side, line)),
+                    DiffLayout::Inline | DiffLayout::Split => Some((side, line)),
+                })
         } else {
             None
         };
         self.shown = shown;
+        self.hunks = hunks;
         self.content = content;
         self.state
             .update(cx, |state, cx| state.set_files(files, cx));
         self.apply_layout(is_conflict, cx);
-        if let Some(line) = kept_line {
-            self.state
-                .update(cx, |state, cx| state.scroll_to_line(line, cx));
+        if let Some((side, line)) = kept_line {
+            self.state.update(cx, |state, cx| {
+                if let Some(path) = state.files().first().map(|file| file.path().clone()) {
+                    state.scroll_to_line(DiffLinePosition::new(path, diff_side(side), line), cx);
+                }
+            });
         }
         self.refresh_after_layout = true;
         cx.notify();
@@ -249,16 +322,10 @@ impl DiffPanel {
             .first()
             .map(|file| file.path().clone())
             .unwrap_or_else(|| opened.change.path.clone().into());
-        let positions: Vec<DiffLinePosition> = opened
+        let positions: Vec<DiffLinePosition> = self
             .hunks
             .iter()
-            .map(|hunk| {
-                let side = match hunk.side {
-                    HunkSide::Original => DiffSide::Original,
-                    HunkSide::Modified => DiffSide::Modified,
-                };
-                DiffLinePosition::new(path.clone(), side, hunk.line)
-            })
+            .map(|hunk| DiffLinePosition::new(path.clone(), diff_side(hunk.side), hunk.line))
             .collect();
         let annotations = positions
             .iter()
@@ -272,15 +339,14 @@ impl DiffPanel {
                     .iter()
                     .position(|position| Some(position) == annotation.position());
                 let viewport = viewport.clone();
-                let position = annotation.position().cloned();
                 div()
                     .relative()
                     .child(hunk_actions(index, staged, &store))
                     .child(
                         canvas(
                             move |bounds, _, _| {
-                                if let Some(position) = position {
-                                    viewport.borrow_mut().see_hunk(position, bounds.top());
+                                if let Some(index) = index {
+                                    viewport.borrow_mut().see_hunk(index, bounds.top());
                                 }
                             },
                             |_, _, _, _| {},
@@ -670,7 +736,11 @@ impl Render for DiffPanel {
         if std::mem::take(&mut self.refresh_after_layout) {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
-        self.viewport.borrow_mut().first_hunk = None;
+        {
+            let mut viewport = self.viewport.borrow_mut();
+            viewport.first_hunk = None;
+            viewport.hunks = self.hunks.clone();
+        }
         let palette = Palette::of(cx);
         let focus_handle = self.state.focus_handle(cx);
         let body = match &self.content {
@@ -774,87 +844,182 @@ fn hunk_actions(
 mod tests {
     use super::*;
 
-    fn viewport_with_hunk(line: usize, rows_above_hunk: f32) -> DiffViewport {
-        let row_height = px(20.);
-        let top = px(100.);
-        let mut viewport = DiffViewport {
-            top,
-            row_height,
-            first_hunk: None,
-        };
-        let hunk_top = top + row_height * (rows_above_hunk + 1.) + px(13.);
-        viewport.see_hunk(
-            DiffLinePosition::new("long.txt", DiffSide::Modified, line),
-            hunk_top,
-        );
-        viewport
+    fn line(original: Option<usize>, modified: Option<usize>) -> HunkLine {
+        HunkLine { original, modified }
     }
 
-    fn line_of(position: Option<DiffLinePosition>) -> Option<usize> {
-        position.map(|position| position.line())
+    fn hunk_at(start: usize, removed: usize, added: usize) -> Hunk {
+        let change = start + HUNK_CONTEXT_LINES;
+        let mut lines: Vec<HunkLine> = (start..change)
+            .map(|number| line(Some(number), Some(number)))
+            .collect();
+        lines.extend((change..change + removed).map(|number| line(Some(number), None)));
+        lines.extend((change..change + added).map(|number| line(None, Some(number))));
+        lines.extend((0..HUNK_CONTEXT_LINES).map(|offset| {
+            line(
+                Some(change + removed + offset),
+                Some(change + added + offset),
+            )
+        }));
+        let (side, last) = if added > 0 {
+            (HunkSide::Modified, change + added - 1)
+        } else {
+            (HunkSide::Original, change + removed - 1)
+        };
+        Hunk {
+            patch: Vec::new(),
+            side,
+            line: last,
+            added,
+            removed,
+            lines,
+        }
+    }
+
+    fn viewport_with_hunks(hunks: Vec<Hunk>) -> DiffViewport {
+        DiffViewport {
+            top: px(100.),
+            row_height: px(20.),
+            hunks: hunks.into(),
+            first_hunk: None,
+        }
+    }
+
+    fn viewport_with_hunk(hunk: &Hunk, rows_above_hunk: f32) -> DiffViewport {
+        let mut viewport = viewport_with_hunks(vec![hunk.clone()]);
+        viewport.see_hunk(0, px(100.) + px(20.) * (rows_above_hunk + 1.) + px(13.));
+        viewport
     }
 
     #[test]
     fn keeps_the_line_shown_at_the_top_above_the_first_hunk() {
-        assert_eq!(
-            line_of(viewport_with_hunk(45, 10.).first_line(None)),
-            Some(35)
-        );
-        assert_eq!(
-            line_of(viewport_with_hunk(45, 0.).first_line(None)),
-            Some(45)
-        );
-        assert_eq!(
-            line_of(viewport_with_hunk(45, 10.5).first_line(None)),
-            Some(34)
-        );
-        assert_eq!(
-            line_of(viewport_with_hunk(45, 10.25).first_line(None)),
-            Some(35)
-        );
+        let hunk = hunk_at(40, 1, 1);
+        let first_line = |rows_above_hunk| {
+            viewport_with_hunk(&hunk, rows_above_hunk).first_line(DiffLayout::Split)
+        };
+
+        assert_eq!(first_line(10.), Some((HunkSide::Modified, 33)));
+        assert_eq!(first_line(0.), Some((HunkSide::Modified, 43)));
+        assert_eq!(first_line(10.5), Some((HunkSide::Modified, 32)));
+        assert_eq!(first_line(10.25), Some((HunkSide::Modified, 33)));
     }
 
     #[test]
     fn stays_on_the_hunk_when_it_starts_above_the_viewport() {
+        let hunk = hunk_at(40, 1, 1);
+
         assert_eq!(
-            line_of(viewport_with_hunk(45, -2.).first_line(None)),
-            Some(45)
+            viewport_with_hunk(&hunk, -2.).first_line(DiffLayout::Split),
+            Some((HunkSide::Modified, 43))
         );
     }
 
     #[test]
     fn stays_at_the_top_of_the_file_when_it_was_shown() {
-        assert_eq!(line_of(viewport_with_hunk(5, 10.).first_line(None)), None);
+        let hunk = hunk_at(2, 1, 1);
+
+        assert_eq!(
+            viewport_with_hunk(&hunk, 10.).first_line(DiffLayout::Split),
+            None
+        );
     }
 
     #[test]
-    fn reaches_only_the_context_of_the_hunk_in_the_hunks_layout() {
+    fn counts_removed_rows_above_added_ones_in_one_column() {
+        let hunk = hunk_at(40, 5, 2);
+
         assert_eq!(
-            line_of(viewport_with_hunk(45, 10.).first_line(Some(HUNK_CONTEXT_LINES))),
-            Some(42)
+            line_above_hunk(&hunk, 9, DiffLayout::Inline),
+            Some((HunkSide::Modified, 40))
         );
+        assert_eq!(
+            line_above_hunk(&hunk, 4, DiffLayout::Inline),
+            Some((HunkSide::Original, 45))
+        );
+        assert_eq!(
+            line_above_hunk(&hunk, 12, DiffLayout::Inline),
+            Some((HunkSide::Modified, 37))
+        );
+        assert_eq!(
+            line_above_hunk(&hunk, 4, DiffLayout::Split),
+            Some((HunkSide::Modified, 40))
+        );
+    }
+
+    #[test]
+    fn pairs_removed_and_added_lines_in_the_split_layout() {
+        let rows = hunk_rows(&hunk_at(10, 3, 1), true);
+
+        assert_eq!(
+            rows[3..6],
+            [
+                line(Some(13), Some(13)),
+                line(Some(14), None),
+                line(Some(15), None)
+            ]
+        );
+        assert_eq!(rows[6], line(Some(16), Some(14)));
+    }
+
+    #[test]
+    fn keeps_the_start_of_a_large_hunk_in_the_hunks_layout() {
+        let hunk = hunk_at(57, 30, 30);
+
+        assert_eq!(
+            line_above_hunk(&hunk, 62, DiffLayout::Hunks),
+            Some((HunkSide::Modified, 57))
+        );
+        assert_eq!(
+            line_above_hunk(&hunk, 70, DiffLayout::Hunks),
+            Some((HunkSide::Modified, 57))
+        );
+        assert_eq!(
+            line_above_hunk(&hunk, 20, DiffLayout::Hunks),
+            Some((HunkSide::Modified, 69))
+        );
+        assert_eq!(
+            line_above_hunk(&hunk, 40, DiffLayout::Hunks),
+            Some((HunkSide::Original, 79))
+        );
+    }
+
+    #[test]
+    fn moves_to_the_next_hunk_when_the_kept_line_is_folded() {
+        let hunks = [hunk_at(57, 30, 30), hunk_at(147, 1, 1)];
+
+        assert_eq!(shown_line(HunkSide::Modified, 17, &hunks), Some(57));
+        assert_eq!(shown_line(HunkSide::Modified, 70, &hunks), Some(70));
+        assert_eq!(shown_line(HunkSide::Modified, 100, &hunks), Some(147));
+        assert_eq!(shown_line(HunkSide::Modified, 200, &hunks), Some(153));
+        assert_eq!(shown_line(HunkSide::Modified, 17, &[]), None);
     }
 
     #[test]
     fn follows_the_highest_hunk_on_screen() {
-        let mut viewport = viewport_with_hunk(75, 20.);
-        viewport.see_hunk(
-            DiffLinePosition::new("long.txt", DiffSide::Modified, 45),
-            px(100.) + px(20.) * 11. + px(13.),
-        );
-        viewport.see_hunk(
-            DiffLinePosition::new("long.txt", DiffSide::Modified, 105),
-            px(600.),
-        );
+        let mut viewport = viewport_with_hunks(vec![
+            hunk_at(72, 1, 1),
+            hunk_at(42, 1, 1),
+            hunk_at(102, 1, 1),
+        ]);
+        viewport.see_hunk(0, px(100.) + px(20.) * 21. + px(13.));
+        viewport.see_hunk(1, px(100.) + px(20.) * 11. + px(13.));
+        viewport.see_hunk(2, px(600.));
 
-        assert_eq!(line_of(viewport.first_line(None)), Some(35));
+        assert_eq!(
+            viewport.first_line(DiffLayout::Split),
+            Some((HunkSide::Modified, 35))
+        );
     }
 
     #[test]
     fn keeps_nothing_without_a_hunk_or_a_measured_row() {
-        assert!(DiffViewport::default().first_line(None).is_none());
-        let mut viewport = viewport_with_hunk(45, 10.);
+        assert!(
+            DiffViewport::default()
+                .first_line(DiffLayout::Split)
+                .is_none()
+        );
+        let mut viewport = viewport_with_hunk(&hunk_at(40, 1, 1), 10.);
         viewport.row_height = px(0.);
-        assert!(viewport.first_line(None).is_none());
+        assert!(viewport.first_line(DiffLayout::Split).is_none());
     }
 }
