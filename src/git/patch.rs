@@ -3,6 +3,7 @@ use super::model::{ChangeKind, FileChange};
 use super::repository::Repository;
 
 const HUNK_PREFIX: &[u8] = b"@@ ";
+const FILE_HEADER_PREFIX: &[u8] = b"diff --git ";
 const HUNK_CONTEXT_LINES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +50,13 @@ impl Repository {
 
 pub fn split_hunks(patch: &[u8]) -> Vec<Hunk> {
     let lines: Vec<&[u8]> = patch.split(|byte| *byte == b'\n').collect();
+    let file_headers = lines
+        .iter()
+        .filter(|line| line.starts_with(FILE_HEADER_PREFIX))
+        .count();
+    if file_headers > 1 {
+        return Vec::new();
+    }
     let Some(first_hunk) = lines.iter().position(|line| line.starts_with(HUNK_PREFIX)) else {
         return Vec::new();
     };
@@ -164,6 +172,43 @@ mod tests {
     fn ignores_patches_without_hunks() {
         assert!(split_hunks(b"").is_empty());
         assert!(split_hunks(b"diff --git a/a b/a\nBinary files a/a and b/a differ\n").is_empty());
+    }
+
+    #[test]
+    fn offers_no_hunks_when_the_patch_covers_the_file_twice() {
+        let patch = "diff --git a/link b/link\ndeleted file mode 120000\nindex 4cbb553..0000000\n--- a/link\n+++ /dev/null\n@@ -1 +0,0 @@\n-target.txt\n\\ No newline at end of file\ndiff --git a/link b/link\nnew file mode 100644\nindex 0000000..f384549\n--- /dev/null\n+++ b/link\n@@ -0,0 +1,2 @@\n+one\n+two\n";
+
+        assert!(split_hunks(patch.as_bytes()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offers_no_hunks_for_a_link_replaced_by_a_file() {
+        let test = TestRepository::new();
+        let link = test.repository.root().join("link");
+        test.write("target.txt", "target\n");
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        test.git(&["add", "--all"]);
+        test.git(&["commit", "--quiet", "--message", "First"]);
+        std::fs::remove_file(&link).unwrap();
+        test.write("link", "one\ntwo\nthree\nfour\n");
+        let unstaged = test.repository.status().unwrap().status.unstaged[0].clone();
+        assert_eq!(unstaged.kind, ChangeKind::TypeChanged);
+
+        assert!(
+            test.repository
+                .working_hunks(&unstaged, false)
+                .unwrap()
+                .is_empty()
+        );
+        test.repository.stage(&["link".to_string()]).unwrap();
+        let staged = test.repository.status().unwrap().status.staged[0].clone();
+        assert!(
+            test.repository
+                .working_hunks(&staged, true)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
