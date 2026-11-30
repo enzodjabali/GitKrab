@@ -1,4 +1,4 @@
-use crate::git::{Branch, Head, RemoteBranch};
+use crate::git::{Branch, Head, RemoteBranch, Tag};
 use crate::history::Snapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +25,12 @@ pub enum MenuAction {
     DeleteBranchAndRemote(Branch, RemoteBranch),
     CreateTag(String),
     CreateAnnotatedTag(String),
+    PushTag { remote: String, tag: String },
+    DeleteTag(String),
+    DeleteRemoteTag { remote: String, tag: String },
+    HideAllTags,
+    ShowAllTags,
+    AnnotateTag(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +167,63 @@ pub fn remote_branch_sections(snapshot: &Snapshot, branch: &RemoteBranch) -> Vec
         )],
         copy_names("Copy branch name to clipboard", &name, commit),
         tag_creation(commit),
+    ]
+}
+
+pub fn tag_sections(snapshot: &Snapshot, tag: &Tag) -> Vec<MenuSection> {
+    let name = &tag.name;
+    let commit = &tag.target;
+    let remotes: Vec<&str> = snapshot
+        .remotes
+        .iter()
+        .map(|remote| remote.name.as_str())
+        .collect();
+    let pushes = remotes
+        .iter()
+        .map(|remote| {
+            entry(
+                format!("Push {name} to {remote}"),
+                MenuAction::PushTag {
+                    remote: remote.to_string(),
+                    tag: name.clone(),
+                },
+            )
+        })
+        .collect();
+    let mut deletions = vec![entry(
+        format!("Delete {name} locally"),
+        MenuAction::DeleteTag(name.clone()),
+    )];
+    deletions.extend(remotes.iter().map(|remote| {
+        entry(
+            format!("Delete {name} from {remote}"),
+            MenuAction::DeleteRemoteTag {
+                remote: remote.to_string(),
+                tag: name.clone(),
+            },
+        )
+    }));
+    let annotation = (!tag.annotated).then(|| {
+        entry(
+            format!("Annotate {name}"),
+            MenuAction::AnnotateTag(name.clone()),
+        )
+    });
+    vec![
+        pushes,
+        integration(snapshot, name, &tag.reference(), commit),
+        vec![checkout_commit(commit)],
+        commit_actions(snapshot, commit),
+        deletions,
+        vec![entry(
+            "Copy tag name to clipboard",
+            MenuAction::Copy(name.clone()),
+        )],
+        vec![
+            entry("Hide all tags", MenuAction::HideAllTags),
+            entry("Show all tags", MenuAction::ShowAllTags),
+        ],
+        annotation.into_iter().collect(),
     ]
 }
 
@@ -542,6 +605,87 @@ mod tests {
                 vec!["Fast-forward fresh to main", "Merge main into fresh"],
                 vec!["Checkout main", "Checkout this commit"],
                 vec!["Create branch here"],
+            ]
+        );
+    }
+
+    fn tag(snapshot: &Snapshot, name: &str) -> Tag {
+        snapshot
+            .references
+            .tags
+            .iter()
+            .find(|tag| tag.name == name)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn a_lightweight_tag_ahead_of_the_current_branch_offers_the_full_menu() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "dev"]);
+        test.git(&["switch", "--quiet", "--create", "release"]);
+        test.commit_file("a.txt", "b\n", "Release");
+        test.repository.create_tag("1.7.0", "HEAD", "").unwrap();
+        test.git(&["switch", "--quiet", "dev"]);
+        let snapshot = snapshot(&test);
+
+        let sections = tag_sections(&snapshot, &tag(&snapshot, "1.7.0"));
+
+        assert_eq!(
+            labels(&sections),
+            vec![
+                vec!["Push 1.7.0 to origin"],
+                vec![
+                    "Fast-forward dev to 1.7.0",
+                    "Merge 1.7.0 into dev",
+                    "Rebase dev onto 1.7.0",
+                ],
+                vec!["Checkout this commit"],
+                vec![
+                    "Create branch here",
+                    "Cherrypick commit",
+                    "Reset dev to this commit",
+                    "Revert commit",
+                ],
+                vec!["Delete 1.7.0 locally", "Delete 1.7.0 from origin"],
+                vec!["Copy tag name to clipboard"],
+                vec!["Hide all tags", "Show all tags"],
+                vec!["Annotate 1.7.0"],
+            ]
+        );
+        assert_eq!(
+            sections[1][0].action,
+            MenuAction::FastForward("refs/tags/1.7.0".to_string())
+        );
+    }
+
+    #[test]
+    fn an_annotated_tag_without_remotes_can_only_be_deleted_locally() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_tag("1.6.0", "HEAD", "Release 1.6.0")
+            .unwrap();
+        test.commit_file("a.txt", "b\n", "Second");
+        let snapshot = snapshot(&test);
+
+        let sections = tag_sections(&snapshot, &tag(&snapshot, "1.6.0"));
+
+        assert_eq!(
+            labels(&sections),
+            vec![
+                vec!["Merge 1.6.0 into main", "Rebase main onto 1.6.0"],
+                vec!["Checkout this commit"],
+                vec![
+                    "Create branch here",
+                    "Cherrypick commit",
+                    "Reset main to this commit",
+                    "Revert commit",
+                ],
+                vec!["Delete 1.6.0 locally"],
+                vec!["Copy tag name to clipboard"],
+                vec!["Hide all tags", "Show all tags"],
             ]
         );
     }

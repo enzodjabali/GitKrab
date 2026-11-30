@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
-use crate::git::{Commit, FileChange, Repository, Stash};
+use crate::git::{Commit, FileChange, Repository, Stash, Tag};
 use crate::history::{HistoryRow, RefFilter, Snapshot};
 use crate::undo::UndoableAction;
 
@@ -175,6 +175,23 @@ impl RepositoryStore {
     pub fn toggle_solo_reference(&mut self, reference: &str, cx: &mut Context<Self>) {
         self.ref_filter.toggle_solo(reference);
         self.refresh(cx);
+    }
+
+    pub fn hide_all_tags(&mut self, cx: &mut Context<Self>) {
+        let tags = self.tag_references();
+        self.ref_filter.hide_all(&tags);
+        self.refresh(cx);
+    }
+
+    pub fn show_all_tags(&mut self, cx: &mut Context<Self>) {
+        let tags = self.tag_references();
+        self.ref_filter.show_all(&tags);
+        self.refresh(cx);
+    }
+
+    fn tag_references(&self) -> Vec<String> {
+        let tags = &self.snapshot.references.tags;
+        tags.iter().map(Tag::reference).collect()
     }
 
     pub fn show_every_reference(&mut self, cx: &mut Context<Self>) {

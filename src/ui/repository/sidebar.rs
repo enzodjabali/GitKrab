@@ -360,7 +360,7 @@ impl Sidebar {
                         remote_branch_menu(menu, &store, branch, window, cx)
                     }
                     SidebarReference::Stash(stash) => stash_menu(menu, &store, stash),
-                    SidebarReference::Tag(tag) => tag_menu(menu, &store, tag, cx),
+                    SidebarReference::Tag(tag) => tag_menu(menu, &store, tag, window, cx),
                     SidebarReference::Submodule(submodule) => {
                         submodule_menu(menu, &store, submodule, cx)
                     }

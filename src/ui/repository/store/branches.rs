@@ -211,6 +211,12 @@ impl RepositoryStore {
         });
     }
 
+    pub fn annotate_tag(&mut self, name: String, message: String, cx: &mut Context<Self>) {
+        self.enqueue("Annotating the tag", cx, move |repository| {
+            repository.annotate_tag(&name, &message)
+        });
+    }
+
     pub fn delete_tag(&mut self, name: String, cx: &mut Context<Self>) {
         self.enqueue_recorded("Deleting the tag", cx, move |repository| {
             let object = repository.tag_object(&name)?;

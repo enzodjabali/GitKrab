@@ -85,6 +85,22 @@ impl RefFilter {
         self.solo.clear();
     }
 
+    pub fn hide_all(&mut self, references: &[String]) {
+        for reference in references {
+            self.solo.remove(reference);
+            self.hidden.insert(reference.clone());
+        }
+    }
+
+    pub fn show_all(&mut self, references: &[String]) {
+        for reference in references {
+            self.hidden.remove(reference);
+            if !self.solo.is_empty() {
+                self.solo.insert(reference.clone());
+            }
+        }
+    }
+
     fn visible_references(&self, references: &References) -> References {
         References {
             branches: references
@@ -768,6 +784,38 @@ mod tests {
         filter.toggle_hidden("refs/tags/1.0.0");
         filter.clear();
         assert!(filter.shows("refs/tags/1.0.0"));
+    }
+
+    #[test]
+    fn hides_and_shows_a_set_of_references_at_once_even_while_soloing() {
+        let tags = vec!["refs/tags/1.0.0".to_string(), "refs/tags/2.0.0".to_string()];
+        let mut filter = RefFilter::default();
+
+        filter.hide_all(&tags);
+        assert!(!filter.shows("refs/tags/1.0.0"));
+        assert!(!filter.shows("refs/tags/2.0.0"));
+        assert!(filter.shows("refs/heads/main"));
+
+        filter.show_all(&tags);
+        assert!(!filter.is_active());
+
+        filter.toggle_solo("refs/heads/main");
+        filter.toggle_solo("refs/tags/1.0.0");
+        filter.hide_all(&tags);
+        assert!(!filter.shows("refs/tags/1.0.0"));
+        assert!(filter.shows("refs/heads/main"));
+
+        filter.show_all(&tags);
+        assert!(filter.shows("refs/tags/1.0.0"));
+        assert!(filter.shows("refs/tags/2.0.0"));
+        assert!(filter.shows("refs/heads/main"));
+        assert!(!filter.shows("refs/heads/topic"));
+
+        filter.toggle_solo("refs/heads/main");
+        filter.hide_all(&tags);
+        assert!(filter.solo.is_empty());
+        assert!(!filter.shows("refs/tags/1.0.0"));
+        assert!(filter.shows("refs/heads/main"));
     }
 
     #[test]
