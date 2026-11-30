@@ -10,12 +10,14 @@ use crate::ui::avatar::paint_identicon;
 pub const ROW_HEIGHT: f32 = 28.;
 pub const LANE_WIDTH: f32 = 22.;
 pub const GRAPH_PADDING: f32 = 6.;
+pub const BAND_INSET: f32 = 3.;
 const NODE_DIAMETER: f32 = 22.;
-const MERGE_DIAMETER: f32 = 10.;
+const MERGE_DIAMETER: f32 = 12.;
 const RING_WIDTH: f32 = 2.;
 const LINE_WIDTH: f32 = 2.;
 const CORNER_RADIUS: f32 = 8.;
 const TINT_AMOUNT: f32 = 0.1;
+const SELECTED_TINT_AMOUNT: f32 = 0.5;
 const MAX_VISIBLE_LANES: usize = 12;
 const MIN_VISIBLE_LANES: usize = 4;
 
@@ -94,18 +96,19 @@ impl RowPainter {
 
     fn paint_band(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let node = self.node_position(bounds);
-        let color = if self.selected {
-            self.palette.selection
+        let amount = if self.selected {
+            SELECTED_TINT_AMOUNT
         } else {
-            mix(
-                self.palette.canvas,
-                self.palette.lane(self.graph.lane),
-                TINT_AMOUNT,
-            )
+            TINT_AMOUNT
         };
+        let color = mix(
+            self.palette.canvas,
+            self.palette.lane(self.graph.lane),
+            amount,
+        );
         let band = Bounds::from_corners(
-            point(node.x, bounds.top()),
-            point(bounds.right(), bounds.bottom()),
+            point(node.x, bounds.top() + px(BAND_INSET)),
+            point(bounds.right(), bounds.bottom() - px(BAND_INSET)),
         );
         window.paint_quad(fill(band, color));
     }

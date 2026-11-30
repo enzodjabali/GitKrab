@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+
+const MAINLINE_LANE: usize = 0;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GraphRow {
     pub lane: usize,
@@ -22,68 +26,136 @@ pub struct GraphNode<'a> {
     pub parents: &'a [String],
 }
 
-pub fn layout(nodes: &[GraphNode]) -> Vec<GraphRow> {
-    let mut lanes: Vec<Option<&str>> = Vec::new();
-    let mut rows = Vec::with_capacity(nodes.len());
+pub fn layout(nodes: &[GraphNode], head: Option<&str>) -> Vec<GraphRow> {
+    let mut lanes = Lanes {
+        slots: Vec::new(),
+        mainline: head.and_then(|head| mainline_tip(nodes, head)),
+    };
+    nodes.iter().map(|node| lanes.place(node)).collect()
+}
 
-    for node in nodes {
-        let incoming: Vec<usize> = lanes
-            .iter()
-            .enumerate()
-            .filter(|(_, expected)| **expected == Some(node.id))
-            .map(|(lane, _)| lane)
-            .collect();
-        let lane = match incoming.first() {
-            Some(lane) => *lane,
-            None => free_lane(&mut lanes),
-        };
-        for incoming_lane in &incoming {
-            lanes[*incoming_lane] = None;
+fn mainline_tip<'a>(nodes: &[GraphNode<'a>], head: &str) -> Option<&'a str> {
+    let mut reaching_head = HashSet::new();
+    let mut tip = None;
+    for node in nodes.iter().rev() {
+        let reaches = node.id == head
+            || node
+                .parents
+                .first()
+                .is_some_and(|parent| reaching_head.contains(parent.as_str()));
+        if reaches {
+            reaching_head.insert(node.id);
+            tip = Some(node.id);
         }
-        let passing: Vec<usize> = lanes
+    }
+    tip
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Claim<'a> {
+    id: &'a str,
+    opened_by_merge: bool,
+}
+
+struct Lanes<'a> {
+    slots: Vec<Option<Claim<'a>>>,
+    mainline: Option<&'a str>,
+}
+
+impl<'a> Lanes<'a> {
+    fn place(&mut self, node: &GraphNode<'a>) -> GraphRow {
+        let on_mainline = self.mainline == Some(node.id);
+        let incoming = self.lanes_waiting_for(node.id);
+        let lane = if on_mainline {
+            MAINLINE_LANE
+        } else {
+            self.settled_lane(node.id)
+                .unwrap_or_else(|| self.free_lane())
+        };
+        for waiting in &incoming {
+            self.slots[*waiting] = None;
+        }
+        if self.slots.len() <= lane {
+            self.slots.resize(lane + 1, None);
+        }
+        let passing: Vec<usize> = self
+            .slots
             .iter()
             .enumerate()
-            .filter(|(_, expected)| expected.is_some())
+            .filter(|(_, slot)| slot.is_some())
             .map(|(lane, _)| lane)
             .collect();
+        if on_mainline {
+            self.mainline = node.parents.first().map(String::as_str);
+        }
 
         let mut outgoing = Vec::with_capacity(node.parents.len());
         for (position, parent) in node.parents.iter().enumerate() {
-            let expected = Some(parent.as_str());
             let target = if position == 0 {
                 lane
             } else {
-                lanes
-                    .iter()
-                    .position(|lane| *lane == expected)
-                    .unwrap_or_else(|| free_lane(&mut lanes))
+                self.settled_lane(parent)
+                    .unwrap_or_else(|| self.free_lane())
             };
-            lanes[target] = expected;
+            if !self.waits(target, parent) {
+                self.slots[target] = Some(Claim {
+                    id: parent,
+                    opened_by_merge: position > 0,
+                });
+            }
             if !outgoing.contains(&target) {
                 outgoing.push(target);
             }
         }
 
-        while lanes.last() == Some(&None) {
-            lanes.pop();
+        while self.slots.last() == Some(&None) {
+            self.slots.pop();
         }
-        rows.push(GraphRow {
+        GraphRow {
             lane,
             passing,
             incoming,
             outgoing,
-        });
-    }
-    rows
-}
-
-fn free_lane(lanes: &mut Vec<Option<&str>>) -> usize {
-    match lanes.iter().position(Option::is_none) {
-        Some(lane) => lane,
-        None => {
-            lanes.push(None);
-            lanes.len() - 1
         }
+    }
+
+    fn waits(&self, lane: usize, id: &str) -> bool {
+        matches!(self.slots.get(lane), Some(Some(claim)) if claim.id == id)
+    }
+
+    fn lanes_waiting_for(&self, id: &str) -> Vec<usize> {
+        (0..self.slots.len())
+            .filter(|lane| self.waits(*lane, id))
+            .collect()
+    }
+
+    fn settled_lane(&self, id: &str) -> Option<usize> {
+        if self.mainline == Some(id) {
+            return Some(MAINLINE_LANE);
+        }
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(lane, slot)| {
+                slot.filter(|claim| claim.id == id)
+                    .map(|claim| (!claim.opened_by_merge, lane))
+            })
+            .min()
+            .map(|(_, lane)| lane)
+    }
+
+    fn free_lane(&mut self) -> usize {
+        let first = usize::from(self.mainline.is_some());
+        let lane = self
+            .slots
+            .iter()
+            .skip(first)
+            .position(Option::is_none)
+            .map_or(self.slots.len().max(first), |offset| first + offset);
+        if self.slots.len() <= lane {
+            self.slots.resize(lane + 1, None);
+        }
+        lane
     }
 }
 
@@ -91,7 +163,7 @@ fn free_lane(lanes: &mut Vec<Option<&str>>) -> usize {
 mod tests {
     use super::*;
 
-    fn rows(history: &[(&str, &[&str])]) -> Vec<GraphRow> {
+    fn rows_from(history: &[(&str, &[&str])], head: Option<&str>) -> Vec<GraphRow> {
         let parents: Vec<Vec<String>> = history
             .iter()
             .map(|(_, parents)| parents.iter().map(|parent| parent.to_string()).collect())
@@ -101,7 +173,15 @@ mod tests {
             .zip(&parents)
             .map(|((id, _), parents)| GraphNode { id, parents })
             .collect();
-        layout(&nodes)
+        layout(&nodes, head)
+    }
+
+    fn rows(history: &[(&str, &[&str])]) -> Vec<GraphRow> {
+        rows_from(history, None)
+    }
+
+    fn lanes(rows: &[GraphRow]) -> Vec<usize> {
+        rows.iter().map(|row| row.lane).collect()
     }
 
     #[test]
@@ -150,6 +230,201 @@ mod tests {
     }
 
     #[test]
+    fn draws_a_merged_branch_from_its_merge_down_to_where_it_forked() {
+        let rows = rows_from(
+            &[
+                ("merge", &["main2", "feature2"]),
+                ("feature2", &["feature1"]),
+                ("main2", &["main1"]),
+                ("feature1", &["main1"]),
+                ("main1", &[]),
+            ],
+            Some("merge"),
+        );
+
+        assert_eq!(lanes(&rows), vec![0, 1, 0, 1, 0]);
+        assert_eq!(rows[0].outgoing, vec![0, 1]);
+        assert_eq!(rows[2].passing, vec![1]);
+        assert_eq!(rows[3].passing, vec![0]);
+        assert_eq!(rows[4].incoming, vec![0, 1]);
+    }
+
+    #[test]
+    fn keeps_each_stacked_branch_in_the_lane_its_merge_opened() {
+        let rows = rows_from(
+            &[
+                ("merge3", &["merge2", "fix3"]),
+                ("merge2", &["merge1", "fix2"]),
+                ("merge1", &["base", "fix1"]),
+                ("fix3", &["fix2"]),
+                ("fix2", &["fix1"]),
+                ("fix1", &["base"]),
+                ("base", &[]),
+            ],
+            Some("merge3"),
+        );
+
+        assert_eq!(lanes(&rows), vec![0, 0, 0, 1, 2, 3, 0]);
+        assert_eq!(rows[0].outgoing, vec![0, 1]);
+        assert_eq!(rows[1].outgoing, vec![0, 2]);
+        assert_eq!(rows[2].outgoing, vec![0, 3]);
+        assert_eq!(rows[3].outgoing, vec![1]);
+        assert_eq!(rows[4].incoming, vec![1, 2]);
+        assert_eq!(rows[5].incoming, vec![2, 3]);
+        assert_eq!(rows[6].incoming, vec![0, 3]);
+        assert!(rows.iter().all(|row| row.widest_lane() <= 3));
+    }
+
+    #[test]
+    fn keeps_a_branch_merged_several_times_in_one_lane() {
+        let rows = rows_from(
+            &[
+                ("merge2", &["main", "feature3"]),
+                ("feature3", &["feature2"]),
+                ("main", &["merge1"]),
+                ("feature2", &["feature1"]),
+                ("merge1", &["base", "feature1"]),
+                ("feature1", &["base"]),
+                ("base", &[]),
+            ],
+            Some("merge2"),
+        );
+
+        assert_eq!(lanes(&rows), vec![0, 1, 0, 1, 0, 1, 0]);
+        assert_eq!(rows[4].outgoing, vec![0, 1]);
+        assert_eq!(rows[4].passing, vec![1]);
+        assert_eq!(rows[6].incoming, vec![0, 1]);
+    }
+
+    #[test]
+    fn keeps_the_current_branch_in_the_first_lane_beside_a_newer_branch_never_merged() {
+        let rows = rows_from(
+            &[
+                ("topic2", &["topic1"]),
+                ("main2", &["main1"]),
+                ("topic1", &["main1"]),
+                ("main1", &[]),
+            ],
+            Some("main2"),
+        );
+
+        assert_eq!(lanes(&rows), vec![1, 0, 1, 0]);
+        assert_eq!(rows[0].passing, Vec::<usize>::new());
+        assert_eq!(rows[1].incoming, Vec::<usize>::new());
+        assert_eq!(rows[1].passing, vec![1]);
+        assert_eq!(rows[3].incoming, vec![0, 1]);
+    }
+
+    #[test]
+    fn keeps_a_long_lived_branch_in_its_own_lane_next_to_the_main_line() {
+        let rows = rows_from(
+            &[
+                ("develop4", &["develop3"]),
+                ("main2", &["main1", "develop3"]),
+                ("develop3", &["develop2"]),
+                ("develop2", &["develop1", "main1"]),
+                ("main1", &["base", "develop1"]),
+                ("develop1", &["base"]),
+                ("base", &[]),
+            ],
+            Some("main2"),
+        );
+
+        assert_eq!(lanes(&rows), vec![1, 0, 1, 1, 0, 1, 0]);
+        assert_eq!(rows[1].outgoing, vec![0, 1]);
+        assert_eq!(rows[3].outgoing, vec![1, 0]);
+        assert_eq!(rows[4].outgoing, vec![0, 1]);
+        assert!(rows.iter().all(|row| row.widest_lane() <= 1));
+    }
+
+    #[test]
+    fn moves_the_current_branch_into_the_first_lane_where_another_branch_claimed_its_parent() {
+        let rows = rows_from(
+            &[("topic", &["main1"]), ("main2", &["main1"]), ("main1", &[])],
+            Some("main2"),
+        );
+
+        assert_eq!(lanes(&rows), vec![1, 0, 0]);
+        assert_eq!(rows[1].outgoing, vec![0]);
+        assert_eq!(rows[2].incoming, vec![0, 1]);
+    }
+
+    #[test]
+    fn follows_the_current_branch_up_to_its_newer_upstream_in_the_first_lane() {
+        let rows = rows_from(
+            &[
+                ("upstream2", &["upstream1"]),
+                ("upstream1", &["local"]),
+                ("topic", &["base"]),
+                ("local", &["base"]),
+                ("base", &[]),
+            ],
+            Some("local"),
+        );
+
+        assert_eq!(lanes(&rows), vec![0, 0, 1, 0, 0]);
+        assert_eq!(rows[3].incoming, vec![0]);
+        assert_eq!(rows[4].incoming, vec![0, 1]);
+    }
+
+    #[test]
+    fn merges_the_current_branch_through_the_first_lane_from_a_newer_merge() {
+        let rows = rows_from(
+            &[
+                ("main", &["merge"]),
+                ("merge", &["base", "feature2"]),
+                ("feature2", &["feature1"]),
+                ("feature1", &["base"]),
+                ("base", &[]),
+            ],
+            Some("feature2"),
+        );
+
+        assert_eq!(lanes(&rows), vec![1, 1, 0, 0, 0]);
+        assert_eq!(rows[1].outgoing, vec![1, 0]);
+        assert_eq!(rows[2].incoming, vec![0]);
+        assert_eq!(rows[4].incoming, vec![0, 1]);
+        assert!(rows.iter().all(|row| row.widest_lane() <= 1));
+    }
+
+    #[test]
+    fn opens_a_lane_for_each_extra_parent_of_an_octopus_merge() {
+        let rows = rows_from(
+            &[
+                ("octopus", &["main1", "first", "second"]),
+                ("second", &["base"]),
+                ("first", &["base"]),
+                ("main1", &["base"]),
+                ("base", &[]),
+            ],
+            Some("octopus"),
+        );
+
+        assert_eq!(rows[0].outgoing, vec![0, 1, 2]);
+        assert_eq!(lanes(&rows), vec![0, 2, 1, 0, 0]);
+        assert_eq!(rows[4].incoming, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn starts_unrelated_histories_in_free_lanes() {
+        let rows = rows_from(
+            &[
+                ("main2", &["main1"]),
+                ("pages2", &["pages1"]),
+                ("main1", &[]),
+                ("pages1", &[]),
+                ("orphan", &[]),
+            ],
+            Some("main2"),
+        );
+
+        assert_eq!(lanes(&rows), vec![0, 1, 0, 1, 0]);
+        assert_eq!(rows[3].passing, Vec::<usize>::new());
+        assert_eq!(rows[3].outgoing, Vec::<usize>::new());
+        assert_eq!(rows[4].incoming, Vec::<usize>::new());
+    }
+
+    #[test]
     fn reuses_lanes_that_were_released() {
         let rows = rows(&[
             ("tip1", &["base"]),
@@ -184,10 +459,20 @@ mod tests {
 
     #[test]
     fn continues_lanes_for_commits_that_are_not_loaded() {
-        let rows = rows(&[("tip", &["missing"]), ("other", &["also-missing"])]);
+        let rows = rows_from(
+            &[("tip", &["missing"]), ("other", &["also-missing"])],
+            Some("tip"),
+        );
 
         assert_eq!(rows[1].lane, 1);
         assert_eq!(rows[1].passing, vec![0]);
         assert_eq!(rows[1].outgoing, vec![1]);
+    }
+
+    #[test]
+    fn ignores_a_current_commit_that_is_not_loaded() {
+        let rows = rows_from(&[("tip", &["base"]), ("base", &[])], Some("absent"));
+
+        assert_eq!(lanes(&rows), vec![0, 0]);
     }
 }
