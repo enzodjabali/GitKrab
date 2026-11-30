@@ -200,9 +200,7 @@ impl Repository {
 
     pub fn discard_all(&self) -> GitResult<Option<String>> {
         if !self.has_commits() {
-            self.git()
-                .args(["rm", "--cached", "--quiet", "-r", "--ignore-unmatch", "."])
-                .run()?;
+            self.unstage_all()?;
             self.git()
                 .args(["clean", "--force", "-d", "--quiet"])
                 .run()?;
@@ -1039,6 +1037,22 @@ mod tests {
         assert!(!test.repository.root().join("draft.txt").exists());
         test.write("again.txt", "again\n");
         assert_eq!(test.repository.discard_all().unwrap(), None);
+    }
+
+    #[test]
+    fn discards_everything_without_commits_after_staged_files_changed() {
+        let test = TestRepository::new();
+        test.write("notes/plan.txt", "staged\n");
+        test.git(&["add", "notes/plan.txt"]);
+        test.write("notes/plan.txt", "edited after staging\n");
+        test.write("draft.txt", "draft\n");
+
+        assert_eq!(test.repository.discard_all().unwrap(), None);
+
+        assert!(test.git(&["status", "--porcelain"]).is_empty());
+        assert!(test.git(&["ls-files"]).is_empty());
+        assert!(!test.repository.root().join("notes").exists());
+        assert!(!test.repository.root().join("draft.txt").exists());
     }
 
     #[test]
