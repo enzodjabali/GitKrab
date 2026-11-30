@@ -54,7 +54,7 @@ impl RepositoryStore {
     pub fn commit(
         &mut self,
         message: String,
-        amend: bool,
+        amended: Option<String>,
         stage_everything: bool,
         cx: &mut Context<Self>,
     ) {
@@ -68,7 +68,7 @@ impl RepositoryStore {
                     if stage_everything && !repository.has_staged_changes()? {
                         repository.stage_all()?;
                     }
-                    repository.commit(&message, amend)?;
+                    repository.commit(&message, amended.as_deref())?;
                     if concludes_operation {
                         return Ok(Effect::HistoryChanged);
                     }

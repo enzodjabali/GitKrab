@@ -256,10 +256,10 @@ impl ChangesPanel {
         } else {
             format!("{summary}\n\n{description}")
         };
-        let amend = self.amending();
-        let stage_everything = !amend && self.staged_count(cx) == 0;
+        let amended = self.amended_head.clone();
+        let stage_everything = amended.is_none() && self.staged_count(cx) == 0;
         self.store.update(cx, |store, cx| {
-            store.commit(message, amend, stage_everything, cx)
+            store.commit(message, amended, stage_everything, cx)
         });
     }
 
