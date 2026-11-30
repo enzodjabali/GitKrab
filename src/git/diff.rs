@@ -6,6 +6,18 @@ use super::status::sort_changes;
 
 const NULL_DEVICE: &str = "/dev/null";
 const STASH_UNTRACKED_PARENT: usize = 2;
+const PATCH_SETTINGS: [&str; 4] = [
+    "-c",
+    "diff.autoRefreshIndex=false",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+];
+const PATCH_OPTIONS: [&str; 4] = [
+    "--no-color",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
 
 impl Repository {
     pub fn empty_tree(&self) -> GitResult<String> {
@@ -92,20 +104,15 @@ impl Repository {
         let unified = format!("--unified={context_lines}");
         if change.kind == ChangeKind::Untracked {
             return self
-                .git()
-                .args(["diff", "--no-index", "--no-ext-diff", &unified, "--"])
+                .patch_command()
+                .args(["--no-index", "--no-textconv", &unified, "--"])
                 .arg(NULL_DEVICE)
                 .arg(&change.path)
                 .accept_exit_code(1);
         }
-        let command = self.git().args([
-            "-c",
-            "diff.autoRefreshIndex=false",
-            "diff",
-            "--find-renames",
-            "--no-ext-diff",
-            &unified,
-        ]);
+        let command = self
+            .patch_command()
+            .args(["--find-renames", "--no-textconv", &unified]);
         let command = if staged {
             command.arg("--cached")
         } else {
@@ -131,13 +138,20 @@ impl Repository {
         change: &FileChange,
         context_lines: usize,
     ) -> GitResult<String> {
-        self.git()
-            .args(["diff", "--find-renames", "--no-ext-diff"])
+        self.patch_command()
+            .arg("--find-renames")
             .arg(format!("--unified={context_lines}"))
             .arg(base)
             .arg(target)
             .literal_paths(change.old_path.iter().chain([&change.path]))
             .text()
+    }
+
+    fn patch_command(&self) -> GitCommand {
+        self.git()
+            .args(PATCH_SETTINGS)
+            .arg("diff")
+            .args(PATCH_OPTIONS)
     }
 
     fn comparison_base(&self, parents: &[String]) -> GitResult<String> {
@@ -374,6 +388,39 @@ mod tests {
         assert!(unstaged_patch.contains("+unstaged"));
         assert!(untracked_patch.contains("+fresh"));
         assert!(untracked_patch.contains("new file.txt"));
+    }
+
+    #[test]
+    fn produces_plain_patches_whatever_the_personal_diff_settings() {
+        let test = TestRepository::new();
+        test.commit_file("notes.txt", "one\n", "First");
+        test.commit_file("notes.txt", "two\n", "Second");
+        test.write("notes.txt", "three\n");
+        test.write("new.txt", "fresh\n");
+        test.git(&["config", "diff.noprefix", "true"]);
+        test.git(&["config", "color.diff", "always"]);
+        let commit = commit_at(&test, "HEAD");
+        let committed = test.repository.commit_changes(&commit).unwrap();
+        let unstaged = test.repository.status().unwrap().status.unstaged;
+
+        let patches = [
+            test.repository
+                .commit_file_patch(&commit, &committed[0], 3)
+                .unwrap(),
+            test.repository
+                .working_file_patch(&unstaged[0], false, 3)
+                .unwrap(),
+            test.repository
+                .working_file_patch(&unstaged[1], false, 3)
+                .unwrap(),
+        ];
+
+        assert!(patches[0].starts_with("diff --git a/notes.txt b/notes.txt\n"));
+        assert!(patches[1].starts_with("diff --git a/new.txt b/new.txt\n"));
+        assert!(patches[2].starts_with("diff --git a/notes.txt b/notes.txt\n"));
+        for patch in patches {
+            assert!(!patch.contains('\u{1b}'), "{patch:?}");
+        }
     }
 
     #[test]

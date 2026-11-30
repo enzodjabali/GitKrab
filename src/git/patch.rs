@@ -240,6 +240,48 @@ mod tests {
     }
 
     #[test]
+    fn stages_a_hunk_whatever_the_personal_diff_settings() {
+        let file = |changed: &[usize]| -> String {
+            (1..=30)
+                .map(|line| match line {
+                    24 | 26 => "\n".to_string(),
+                    line if changed.contains(&line) => format!("line {line} changed\n"),
+                    line => format!("line {line}\n"),
+                })
+                .collect()
+        };
+        let settings = [
+            ("diff.noprefix", "true"),
+            ("diff.mnemonicPrefix", "true"),
+            ("color.diff", "always"),
+            ("diff.suppressBlankEmpty", "true"),
+            ("diff.shout.textconv", "sed -e s/line/LINE/"),
+        ];
+        for (setting, value) in settings {
+            let test = TestRepository::new();
+            test.write(".gitattributes", "*.txt diff=shout\n");
+            test.write("main.txt", &file(&[]));
+            test.commit_file("src/main.txt", &file(&[]), "First");
+            test.write("src/main.txt", &file(&[2, 25]));
+            test.git(&["config", setting, value]);
+            let change = test.repository.status().unwrap().status.unstaged[0].clone();
+
+            let hunks = test.repository.working_hunks(&change, false).unwrap();
+            assert_eq!(hunks.len(), 2, "{setting}");
+            test.repository
+                .apply_patch(&hunks[1].patch, PatchTarget::Index, false)
+                .unwrap_or_else(|error| panic!("{setting}: {error}"));
+
+            assert_eq!(
+                test.git(&["show", ":src/main.txt"]),
+                file(&[25]),
+                "{setting}"
+            );
+            assert_eq!(test.git(&["show", ":main.txt"]), file(&[]), "{setting}");
+        }
+    }
+
+    #[test]
     fn discards_a_single_hunk() {
         let (test, change) = repository_with_two_hunks();
         let hunks = test.repository.working_hunks(&change, false).unwrap();
