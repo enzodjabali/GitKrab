@@ -168,12 +168,23 @@ pub struct Snapshot {
     pub filter: RefFilter,
     pub rows: Vec<HistoryRow>,
     pub graph: Vec<GraphRow>,
+    pub head_line_tip: Option<String>,
     pub lane_count: usize,
     pub has_more: bool,
 }
 
 impl Snapshot {
+    #[cfg(test)]
     pub fn load(repository: &Repository, limit: usize, filter: RefFilter) -> GitResult<Self> {
+        Self::default().reload(repository, limit, filter)
+    }
+
+    pub fn reload(
+        &self,
+        repository: &Repository,
+        limit: usize,
+        filter: RefFilter,
+    ) -> GitResult<Self> {
         let report = repository.status()?;
         let remotes = repository.remotes()?;
         let references = repository.references(&remotes)?;
@@ -187,6 +198,11 @@ impl Snapshot {
                 .map(|branch| branch.target.clone()),
             Head::Unborn(_) => None,
         };
+        let unchanged = (self.head_id == head_id
+            && self.references == references
+            && self.stashes == stashes
+            && self.filter == filter)
+            .then_some(self);
 
         let visible_references = filter.visible_references(&references);
         let visible_stashes = filter.visible_stashes(&stashes);
@@ -202,7 +218,9 @@ impl Snapshot {
             visible_stashes,
             !report.status.is_clean(),
         );
-        let graph = build_graph(&rows, head_id.as_deref());
+        let head_line_tip =
+            head_line_tip(repository, &rows, head_id.as_deref(), &revisions, unchanged)?;
+        let graph = build_graph(&rows, head_id.as_deref(), head_line_tip.as_deref());
         let lane_count = graph
             .iter()
             .map(|row| row.widest_lane() + 1)
@@ -221,6 +239,7 @@ impl Snapshot {
             filter,
             rows,
             graph,
+            head_line_tip,
             lane_count,
             has_more,
         })
@@ -421,7 +440,11 @@ fn labels_by_commit(head: &Head, references: &References) -> HashMap<String, Vec
     labels
 }
 
-fn build_graph(rows: &[HistoryRow], head_id: Option<&str>) -> Vec<GraphRow> {
+fn build_graph(
+    rows: &[HistoryRow],
+    head_id: Option<&str>,
+    head_line_tip: Option<&str>,
+) -> Vec<GraphRow> {
     const WORKING_TREE_ID: &str = "";
     let head_parents: Vec<String> = head_id.map(str::to_string).into_iter().collect();
     let nodes: Vec<GraphNode> = rows
@@ -437,7 +460,30 @@ fn build_graph(rows: &[HistoryRow], head_id: Option<&str>) -> Vec<GraphRow> {
             },
         })
         .collect();
-    layout(&nodes, head_id)
+    layout(&nodes, head_line_tip.or(head_id))
+}
+
+fn head_line_tip(
+    repository: &Repository,
+    rows: &[HistoryRow],
+    head_id: Option<&str>,
+    revisions: &[String],
+    unchanged: Option<&Snapshot>,
+) -> GitResult<Option<String>> {
+    let has_working_tree = matches!(rows.first(), Some(HistoryRow::WorkingTree));
+    let Some(head) = head_id.filter(|head| !has_working_tree && !has_row(rows, head)) else {
+        return Ok(None);
+    };
+    match unchanged.and_then(|snapshot| snapshot.head_line_tip.clone()) {
+        Some(tip) => Ok(Some(tip)),
+        None => repository
+            .newest_first_parent_descendant(revisions, head)
+            .map(Some),
+    }
+}
+
+fn has_row(rows: &[HistoryRow], id: &str) -> bool {
+    rows.iter().any(|row| row.id() == Some(id))
 }
 
 #[cfg(test)]
@@ -718,25 +764,30 @@ mod tests {
         assert_eq!(label_names(first), vec!["1.0.0"]);
     }
 
+    fn git_at(test: &TestRepository, time: &str, arguments: &[&str]) {
+        test.repository
+            .git()
+            .args(arguments)
+            .env("GIT_AUTHOR_DATE", time)
+            .env("GIT_COMMITTER_DATE", time)
+            .run()
+            .unwrap();
+    }
+
+    fn commit_at(test: &TestRepository, path: &str, message: &str, time: &str) {
+        test.write(path, message);
+        test.git(&["add", "--all"]);
+        git_at(test, time, &["commit", "--quiet", "--message", message]);
+    }
+
     #[test]
     fn keeps_the_checked_out_branch_in_the_first_lane() {
         let test = TestRepository::new();
-        let commit_at = |path: &str, message: &str, time: &str| {
-            test.write(path, message);
-            test.git(&["add", "--all"]);
-            test.repository
-                .git()
-                .args(["commit", "--quiet", "--message", message])
-                .env("GIT_AUTHOR_DATE", time)
-                .env("GIT_COMMITTER_DATE", time)
-                .run()
-                .unwrap();
-        };
-        commit_at("a.txt", "First", "2026-01-01T10:00:00");
+        commit_at(&test, "a.txt", "First", "2026-01-01T10:00:00");
         test.git(&["checkout", "--quiet", "-b", "topic"]);
-        commit_at("topic.txt", "Topic work", "2026-01-01T12:00:00");
+        commit_at(&test, "topic.txt", "Topic work", "2026-01-01T12:00:00");
         test.git(&["checkout", "--quiet", "main"]);
-        commit_at("b.txt", "Second", "2026-01-01T11:00:00");
+        commit_at(&test, "b.txt", "Second", "2026-01-01T11:00:00");
         let lanes = |snapshot: &Snapshot| -> Vec<usize> {
             snapshot.graph.iter().map(|row| row.lane).collect()
         };
@@ -753,6 +804,81 @@ mod tests {
         assert_eq!(lanes(&changed), vec![0, 1, 0, 0]);
         assert_eq!(changed.graph[1].passing, vec![0]);
         assert_eq!(changed.lane_count, 2);
+    }
+
+    #[test]
+    fn keeps_the_lanes_of_the_first_page_when_the_checked_out_commit_is_not_loaded() {
+        let test = TestRepository::new();
+        commit_at(&test, "a.txt", "First", "2026-01-01T10:00:00");
+        let first = test.repository.head_id().unwrap();
+        test.git(&["checkout", "--quiet", "-b", "old"]);
+        commit_at(&test, "old.txt", "Old work", "2026-01-01T10:30:00");
+        test.git(&["checkout", "--quiet", "main"]);
+        commit_at(&test, "b.txt", "Main two", "2026-01-01T11:00:00");
+        test.git(&["branch", "topic"]);
+        commit_at(&test, "c.txt", "Main three", "2026-01-01T12:00:00");
+        commit_at(&test, "d.txt", "Main four", "2026-01-01T12:30:00");
+        test.git(&["checkout", "--quiet", "topic"]);
+        commit_at(&test, "topic.txt", "Topic", "2026-01-01T13:00:00");
+        let first_page_lanes = |checkout: &[&str]| -> Vec<usize> {
+            test.git(checkout);
+            let page = Snapshot::load(&test.repository, 3, RefFilter::default()).unwrap();
+            let loaded = Snapshot::load(&test.repository, 6, RefFilter::default()).unwrap();
+            assert!(page.has_more && !loaded.has_more);
+            assert_eq!(page.rows[..], loaded.rows[..3]);
+            assert_eq!(page.graph[..], loaded.graph[..3]);
+            page.graph.iter().map(|row| row.lane).collect()
+        };
+
+        assert_eq!(first_page_lanes(&["checkout", "--quiet", "old"]), [1, 2, 2]);
+        let detached = ["checkout", "--quiet", "--detach", first.as_str()];
+        assert_eq!(first_page_lanes(&detached), [0, 1, 1]);
+    }
+
+    #[test]
+    fn keeps_the_lanes_of_the_first_page_when_a_merged_branch_leads_to_the_checked_out_commit() {
+        let test = TestRepository::new();
+        commit_at(&test, "a.txt", "A", "2026-01-01T10:00:00");
+        test.git(&["checkout", "--quiet", "-b", "feature"]);
+        commit_at(&test, "x.txt", "X", "2026-01-01T10:10:00");
+        let x = test.repository.head_id().unwrap();
+        commit_at(&test, "y.txt", "Y", "2026-01-01T10:20:00");
+        commit_at(&test, "z.txt", "Z", "2026-01-01T10:30:00");
+        test.git(&["checkout", "--quiet", "main"]);
+        commit_at(&test, "b.txt", "B", "2026-01-01T11:00:00");
+        commit_at(&test, "c.txt", "C", "2026-01-01T12:00:00");
+        let merge = ["merge", "--quiet", "--no-ff", "--no-edit", "feature"];
+        git_at(&test, "2026-01-01T13:00:00", &merge);
+        commit_at(&test, "d.txt", "D", "2026-01-01T14:00:00");
+        test.git(&["branch", "-D", "feature"]);
+        test.git(&["checkout", "--quiet", "--detach", &x]);
+
+        let page = Snapshot::load(&test.repository, 3, RefFilter::default()).unwrap();
+        let loaded = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
+
+        assert_eq!(page.graph[..], loaded.graph[..3]);
+        assert_eq!(page.graph[1].outgoing, [1, 0]);
+        assert_eq!(page.graph[2].passing, [0]);
+    }
+
+    #[test]
+    fn reuses_the_line_of_a_checked_out_commit_that_is_not_loaded_until_a_reference_moves() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("a.txt", "b\n", "Second");
+        test.git(&["checkout", "--quiet", "--detach", &first]);
+        let reload = |snapshot: &Snapshot| {
+            snapshot
+                .reload(&test.repository, 1, RefFilter::default())
+                .unwrap()
+        };
+        let mut snapshot = Snapshot::load(&test.repository, 1, RefFilter::default()).unwrap();
+        assert_eq!(snapshot.head_line_tip, Some(second.clone()));
+        snapshot.head_line_tip = Some("known".to_string());
+
+        assert_eq!(reload(&snapshot).head_line_tip.as_deref(), Some("known"));
+        test.git(&["branch", "other"]);
+        assert_eq!(reload(&snapshot).head_line_tip, Some(second));
     }
 
     #[test]

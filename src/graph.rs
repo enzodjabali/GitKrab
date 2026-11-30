@@ -26,16 +26,16 @@ pub struct GraphNode<'a> {
     pub parents: &'a [String],
 }
 
-pub fn layout(nodes: &[GraphNode], head: Option<&str>) -> Vec<GraphRow> {
+pub fn layout<'a>(nodes: &[GraphNode<'a>], head: Option<&'a str>) -> Vec<GraphRow> {
     let mut lanes = Lanes {
         slots: Vec::new(),
-        mainline: head.and_then(|head| mainline_tip(nodes, head)),
+        mainline: head.map(|head| mainline_tip(nodes, head).unwrap_or(head)),
     };
     nodes.iter().map(|node| lanes.place(node)).collect()
 }
 
 fn mainline_tip<'a>(nodes: &[GraphNode<'a>], head: &str) -> Option<&'a str> {
-    let mut reaching_head = HashSet::new();
+    let mut reaching_head = HashSet::from([head]);
     let mut tip = None;
     for node in nodes.iter().rev() {
         let reaches = node.id == head
@@ -470,9 +470,22 @@ mod tests {
     }
 
     #[test]
-    fn ignores_a_current_commit_that_is_not_loaded() {
+    fn keeps_the_first_lane_free_for_a_current_commit_that_is_not_loaded() {
         let rows = rows_from(&[("tip", &["base"]), ("base", &[])], Some("absent"));
 
-        assert_eq!(lanes(&rows), vec![0, 0]);
+        assert_eq!(lanes(&rows), vec![1, 1]);
+        assert_eq!(rows[0].outgoing, vec![1]);
+    }
+
+    #[test]
+    fn draws_a_merged_line_on_the_first_lane_when_its_commit_is_not_loaded() {
+        let rows = rows_from(
+            &[("merge", &["main", "side"]), ("main", &["base"])],
+            Some("side"),
+        );
+
+        assert_eq!(lanes(&rows), vec![1, 1]);
+        assert_eq!(rows[0].outgoing, vec![1, 0]);
+        assert_eq!(rows[1].passing, vec![0]);
     }
 }
