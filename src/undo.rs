@@ -613,6 +613,33 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn undoes_a_hard_reset_over_more_untracked_files_than_a_command_line_holds() {
+        let test = TestRepository::new();
+        let long_folders = vec!["f".repeat(250); 14].join("/");
+        let files: Vec<String> = (0..600)
+            .map(|number| format!("vendor/{number}/{long_folders}/lib.js"))
+            .collect();
+        for file in &files {
+            test.write(file, "committed\n");
+        }
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["rm", "--quiet", "-r", "--cached", "--", "vendor"]);
+        let second = test.commit_file(".gitignore", "/vendor/\n", "Keep vendor local");
+        for file in &files {
+            test.write(file, "local\n");
+        }
+
+        let action = reset_with_snapshot(&test.repository, &first, ResetMode::Hard).unwrap();
+        assert!(files.iter().all(|file| test.read(file) == "committed\n"));
+
+        action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert!(files.iter().all(|file| test.read(file) == "local\n"));
+        assert!(test.repository.stashes().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
     fn lock_directory(test: &TestRepository, directory: &str, locked: bool) {
         use std::os::unix::fs::PermissionsExt;
         let mode = if locked { 0o555 } else { 0o755 };

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
-use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::branch::ResetMode;
@@ -14,7 +14,6 @@ use super::status::parse_status;
 const WHOLE_WORK_TREE: &str = ":/";
 const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
 const KEPT_STASH_MESSAGE: &str = "Changes gitrsui could not put back";
-const EVERY_PATH: [&str; 0] = [];
 const INDEX_FILE_VARIABLE: &str = "GIT_INDEX_FILE";
 const LINE_BREAKS: [char; 2] = ['\n', '\r'];
 const PATTERN_SPECIAL_CHARACTERS: [char; 5] = ['\\', '*', '?', '[', ']'];
@@ -206,19 +205,14 @@ impl Repository {
                 .run()?;
             return Ok(None);
         }
-        self.snapshot_into_dropped_stash(&["--include-untracked"], EVERY_PATH)
+        self.snapshot_into_dropped_stash(&["--include-untracked"])
     }
 
     pub fn snapshot_changes_overwritten_by(&self, commit: &str) -> GitResult<DiscardSnapshot> {
-        let tracked = self.snapshot_into_dropped_stash(&[], EVERY_PATH)?;
+        let tracked = self.snapshot_into_dropped_stash(&[])?;
         let untracked = self
             .untracked_paths_in_the_way_of(commit)
-            .and_then(|paths| {
-                if paths.is_empty() {
-                    return Ok(None);
-                }
-                self.snapshot_into_dropped_stash(&["--all"], &paths)
-            });
+            .and_then(|paths| self.snapshot_untracked_files(&paths));
         match untracked {
             Ok(untracked) => Ok(DiscardSnapshot { tracked, untracked }),
             Err(error) => {
@@ -399,15 +393,19 @@ impl Repository {
             })
     }
 
+    fn temporary_index(&self) -> PathBuf {
+        self.git_directory().join(format!(
+            "gitrsui-snapshot-{}-{}.index",
+            std::process::id(),
+            NEXT_SNAPSHOT_INDEX.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
     fn snapshot_into_tree(&self, options: &[&str], paths: &[&str]) -> GitResult<Option<String>> {
         if paths.is_empty() {
             return Ok(None);
         }
-        let index = self.git_directory().join(format!(
-            "gitrsui-snapshot-{}-{}.index",
-            std::process::id(),
-            NEXT_SNAPSHOT_INDEX.fetch_add(1, Ordering::Relaxed)
-        ));
+        let index = self.temporary_index();
         let index_file = index.to_string_lossy();
         let tree = self
             .git()
@@ -427,6 +425,70 @@ impl Repository {
         Ok(Some(tree?.trim().to_string()))
     }
 
+    fn snapshot_untracked_files(&self, paths: &[String]) -> GitResult<Option<String>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let index = self.temporary_index();
+        let tree = self.write_untracked_tree(&index.to_string_lossy(), paths);
+        let _ = std::fs::remove_file(&index);
+        match tree? {
+            Some(tree) => self.untracked_stash(&tree).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn write_untracked_tree(
+        &self,
+        index_file: &str,
+        paths: &[String],
+    ) -> GitResult<Option<String>> {
+        let in_snapshot = || self.git().env(INDEX_FILE_VARIABLE, index_file);
+        let pathspecs: Vec<String> = paths.iter().map(|path| literal_pathspec(path)).collect();
+        in_snapshot()
+            .args(["add", "--force"])
+            .pathspecs_from_input(&pathspecs)
+            .run()?;
+        let index = self.git().args(["ls-files", "-z"]).text()?;
+        let tracked: HashSet<&str> = index.split('\0').collect();
+        let added = in_snapshot().args(["ls-files", "-z"]).text()?;
+        let (already_tracked, untracked): (Vec<&str>, Vec<&str>) = added
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .partition(|path| tracked.contains(path));
+        if untracked.is_empty() {
+            return Ok(None);
+        }
+        if !already_tracked.is_empty() {
+            in_snapshot()
+                .args(["update-index", "--force-remove", "-z", "--stdin"])
+                .input(already_tracked.join("\0"))
+                .run()?;
+        }
+        let tree = in_snapshot().arg("write-tree").text()?;
+        Ok(Some(tree.trim().to_string()))
+    }
+
+    fn untracked_stash(&self, untracked_tree: &str) -> GitResult<String> {
+        let head = self.head_id().ok_or_else(|| {
+            GitError::Io("The branch has no commit to keep the untracked files on".to_string())
+        })?;
+        let head_tree = format!("{head}^{{tree}}");
+        let index = self.snapshot_commit(&head_tree, &[&head])?;
+        let untracked = self.snapshot_commit(untracked_tree, &[])?;
+        self.snapshot_commit(&head_tree, &[&head, &index, &untracked])
+    }
+
+    fn snapshot_commit(&self, tree: &str, parents: &[&str]) -> GitResult<String> {
+        let command = self
+            .git()
+            .args(["commit-tree", "-m", DISCARD_STASH_MESSAGE]);
+        let command = parents
+            .iter()
+            .fold(command, |command, parent| command.args(["-p", parent]));
+        Ok(command.arg(tree).text()?.trim().to_string())
+    }
+
     fn delete_with_emptied_folders(&self, path: &str) -> GitResult<()> {
         std::fs::remove_file(self.root().join(path))?;
         for (end, _) in path.rmatch_indices('/') {
@@ -437,17 +499,12 @@ impl Repository {
         Ok(())
     }
 
-    fn snapshot_into_dropped_stash(
-        &self,
-        options: &[&str],
-        paths: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    ) -> GitResult<Option<String>> {
+    fn snapshot_into_dropped_stash(&self, options: &[&str]) -> GitResult<Option<String>> {
         let before = self.stash_tip();
         self.git()
             .args(["stash", "push", "--quiet"])
             .args(options)
             .args(["--message", DISCARD_STASH_MESSAGE])
-            .literal_paths(paths)
             .run()?;
         let after = self.stash_tip();
         if after == before {
