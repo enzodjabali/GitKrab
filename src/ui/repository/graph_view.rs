@@ -22,7 +22,9 @@ use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
 use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
-use crate::ui::repository::graph_canvas::{GraphColumn, NodeKind, ROW_HEIGHT, RowPainter};
+use crate::ui::repository::graph_canvas::{
+    BAND_INSET, GraphColumn, NodeKind, ROW_HEIGHT, RowPainter,
+};
 use crate::ui::repository::menus::{
     branch_menu, commit_menu, remote_branch_menu, stash_menu, tag_menu, working_tree_menu,
 };
@@ -32,7 +34,7 @@ use crate::ui::repository::store::{RepositoryStore, StoreEvent};
 const LABELS_WIDTH: f32 = 200.;
 const LABELS_MIN_WIDTH: f32 = 48.;
 const MESSAGE_MIN_WIDTH: f32 = 150.;
-const LABEL_HEIGHT: f32 = 20.;
+const LABEL_HEIGHT: f32 = ROW_HEIGHT - BAND_INSET * 2.;
 const LABEL_MAX_WIDTH: f32 = 150.;
 const TIME_WIDTH: f32 = 110.;
 const SUMMARY_MIN_WIDTH: f32 = 120.;
@@ -360,7 +362,7 @@ impl GraphView {
             .child(
                 h_flex()
                     .flex_1()
-                    .h_full()
+                    .h(px(ROW_HEIGHT - BAND_INSET * 2.))
                     .min_w_0()
                     .pl_2()
                     .gap_2()

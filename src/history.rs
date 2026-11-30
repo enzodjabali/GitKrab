@@ -421,7 +421,7 @@ fn build_graph(rows: &[HistoryRow], head_id: Option<&str>) -> Vec<GraphRow> {
             },
         })
         .collect();
-    layout(&nodes)
+    layout(&nodes, head_id)
 }
 
 #[cfg(test)]
@@ -700,6 +700,43 @@ mod tests {
         assert_eq!(snapshot.row_index(&merge.id), Some(1));
         let first = snapshot.rows.last().unwrap();
         assert_eq!(label_names(first), vec!["1.0.0"]);
+    }
+
+    #[test]
+    fn keeps_the_checked_out_branch_in_the_first_lane() {
+        let test = TestRepository::new();
+        let commit_at = |path: &str, message: &str, time: &str| {
+            test.write(path, message);
+            test.git(&["add", "--all"]);
+            test.repository
+                .git()
+                .args(["commit", "--quiet", "--message", message])
+                .env("GIT_AUTHOR_DATE", time)
+                .env("GIT_COMMITTER_DATE", time)
+                .run()
+                .unwrap();
+        };
+        commit_at("a.txt", "First", "2026-01-01T10:00:00");
+        test.git(&["checkout", "--quiet", "-b", "topic"]);
+        commit_at("topic.txt", "Topic work", "2026-01-01T12:00:00");
+        test.git(&["checkout", "--quiet", "main"]);
+        commit_at("b.txt", "Second", "2026-01-01T11:00:00");
+        let lanes = |snapshot: &Snapshot| -> Vec<usize> {
+            snapshot.graph.iter().map(|row| row.lane).collect()
+        };
+
+        let clean = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
+        assert_eq!(clean.rows[0].commit().unwrap().summary, "Topic work");
+        assert_eq!(lanes(&clean), vec![1, 0, 0]);
+        assert_eq!(clean.graph[1].incoming, Vec::<usize>::new());
+        assert_eq!(clean.graph[2].incoming, vec![0, 1]);
+
+        test.write("notes.txt", "draft");
+        let changed = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
+        assert!(changed.has_working_tree_row());
+        assert_eq!(lanes(&changed), vec![0, 1, 0, 0]);
+        assert_eq!(changed.graph[1].passing, vec![0]);
+        assert_eq!(changed.lane_count, 2);
     }
 
     #[test]
