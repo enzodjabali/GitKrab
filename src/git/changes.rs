@@ -347,12 +347,17 @@ impl Repository {
         command.arg(snapshot).run()
     }
 
-    pub fn commit(&self, message: &str, amend: bool) -> GitResult<()> {
+    pub fn commit(&self, message: &str, amended: Option<&str>) -> GitResult<()> {
         let command = self.git().args(["commit", "--quiet", "--file", "-"]);
-        let command = if amend {
-            command.arg("--amend")
-        } else {
-            command
+        let command = match amended {
+            Some(amended) if self.head_id().as_deref() != Some(amended) => {
+                return Err(GitError::Io(
+                    "The last commit changed since Amend was ticked, so nothing was amended"
+                        .to_string(),
+                ));
+            }
+            Some(_) => command.arg("--amend"),
+            None => command,
         };
         command.input(message).run()
     }
@@ -1236,7 +1241,7 @@ mod tests {
         assert!(!test.repository.has_staged_changes().unwrap());
         test.repository.stage(&["first.txt".to_string()]).unwrap();
         assert!(test.repository.has_staged_changes().unwrap());
-        test.repository.commit("First", false).unwrap();
+        test.repository.commit("First", None).unwrap();
         assert!(!test.repository.has_staged_changes().unwrap());
     }
 
@@ -1386,7 +1391,7 @@ mod tests {
         test.repository.stage(&["a.txt".to_string()]).unwrap();
 
         test.repository
-            .commit("Change a\n\nWith a longer explanation.", false)
+            .commit("Change a\n\nWith a longer explanation.", None)
             .unwrap();
 
         assert_eq!(
@@ -1404,13 +1409,36 @@ mod tests {
     fn amends_the_last_commit() {
         let test = repository_with_changes();
         let before = test.git(&["rev-list", "--count", "HEAD"]);
+        let amended = test.git(&["rev-parse", "HEAD"]).trim().to_string();
         test.repository.stage(&["a.txt".to_string()]).unwrap();
 
-        test.repository.commit("Second, amended", true).unwrap();
+        test.repository
+            .commit("Second, amended", Some(&amended))
+            .unwrap();
 
         assert_eq!(test.git(&["rev-list", "--count", "HEAD"]), before);
         assert_eq!(test.repository.head_message().unwrap(), "Second, amended");
         assert!(test.git(&["show", "--stat", "--format="]).contains("a.txt"));
+    }
+
+    #[test]
+    fn amends_nothing_once_another_commit_is_the_last_one() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let amended = test.commit_file("b.txt", "b\n", "Second");
+        test.git(&["checkout", "--quiet", "-b", "other", &first]);
+        test.write("a.txt", "a changed\n");
+        test.repository.stage(&["a.txt".to_string()]).unwrap();
+
+        let error = test
+            .repository
+            .commit("Second, reworded", Some(&amended))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("nothing was amended"), "{error}");
+        assert_eq!(test.git(&["rev-parse", "HEAD"]).trim(), first);
+        assert_eq!(test.repository.head_message().unwrap(), "First");
+        assert_eq!(paths(&status(&test).staged), vec!["a.txt"]);
     }
 
     #[test]
