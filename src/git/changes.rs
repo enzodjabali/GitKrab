@@ -58,24 +58,11 @@ impl Repository {
     }
 
     pub fn unstage(&self, paths: &[String]) -> GitResult<()> {
-        if self.has_commits() {
-            self.unstage_pathspecs(paths.iter().map(|path| literal_pathspec(path)).collect())
-        } else {
-            self.git()
-                .args(["rm", "--cached", "--quiet", "-r"])
-                .literal_paths(paths)
-                .run()
-        }
+        self.unstage_pathspecs(paths.iter().map(|path| literal_pathspec(path)).collect())
     }
 
     pub fn unstage_all(&self) -> GitResult<()> {
-        if self.has_commits() {
-            self.unstage_pathspecs(vec![WHOLE_WORK_TREE.to_string()])
-        } else {
-            self.git()
-                .args(["rm", "--cached", "--quiet", "-r", "."])
-                .run()
-        }
+        self.unstage_pathspecs(vec![WHOLE_WORK_TREE.to_string()])
     }
 
     fn unstage_pathspecs(&self, mut pathspecs: Vec<String>) -> GitResult<()> {
@@ -621,6 +608,29 @@ mod tests {
         test.repository.unstage_all().unwrap();
         assert!(status(&test).staged.is_empty());
         assert_eq!(test.read("first.txt"), "one\n");
+    }
+
+    #[test]
+    fn unstages_files_edited_after_staging_before_the_first_commit() {
+        let test = TestRepository::new();
+        test.write("first.txt", "one\n");
+        test.write("second.txt", "two\n");
+        test.write("notes/third.txt", "three\n");
+        test.repository.stage_all().unwrap();
+        test.write("first.txt", "one, fixed\n");
+        test.write("notes/third.txt", "three, fixed\n");
+
+        test.repository.unstage(&["first.txt".to_string()]).unwrap();
+        assert_eq!(
+            paths(&status(&test).staged),
+            vec!["notes/third.txt", "second.txt"]
+        );
+        assert_eq!(test.read("first.txt"), "one, fixed\n");
+
+        test.repository.unstage_all().unwrap();
+        assert!(status(&test).staged.is_empty());
+        assert_eq!(status(&test).unstaged.len(), 3);
+        assert_eq!(test.read("notes/third.txt"), "three, fixed\n");
     }
 
     #[test]
