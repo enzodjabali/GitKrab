@@ -16,6 +16,7 @@ const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
 const KEPT_STASH_MESSAGE: &str = "Changes gitrsui could not put back";
 const INDEX_FILE_VARIABLE: &str = "GIT_INDEX_FILE";
 const SUBMODULE_MODE: &str = "160000 ";
+const ADD_OR_REMOVE: [&str; 2] = ["--add", "--remove"];
 const LINE_BREAKS: [char; 2] = ['\n', '\r'];
 const PATTERN_SPECIAL_CHARACTERS: [char; 5] = ['\\', '*', '?', '[', ']'];
 
@@ -24,6 +25,7 @@ static NEXT_SNAPSHOT_INDEX: AtomicUsize = AtomicUsize::new(0);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscardSnapshot {
     pub tracked: Option<String>,
+    pub tracked_after: Option<String>,
     pub untracked: Option<String>,
 }
 
@@ -138,16 +140,21 @@ impl Repository {
                 "{submodule} is a submodule, use Update in the Submodules section to bring it back to its recorded commit"
             )));
         }
-        let snapshot = DiscardSnapshot {
-            tracked: self.snapshot_into_tree(&["--add", "--remove"], &tracked)?,
-            untracked: self.snapshot_into_tree(&["--add"], &new_files)?,
-        };
+        let before = self.snapshot_into_tree(&ADD_OR_REMOVE, &tracked)?;
+        let untracked = self.snapshot_into_tree(&["--add"], &new_files)?;
         if !tracked.is_empty() {
             self.git()
                 .args(["restore", "--worktree"])
                 .literal_paths(&tracked)
                 .run()?;
         }
+        let after = self.snapshot_into_tree(&ADD_OR_REMOVE, &tracked)?;
+        let tracked_changed = before != after;
+        let snapshot = DiscardSnapshot {
+            tracked: before.filter(|_| tracked_changed),
+            tracked_after: after.filter(|_| tracked_changed),
+            untracked,
+        };
         let intent_to_add = intent_to_add_paths(changes);
         if !intent_to_add.is_empty() {
             self.git()
@@ -168,7 +175,8 @@ impl Repository {
     ) -> GitResult<()> {
         let (new_files, tracked) = new_and_tracked_paths(changes);
         let nothing_tracked = HashSet::new();
-        let tracked_edited = snapshot.tracked.is_some() && self.edited_in_working_tree(&tracked)?;
+        let tracked_edited = snapshot.tracked.is_some()
+            && self.snapshot_into_tree(&ADD_OR_REMOVE, &tracked)? != snapshot.tracked_after;
         let new_files_replaced = snapshot.untracked.is_some()
             && new_files
                 .iter()
@@ -179,8 +187,13 @@ impl Repository {
                     .to_string(),
             ));
         }
-        if let Some(tracked_tree) = &snapshot.tracked {
-            self.restore_paths_from(tracked_tree, &tracked)?;
+        if let (Some(before), Some(after)) = (&snapshot.tracked, &snapshot.tracked_after) {
+            let changed = self
+                .git()
+                .args(["diff-tree", "-r", "-z", "--name-only", before, after])
+                .text()?;
+            let changed: Vec<&str> = changed.split_terminator('\0').collect();
+            self.restore_paths_from(before, &changed)?;
         }
         if let Some(new_files_tree) = &snapshot.untracked {
             self.restore_paths_from(new_files_tree, &new_files)?;
@@ -212,15 +225,6 @@ impl Repository {
             })
             .collect();
         Ok(paths.iter().copied().find(|path| submodules.contains(path)))
-    }
-
-    fn edited_in_working_tree(&self, paths: &[&str]) -> GitResult<bool> {
-        let edited = self
-            .git()
-            .args(["diff", "--name-only"])
-            .literal_paths(paths)
-            .text()?;
-        Ok(!edited.trim().is_empty())
     }
 
     fn restore_paths_from(&self, source: &str, paths: &[&str]) -> GitResult<()> {
@@ -259,11 +263,16 @@ impl Repository {
         let untracked = self.snapshot_untracked_files_in_the_way_of(commit)?;
         let stash_before = self.stash_tip();
         match self.snapshot_into_dropped_stash(&[]) {
-            Ok(tracked) => Ok(DiscardSnapshot { tracked, untracked }),
+            Ok(tracked) => Ok(DiscardSnapshot {
+                tracked,
+                tracked_after: None,
+                untracked,
+            }),
             Err(error) if self.stash_tip() == stash_before => Err(error),
             Err(error) => Err(
                 match self.keep_in_stash_list(&DiscardSnapshot {
                     tracked: None,
+                    tracked_after: None,
                     untracked,
                 }) {
                     Ok(()) => error,
@@ -286,6 +295,7 @@ impl Repository {
                 .tracked
                 .clone()
                 .filter(|tracked| self.restore_snapshot(tracked).is_err()),
+            tracked_after: None,
             untracked: snapshot
                 .untracked
                 .clone()
@@ -309,6 +319,7 @@ impl Repository {
         }
         self.keep_in_stash_list(&DiscardSnapshot {
             tracked: None,
+            tracked_after: None,
             untracked: snapshot
                 .untracked
                 .clone()
@@ -938,6 +949,65 @@ mod tests {
                 .is_err()
         );
         assert_eq!(test.read("a.txt"), "edited again\n");
+    }
+
+    fn repository_with_line_endings_git_would_normalize() -> TestRepository {
+        let test = TestRepository::new();
+        test.commit_file("windows.txt", "one\r\ntwo\r\n", "Keep Windows line endings");
+        test.write(".gitattributes", "*.txt text\n");
+        test.git(&["add", ".gitattributes"]);
+        test.git(&["commit", "--quiet", "--message", "Normalize text files"]);
+        test
+    }
+
+    #[test]
+    fn records_nothing_to_undo_when_a_discard_leaves_the_file_as_it_was() {
+        let test = repository_with_line_endings_git_would_normalize();
+        test.write("windows.txt", "one\r\ntwo\r\n");
+        let chosen = status(&test).unstaged;
+        assert_eq!(paths(&chosen), vec!["windows.txt"]);
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+
+        assert!(snapshot.is_empty());
+        assert_eq!(test.read("windows.txt"), "one\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn restores_a_discard_that_leaves_the_file_listed_as_changed() {
+        let test = repository_with_line_endings_git_would_normalize();
+        test.write("windows.txt", "one\ntwo\nthree\n");
+        let chosen = status(&test).unstaged;
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+        assert_eq!(test.read("windows.txt"), "one\r\ntwo\r\n");
+        assert_eq!(paths(&status(&test).unstaged), vec!["windows.txt"]);
+
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("windows.txt"), "one\ntwo\nthree\n");
+    }
+
+    #[test]
+    fn undoing_a_discard_leaves_alone_the_files_it_did_not_change() {
+        let test = repository_with_line_endings_git_would_normalize();
+        test.write("notes.txt", "draft\n");
+        test.git(&["add", "notes.txt"]);
+        test.git(&["commit", "--quiet", "--message", "Add notes"]);
+        test.write("windows.txt", "one\r\ntwo\r\n");
+        test.write("notes.txt", "final\n");
+        let chosen = status(&test).unstaged;
+        assert_eq!(paths(&chosen), vec!["notes.txt", "windows.txt"]);
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+        assert_eq!(test.read("notes.txt"), "draft\n");
+
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("notes.txt"), "final\n");
+        assert_eq!(test.read("windows.txt"), "one\r\ntwo\r\n");
     }
 
     #[test]
