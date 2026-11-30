@@ -44,7 +44,8 @@ impl Area {
 pub struct ChangesPanel {
     store: Entity<RepositoryStore>,
     mode: FileListMode,
-    collapsed: HashSet<String>,
+    unstaged_collapsed: HashSet<String>,
+    staged_collapsed: HashSet<String>,
     unstaged: Vec<FileRow>,
     staged: Vec<FileRow>,
     unstaged_scroll: UniformListScrollHandle,
@@ -76,7 +77,8 @@ impl ChangesPanel {
         let mut panel = Self {
             store,
             mode: FileListMode::default(),
-            collapsed: HashSet::new(),
+            unstaged_collapsed: HashSet::new(),
+            staged_collapsed: HashSet::new(),
             unstaged: Vec::new(),
             staged: Vec::new(),
             unstaged_scroll: UniformListScrollHandle::new(),
@@ -95,8 +97,8 @@ impl ChangesPanel {
         let status = &self.store.read(cx).snapshot().status;
         let mut unstaged = status.conflicted.clone();
         unstaged.extend(status.unstaged.iter().cloned());
-        self.unstaged = build_file_rows(&unstaged, self.mode, &self.collapsed);
-        self.staged = build_file_rows(&status.staged, self.mode, &self.collapsed);
+        self.unstaged = build_file_rows(&unstaged, self.mode, &self.unstaged_collapsed);
+        self.staged = build_file_rows(&status.staged, self.mode, &self.staged_collapsed);
         cx.notify();
     }
 
@@ -213,9 +215,13 @@ impl ChangesPanel {
         self.rebuild(cx);
     }
 
-    fn toggle_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.collapsed.remove(path) {
-            self.collapsed.insert(path.to_string());
+    fn toggle_folder(&mut self, area: Area, path: &str, cx: &mut Context<Self>) {
+        let collapsed = match area {
+            Area::Unstaged => &mut self.unstaged_collapsed,
+            Area::Staged => &mut self.staged_collapsed,
+        };
+        if !collapsed.remove(path) {
+            collapsed.insert(path.to_string());
         }
         self.rebuild(cx);
     }
@@ -292,11 +298,9 @@ impl ChangesPanel {
                                     Area::Staged => store.unstage(paths, cx),
                                 });
                             }))
-                            .on_click(
-                                cx.listener(move |panel, _, _, cx| {
-                                    panel.toggle_folder(&toggled, cx)
-                                }),
-                            )
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                panel.toggle_folder(area, &toggled, cx)
+                            }))
                             .into_any_element()
                     }
                     FileRow::File {
