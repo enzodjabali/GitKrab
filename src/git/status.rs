@@ -6,6 +6,7 @@ const UNCHANGED: char = '.';
 const INITIAL_COMMIT: &str = "(initial)";
 const DETACHED_HEAD: &str = "(detached)";
 const SHOW_UNTRACKED_FILES_SETTING: &str = "status.showUntrackedFiles";
+const FALSE_SPELLINGS: [&str; 3] = ["false", "no", "off"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusReport {
@@ -35,15 +36,18 @@ impl Repository {
 
     pub fn hides_untracked_files(&self) -> bool {
         self.git()
-            .args([
-                "config",
-                "--type=bool",
-                "--get",
-                SHOW_UNTRACKED_FILES_SETTING,
-            ])
+            .args(["config", "--get", SHOW_UNTRACKED_FILES_SETTING])
             .text()
-            .is_ok_and(|setting| setting.trim() == "false")
+            .is_ok_and(|setting| means_false(setting.strip_suffix('\n').unwrap_or(&setting)))
     }
+}
+
+fn means_false(setting: &str) -> bool {
+    setting.is_empty()
+        || FALSE_SPELLINGS
+            .iter()
+            .any(|spelling| setting.eq_ignore_ascii_case(spelling))
+        || setting.parse::<i64>() == Ok(0)
 }
 
 pub fn parse_status(output: &str) -> StatusReport {
@@ -210,13 +214,42 @@ mod tests {
             ("false", true),
             ("off", true),
             ("0", true),
+            ("No", true),
+            ("OFF", true),
+            ("", true),
             ("normal", false),
             ("all", false),
             ("true", false),
+            ("yes", false),
+            ("on", false),
+            ("1", false),
         ] {
             test.git(&["config", SHOW_UNTRACKED_FILES_SETTING, setting]);
             assert_eq!(test.repository.hides_untracked_files(), hidden, "{setting}");
         }
+    }
+
+    #[test]
+    fn follows_the_last_value_of_the_setting_that_hides_untracked_files() {
+        let test = TestRepository::new();
+        test.commit_file(".bashrc", "alias ll='ls -l'\n", "Track the shell settings");
+        test.git(&["config", "--add", SHOW_UNTRACKED_FILES_SETTING, "all"]);
+        test.git(&["config", "--add", SHOW_UNTRACKED_FILES_SETTING, "no"]);
+        test.write(".bashrc", "alias la='ls -a'\n");
+        test.write(".ssh/id_ed25519", "private\n");
+
+        assert!(test.repository.hides_untracked_files());
+        let report = test.repository.status().unwrap();
+        let unstaged: Vec<&str> = report
+            .status
+            .unstaged
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        assert_eq!(unstaged, vec![".bashrc"]);
+
+        test.git(&["config", "--add", SHOW_UNTRACKED_FILES_SETTING, "normal"]);
+        assert!(!test.repository.hides_untracked_files());
     }
 
     #[test]
