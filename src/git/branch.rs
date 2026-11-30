@@ -35,16 +35,28 @@ impl Repository {
 
     pub fn current_branch(&self) -> Option<String> {
         self.git()
-            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .args(["symbolic-ref", "--quiet", "HEAD"])
             .text()
-            .ok()
-            .map(|name| name.trim().to_string())
+            .ok()?
+            .trim()
+            .strip_prefix("refs/heads/")
             .filter(|name| !name.is_empty())
+            .map(str::to_string)
     }
 
     pub fn reset_keeping_changes(&self, commit: &str) -> GitResult<()> {
         self.git()
             .args(["reset", "--quiet", "--keep", commit, "--"])
+            .run()
+    }
+
+    pub fn switch_keeping_changes(&self, branch: Option<&str>, commit: &str) -> GitResult<()> {
+        let Some(branch) = branch else {
+            return self.checkout_detached(commit);
+        };
+        self.ensure_no_pending_operation()?;
+        self.git()
+            .args(["checkout", "--quiet", "-B", branch, commit, "--"])
             .run()
     }
 

@@ -137,7 +137,7 @@ impl UndoableAction {
             UndoableAction::Rebase { branch, from, to }
             | UndoableAction::FastForward { branch, from, to } => {
                 expect_head(repository, branch, Some(to))?;
-                repository.reset_keeping_changes(from)?;
+                repository.switch_keeping_changes(branch.as_deref(), from)?;
             }
         }
         Ok(self)
@@ -222,7 +222,7 @@ impl UndoableAction {
                 ref to,
             } => {
                 expect_head(repository, branch, Some(from))?;
-                repository.reset_keeping_changes(to)?;
+                repository.switch_keeping_changes(branch.as_deref(), to)?;
                 Ok(self)
             }
         }
@@ -888,6 +888,118 @@ mod tests {
         action.redo(&test.repository).unwrap();
         assert_eq!(test.repository.head_id(), Some(tip));
         assert_eq!(test.read("a.txt"), "local edit\n");
+    }
+
+    #[test]
+    fn undoes_and_redoes_a_fast_forward_keeping_staged_changes() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        let tip = test.commit_file("b.txt", "b\n", "Feature");
+        test.git(&["switch", "--quiet", "main"]);
+        test.write("a.txt", "staged\n");
+        test.write("new.txt", "new\n");
+        test.git(&["add", "--", "a.txt", "new.txt"]);
+        test.write("a.txt", "working\n");
+        test.repository.fast_forward("refs/heads/feature").unwrap();
+        let action = UndoableAction::FastForward {
+            branch: Some("main".to_string()),
+            from: first.clone(),
+            to: tip.clone(),
+        };
+        let assert_changes_kept = |test: &TestRepository| {
+            assert_eq!(head(test), Head::Branch("main".to_string()));
+            assert_eq!(test.git(&["show", ":a.txt"]), "staged\n");
+            assert_eq!(test.read("a.txt"), "working\n");
+            assert_eq!(
+                test.git(&["status", "--porcelain"]),
+                "MM a.txt\nA  new.txt\n"
+            );
+        };
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(first));
+        assert!(!test.repository.root().join("b.txt").exists());
+        assert_changes_kept(&test);
+
+        action.redo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(tip));
+        assert_eq!(test.read("b.txt"), "b\n");
+        assert_changes_kept(&test);
+    }
+
+    #[test]
+    fn refuses_to_undo_a_fast_forward_over_edits_to_the_files_it_brought() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        let tip = test.commit_file("b.txt", "b\n", "Feature");
+        test.git(&["switch", "--quiet", "main"]);
+        test.repository.fast_forward("refs/heads/feature").unwrap();
+        test.write("b.txt", "edited\n");
+        let action = UndoableAction::FastForward {
+            branch: Some("main".to_string()),
+            from: first,
+            to: tip.clone(),
+        };
+
+        assert!(action.undo(&test.repository).is_err());
+        assert_eq!(test.repository.head_id(), Some(tip));
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.read("b.txt"), "edited\n");
+    }
+
+    #[test]
+    fn refuses_to_undo_a_fast_forward_while_a_merge_is_in_progress() {
+        use crate::git::PendingOperation;
+
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        let tip = test.commit_file("b.txt", "b\n", "Feature");
+        test.git(&["switch", "--quiet", "--create", "topic", &first]);
+        test.commit_file("c.txt", "c\n", "Topic");
+        test.git(&["switch", "--quiet", "main"]);
+        test.repository.fast_forward("refs/heads/feature").unwrap();
+        test.git(&["merge", "--quiet", "--no-ff", "--no-commit", "topic"]);
+        let action = UndoableAction::FastForward {
+            branch: Some("main".to_string()),
+            from: first,
+            to: tip.clone(),
+        };
+
+        assert!(action.undo(&test.repository).is_err());
+        assert_eq!(test.repository.head_id(), Some(tip));
+        assert_eq!(
+            test.repository.pending_operation(),
+            Some(PendingOperation::Merge)
+        );
+    }
+
+    #[test]
+    fn undoes_and_redoes_a_fast_forward_of_a_branch_named_like_a_tag() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["tag", "main"]);
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        let tip = test.commit_file("b.txt", "b\n", "Feature");
+        test.git(&["switch", "--quiet", "main"]);
+        test.repository.fast_forward("refs/heads/feature").unwrap();
+        let action = UndoableAction::FastForward {
+            branch: test.repository.current_branch(),
+            from: first.clone(),
+            to: tip.clone(),
+        };
+        let checked_out = |test: &TestRepository| test.git(&["symbolic-ref", "HEAD"]);
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(checked_out(&test), "refs/heads/main\n");
+        assert_eq!(test.repository.branch_tip("main").unwrap(), first);
+
+        action.redo(&test.repository).unwrap();
+        assert_eq!(checked_out(&test), "refs/heads/main\n");
+        assert_eq!(test.repository.branch_tip("main").unwrap(), tip);
+        assert_eq!(test.git(&["branch", "--list", "heads/*"]), "");
     }
 
     #[test]
