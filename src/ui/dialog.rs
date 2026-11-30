@@ -2,20 +2,30 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::dialog::{Dialog, DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div, px,
+    App, AppContext, Context, Div, Entity, Focusable, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, Render, SharedString, Styled, Window, div, px,
 };
 
 use crate::theme::Palette;
 
 const PROMPT_WIDTH: f32 = 420.;
 const CLOSE_BUTTON_OUTSET: f32 = 8.;
+const DISMISS_CONTEXT: &str = "DialogDismiss";
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("enter", Cancel, Some(DISMISS_CONTEXT))]);
+}
+
+fn dismiss_control(close: DialogClose) -> Div {
+    div().key_context(DISMISS_CONTEXT).child(close)
+}
 
 pub fn confirm_footer(confirm_label: &'static str) -> DialogFooter {
     choice_footer(confirm_label, ButtonVariant::Primary)
@@ -27,11 +37,9 @@ pub fn destructive_footer(confirm_label: &'static str) -> DialogFooter {
 
 fn choice_footer(confirm_label: &'static str, variant: ButtonVariant) -> DialogFooter {
     DialogFooter::new()
-        .child(
-            div().child(
-                DialogClose::new().trigger(|button| button.cursor_pointer().label("Cancel")),
-            ),
-        )
+        .child(dismiss_control(
+            DialogClose::new().trigger(|button| button.cursor_pointer().label("Cancel")),
+        ))
         .child(
             div().child(
                 DialogAction::new().child(
@@ -56,16 +64,18 @@ impl TitleWithClose for Dialog {
                 .gap_2()
                 .justify_between()
                 .child(div().min_w_0().child(title.into()))
-                .child(div().flex_shrink_0().mr(px(-CLOSE_BUTTON_OUTSET)).child(
-                    DialogClose::new().trigger(|button| {
+                .child(
+                    dismiss_control(DialogClose::new().trigger(|button| {
                         button
                             .cursor_pointer()
                             .small()
                             .ghost()
                             .icon(IconName::Close)
                             .accessibility_label("Close")
-                    }),
-                )),
+                    }))
+                    .flex_shrink_0()
+                    .mr(px(-CLOSE_BUTTON_OUTSET)),
+                ),
         )
     }
 }
@@ -142,5 +152,119 @@ impl Render for TextPromptView {
                     .clone()
                     .map(|error| div().text_sm().text_color(danger).child(error)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui_kit::component::WindowExt;
+    use gpui_kit::test::{TestAppContextExt, TestQueryExt, TestWindowExt};
+    use gpui_kit::{
+        AnyWindowHandle, App, AppContext, ClickEvent, Context, IntoElement, Render, TestAppContext,
+        Window, WindowOptions, div,
+    };
+
+    use super::{TitleWithClose, confirm_footer, destructive_footer};
+    use crate::ui;
+
+    type Confirmations = Rc<Cell<usize>>;
+
+    struct Host;
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn counting(
+        confirmations: &Confirmations,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static {
+        let confirmations = confirmations.clone();
+        move |_, _, _| {
+            confirmations.set(confirmations.get() + 1);
+            true
+        }
+    }
+
+    fn open_alert(confirmations: Confirmations, window: &mut Window, cx: &mut App) {
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            alert
+                .title("Discard all changes")
+                .footer(destructive_footer("Discard all"))
+                .on_ok(counting(&confirmations))
+        });
+    }
+
+    fn open_dialog_with_close(confirmations: Confirmations, window: &mut Window, cx: &mut App) {
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title_with_close("Create branch")
+                .footer(confirm_footer("Create branch"))
+                .on_ok(counting(&confirmations))
+        });
+    }
+
+    fn open_host(cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.update(|cx| {
+            ui::init(cx);
+            let (handle, _) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Host))
+                    .unwrap();
+            handle
+        })
+    }
+
+    async fn wait_for_dialog(handle: AnyWindowHandle, shown: bool, cx: &mut TestAppContext) {
+        cx.wait_for(handle, Duration::from_secs(1), move |window, _| {
+            window.try_find("dialog").is_some() == shown
+        })
+        .await;
+    }
+
+    async fn confirmations_after_enter(
+        open: fn(Confirmations, &mut Window, &mut App),
+        tabs: usize,
+        focused: &str,
+        cx: &mut TestAppContext,
+    ) -> usize {
+        let confirmations = Confirmations::default();
+        let handle = open_host(cx);
+        let opened = confirmations.clone();
+        cx.update_window(handle, |_, window, cx| open(opened, window, cx))
+            .unwrap();
+        wait_for_dialog(handle, true, cx).await;
+        cx.update_window(handle, |_, window, cx| {
+            for _ in 0..tabs {
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find_by_label(focused).focused(), Some(true));
+            window.press("enter", cx);
+        })
+        .unwrap();
+        wait_for_dialog(handle, false, cx).await;
+        confirmations.get()
+    }
+
+    #[gpui_kit::test]
+    async fn enter_on_the_focused_cancel_button_closes_the_dialog(cx: &mut TestAppContext) {
+        let confirmations = confirmations_after_enter(open_alert, 1, "Cancel", cx).await;
+        assert_eq!(confirmations, 0);
+    }
+
+    #[gpui_kit::test]
+    async fn enter_on_the_focused_close_button_closes_the_dialog(cx: &mut TestAppContext) {
+        let confirmations = confirmations_after_enter(open_dialog_with_close, 1, "Close", cx).await;
+        assert_eq!(confirmations, 0);
+    }
+
+    #[gpui_kit::test]
+    async fn enter_on_the_focused_confirm_button_confirms_the_dialog(cx: &mut TestAppContext) {
+        let confirmations = confirmations_after_enter(open_alert, 2, "Discard all", cx).await;
+        assert_eq!(confirmations, 1);
     }
 }
