@@ -8,7 +8,7 @@ use gpui_kit::{App, AppContext, ParentElement, SharedString, Styled, Window, div
 
 use crate::git::askpass::PromptRequest;
 use crate::theme::Palette;
-use crate::ui::dialog::confirm_footer;
+use crate::ui::dialog::{TitleWithClose, confirm_footer};
 
 const DIALOG_WIDTH: f32 = 460.;
 const ACCEPTED: &str = "yes";
@@ -60,7 +60,7 @@ fn open_prompt(request: PromptRequest, window: &mut Window, cx: &mut App) {
         let accepted = pending.clone();
         let dismissed = pending.clone();
         dialog
-            .title("Authentication required")
+            .title_with_close("Authentication required")
             .width(px(DIALOG_WIDTH))
             .child(
                 v_flex()
@@ -93,7 +93,7 @@ fn open_confirmation(request: PromptRequest, window: &mut Window, cx: &mut App) 
         let accepted = pending.clone();
         let dismissed = pending.clone();
         dialog
-            .title("Unknown host")
+            .title_with_close("Unknown host")
             .keyboard(false)
             .width(px(DIALOG_WIDTH))
             .child(

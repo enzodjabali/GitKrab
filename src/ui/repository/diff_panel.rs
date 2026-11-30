@@ -8,7 +8,7 @@ use gpui_kit::component::diff::{
     DiffSide, DiffState,
 };
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable,
@@ -18,6 +18,7 @@ use gpui_kit::{
 
 use crate::git::{ConflictSide, Hunk, HunkLine, HunkSide, short_id};
 use crate::theme::{Palette, code_font_size};
+use crate::ui::clickable::Clickable;
 use crate::ui::repository::blame_view::BlameView;
 use crate::ui::repository::file_history::FileHistoryList;
 use crate::ui::repository::file_list::{change_color, change_icon};
@@ -439,6 +440,7 @@ impl DiffPanel {
             let store = self.store.clone();
             let path = path.to_string();
             Button::new(id)
+                .cursor_pointer()
                 .small()
                 .label(label)
                 .on_click(move |_, _, cx| {
@@ -470,6 +472,7 @@ impl DiffPanel {
             .when(can_mark_resolved, |bar| {
                 bar.child(
                     Button::new("mark-resolved")
+                        .cursor_pointer()
                         .small()
                         .primary()
                         .label("Mark as resolved")
@@ -523,6 +526,7 @@ impl DiffPanel {
             .child(div().flex_1().text_color(palette.text).child(summary))
             .child(
                 Button::new("take-current")
+                    .cursor_pointer()
                     .small()
                     .label("Take all current")
                     .on_click(cx.listener(|panel, _, _, cx| {
@@ -531,6 +535,7 @@ impl DiffPanel {
             )
             .child(
                 Button::new("take-incoming")
+                    .cursor_pointer()
                     .small()
                     .label("Take all incoming")
                     .on_click(cx.listener(|panel, _, _, cx| {
@@ -542,7 +547,7 @@ impl DiffPanel {
                     .small()
                     .primary()
                     .label("Mark as resolved")
-                    .disabled(unresolved > 0)
+                    .clickable_when(unresolved == 0)
                     .on_click(cx.listener(|panel, _, _, cx| panel.save_resolution(cx))),
             )
             .into_any_element()
@@ -608,6 +613,7 @@ impl DiffPanel {
             .children(self.render_view_switch(cx))
             .child(
                 Button::new("close-diff")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(IconName::X)
@@ -675,6 +681,7 @@ impl DiffPanel {
             .border_color(palette.separator)
             .child(
                 Button::new("previous-change")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(IconName::ArrowUp)
@@ -687,6 +694,7 @@ impl DiffPanel {
             )
             .child(
                 Button::new("next-change")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(IconName::ArrowDown)
@@ -810,6 +818,7 @@ fn hunk_actions(
          run: fn(&mut RepositoryStore, usize, &mut Context<RepositoryStore>)| {
             let store = store.clone();
             Button::new((id, index))
+                .cursor_pointer()
                 .small()
                 .outline()
                 .label(label)

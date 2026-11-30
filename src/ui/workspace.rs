@@ -202,6 +202,7 @@ impl Workspace {
             )
             .child(
                 Button::new("close-missing-repository")
+                    .cursor_pointer()
                     .label("Close the tab")
                     .on_click(move |_, _, cx| {
                         let closed = closed.clone();

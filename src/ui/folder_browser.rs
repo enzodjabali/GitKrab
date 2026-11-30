@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::theme::Palette;
-use crate::ui::dialog::confirm_footer;
+use crate::ui::dialog::{TitleWithClose, confirm_footer};
 
 const DIALOG_WIDTH: f32 = 520.;
 const LIST_HEIGHT: f32 = 320.;
@@ -56,7 +56,7 @@ fn open_folder_browser(on_picked: FolderPicked, window: &mut Window, cx: &mut Ap
         let browser_to_confirm = browser.clone();
         let on_picked = on_picked.clone();
         dialog
-            .title("Choose a folder")
+            .title_with_close("Choose a folder")
             .width(px(DIALOG_WIDTH))
             .child(browser.clone())
             .on_ok(move |_, window, cx| {
@@ -193,6 +193,7 @@ impl Render for FolderBrowser {
             )
             .child(
                 Checkbox::new("show-hidden")
+                    .cursor_pointer()
                     .label("Show hidden folders")
                     .checked(self.show_hidden)
                     .on_click(cx.listener(|browser, checked: &bool, window, cx| {

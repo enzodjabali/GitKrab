@@ -1,12 +1,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::WindowExt;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::dialog::{Dialog, DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, SharedString,
     Styled, Window, div, px,
@@ -15,13 +15,59 @@ use gpui_kit::{
 use crate::theme::Palette;
 
 const PROMPT_WIDTH: f32 = 420.;
+const CLOSE_BUTTON_OUTSET: f32 = 8.;
 
 pub fn confirm_footer(confirm_label: &'static str) -> DialogFooter {
+    choice_footer(confirm_label, ButtonVariant::Primary)
+}
+
+pub fn destructive_footer(confirm_label: &'static str) -> DialogFooter {
+    choice_footer(confirm_label, ButtonVariant::Danger)
+}
+
+fn choice_footer(confirm_label: &'static str, variant: ButtonVariant) -> DialogFooter {
     DialogFooter::new()
-        .child(div().child(DialogClose::new().trigger(|button| button.label("Cancel"))))
-        .child(div().child(
-            DialogAction::new().child(Button::new("confirm").primary().label(confirm_label)),
-        ))
+        .child(
+            div().child(
+                DialogClose::new().trigger(|button| button.cursor_pointer().label("Cancel")),
+            ),
+        )
+        .child(
+            div().child(
+                DialogAction::new().child(
+                    Button::new("confirm")
+                        .cursor_pointer()
+                        .with_variant(variant)
+                        .label(confirm_label),
+                ),
+            ),
+        )
+}
+
+pub trait TitleWithClose {
+    fn title_with_close(self, title: impl Into<SharedString>) -> Self;
+}
+
+impl TitleWithClose for Dialog {
+    fn title_with_close(self, title: impl Into<SharedString>) -> Self {
+        self.close_button(false).title(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .justify_between()
+                .child(div().min_w_0().child(title.into()))
+                .child(div().flex_shrink_0().mr(px(-CLOSE_BUTTON_OUTSET)).child(
+                    DialogClose::new().trigger(|button| {
+                        button
+                            .cursor_pointer()
+                            .small()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .accessibility_label("Close")
+                    }),
+                )),
+        )
+    }
 }
 
 pub struct TextPrompt {
@@ -47,7 +93,7 @@ pub fn open_text_prompt(
         let submitted_view = view.clone();
         let on_submit = on_submit.clone();
         dialog
-            .title(prompt.title)
+            .title_with_close(prompt.title)
             .width(px(PROMPT_WIDTH))
             .child(view.clone())
             .on_ok(move |_, window, cx| {

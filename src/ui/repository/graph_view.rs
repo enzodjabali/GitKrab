@@ -8,7 +8,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla,
@@ -22,6 +22,7 @@ use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
 use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
+use crate::ui::clickable::Clickable;
 use crate::ui::repository::graph_canvas::{
     BAND_INSET, GraphColumn, NodeKind, ROW_HEIGHT, RowPainter,
 };
@@ -190,7 +191,7 @@ impl GraphView {
                     .small()
                     .icon(IconName::ChevronUp)
                     .tooltip("Previous result")
-                    .disabled(!has_matches)
+                    .clickable_when(has_matches)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.store
                             .update(cx, |store, cx| store.select_previous_match(cx));
@@ -202,7 +203,7 @@ impl GraphView {
                     .small()
                     .icon(IconName::ChevronDown)
                     .tooltip("Next result")
-                    .disabled(!has_matches)
+                    .clickable_when(has_matches)
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.store
                             .update(cx, |store, cx| store.select_next_match(cx));
@@ -210,6 +211,7 @@ impl GraphView {
             )
             .child(
                 Button::new("close-search")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(IconName::X)

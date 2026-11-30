@@ -209,6 +209,7 @@ impl Sidebar {
                 let store = self.store.clone();
                 header.child(
                     Button::new("add-remote")
+                        .cursor_pointer()
                         .ghost()
                         .xsmall()
                         .icon(IconName::Plus)
@@ -223,6 +224,7 @@ impl Sidebar {
                 let store = self.store.clone();
                 header.child(
                     Button::new("update-submodules")
+                        .cursor_pointer()
                         .ghost()
                         .xsmall()
                         .icon(IconName::RefreshCw)
@@ -394,6 +396,7 @@ impl Sidebar {
             })
             .child(
                 Button::new(("toggle-visibility", index))
+                    .cursor_pointer()
                     .ghost()
                     .xsmall()
                     .icon(icon)
@@ -420,6 +423,7 @@ impl Sidebar {
             .child(div().flex_1().truncate().child("The graph is filtered"))
             .child(
                 Button::new("show-every-reference")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .label("Show all")

@@ -111,6 +111,7 @@ impl RenderOnce for TabBar {
             )
             .child(
                 Button::new("new-tab")
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .mx_1()
@@ -209,6 +210,7 @@ fn repository_tab(
                 })
                 .child(
                     Button::new(("close-tab", index))
+                        .cursor_pointer()
                         .ghost()
                         .xsmall()
                         .icon(IconName::X)
@@ -325,6 +327,7 @@ fn folder_tab(
         })
         .child(
             Button::new(("folder-button", index))
+                .cursor_pointer()
                 .ghost()
                 .small()
                 .mx_1()
@@ -353,6 +356,7 @@ fn folder_tab(
         )
         .children(closed.map(|closed| {
             Button::new(("close-folder-tab", index))
+                .cursor_pointer()
                 .ghost()
                 .xsmall()
                 .mr_1()
