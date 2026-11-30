@@ -12,9 +12,12 @@ impl Repository {
     }
 
     pub fn stash_push(&self, message: &str) -> GitResult<()> {
-        let command = self
-            .git()
-            .args(["stash", "push", "--quiet", "--include-untracked"]);
+        let command = self.git().args(["stash", "push", "--quiet"]);
+        let command = if self.hides_untracked_files() {
+            command
+        } else {
+            command.arg("--include-untracked")
+        };
         if message.trim().is_empty() {
             command.run()
         } else {
@@ -89,6 +92,22 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert!(left[0].message.ends_with("Keep this one"));
         assert!(test.repository.stash_reference(&old).is_err());
+    }
+
+    #[test]
+    fn stashing_leaves_the_untracked_files_the_repository_hides_on_disk() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["config", "status.showUntrackedFiles", "no"]);
+        test.write("a.txt", "changed\n");
+        test.write(".ssh/id_ed25519", "private\n");
+
+        test.repository.stash_push("").unwrap();
+
+        assert_eq!(test.read("a.txt"), "a\n");
+        assert!(test.repository.root().join(".ssh/id_ed25519").exists());
+        test.repository.stash_pop("stash@{0}").unwrap();
+        assert_eq!(test.read("a.txt"), "changed\n");
     }
 
     #[test]
