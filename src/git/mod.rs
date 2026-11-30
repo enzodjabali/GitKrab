@@ -5,6 +5,7 @@ mod changes;
 mod command;
 mod conflict;
 mod diff;
+mod directories;
 mod error;
 mod file_history;
 mod identity;
