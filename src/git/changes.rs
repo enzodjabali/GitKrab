@@ -15,6 +15,7 @@ const WHOLE_WORK_TREE: &str = ":/";
 const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
 const KEPT_STASH_MESSAGE: &str = "Changes gitrsui could not put back";
 const INDEX_FILE_VARIABLE: &str = "GIT_INDEX_FILE";
+const SUBMODULE_MODE: &str = "160000 ";
 const LINE_BREAKS: [char; 2] = ['\n', '\r'];
 const PATTERN_SPECIAL_CHARACTERS: [char; 5] = ['\\', '*', '?', '[', ']'];
 
@@ -123,6 +124,11 @@ impl Repository {
                 "Discarding these changes would delete {parent}, which now stands where a folder was"
             )));
         }
+        if let Some(submodule) = self.first_submodule_among(&tracked)? {
+            return Err(GitError::Io(format!(
+                "{submodule} is a submodule, use Update in the Submodules section to bring it back to its recorded commit"
+            )));
+        }
         let snapshot = DiscardSnapshot {
             tracked: self.snapshot_into_tree(&["--add", "--remove"], &tracked)?,
             untracked: self.snapshot_into_tree(&["--add"], &new_files)?,
@@ -178,6 +184,25 @@ impl Repository {
                 .run()?;
         }
         Ok(())
+    }
+
+    fn first_submodule_among<'a>(&self, paths: &[&'a str]) -> GitResult<Option<&'a str>> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let entries = self
+            .git()
+            .args(["ls-files", "--stage", "-z"])
+            .literal_paths(paths)
+            .text()?;
+        let submodules: HashSet<&str> = entries
+            .split('\0')
+            .filter_map(|entry| {
+                let (description, path) = entry.split_once('\t')?;
+                description.starts_with(SUBMODULE_MODE).then_some(path)
+            })
+            .collect();
+        Ok(paths.iter().copied().find(|path| submodules.contains(path)))
     }
 
     fn edited_in_working_tree(&self, paths: &[&str]) -> GitResult<bool> {
@@ -1007,6 +1032,37 @@ mod tests {
         assert_eq!(test.read("docs"), "notes\n");
         assert_eq!(test.read("tool/output.txt"), "output\n");
         assert!(test.repository.stashes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn refuses_to_discard_the_new_commits_of_a_submodule() {
+        let dependency = TestRepository::new();
+        let first = dependency.commit_file("lib.txt", "one\n", "First");
+        dependency.commit_file("lib.txt", "two\n", "Second");
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let url = dependency.repository.root().display().to_string();
+        test.git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            &url,
+            "libs/dep",
+        ]);
+        test.git(&["-C", "libs/dep", "checkout", "--quiet", "--detach", &first]);
+        test.git(&["add", "libs/dep"]);
+        test.git(&["commit", "--quiet", "-m", "Add the dependency"]);
+        test.git(&["-C", "libs/dep", "checkout", "--quiet", "--detach", "main"]);
+        let changes = status(&test).unstaged;
+        assert_eq!(paths(&changes), vec!["libs/dep"]);
+
+        let error = test.repository.discard(&changes).unwrap_err();
+
+        assert!(error.to_string().contains("libs/dep"), "{error}");
+        assert_eq!(status(&test).unstaged, changes);
+        assert_eq!(test.read("libs/dep/lib.txt"), "two\n");
     }
 
     #[test]
