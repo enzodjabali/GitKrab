@@ -612,6 +612,83 @@ mod tests {
         assert_local_files(&test);
     }
 
+    #[test]
+    fn undoing_a_hard_reset_restores_what_stands_where_tracked_files_were_deleted() {
+        let test = TestRepository::new();
+        test.write("docs/guide.txt", "guide\n");
+        test.write("tool", "tool\n");
+        test.write(".env", "API_KEY=placeholder\n");
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("notes/todo.txt", "todo\n", "Second");
+        std::fs::remove_dir_all(test.repository.root().join("docs")).unwrap();
+        test.write("docs", "local docs\n");
+        std::fs::remove_file(test.repository.root().join("tool")).unwrap();
+        test.write("tool/output.txt", "local output\n");
+        std::fs::remove_dir_all(test.repository.root().join("notes")).unwrap();
+        test.write("notes", "local notes\n");
+        test.git(&["rm", "--quiet", "--cached", "--", ".env"]);
+        test.write(".env", "API_KEY=secret\n");
+        let status = |test: &TestRepository| {
+            test.git(&["status", "--porcelain=v2", "--untracked-files=all"])
+        };
+        let local_status = status(&test);
+        let assert_local_files = |test: &TestRepository| {
+            assert_eq!(test.read("docs"), "local docs\n");
+            assert_eq!(test.read("tool/output.txt"), "local output\n");
+            assert_eq!(test.read("notes"), "local notes\n");
+            assert_eq!(test.read(".env"), "API_KEY=secret\n");
+            assert_eq!(status(test), local_status);
+            assert!(test.repository.stashes().unwrap().is_empty());
+        };
+        let assert_first_files = |test: &TestRepository| {
+            assert_eq!(test.read("docs/guide.txt"), "guide\n");
+            assert_eq!(test.read("tool"), "tool\n");
+            assert_eq!(test.read(".env"), "API_KEY=placeholder\n");
+            assert!(!test.repository.root().join("notes").exists());
+        };
+
+        let action = reset_with_snapshot(&test.repository, &first, ResetMode::Hard).unwrap();
+        assert_first_files(&test);
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second.clone()));
+        assert_local_files(&test);
+
+        let action = action.redo(&test.repository).unwrap();
+        assert_first_files(&test);
+
+        action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_local_files(&test);
+    }
+
+    #[test]
+    fn undoing_a_hard_reset_restores_what_stands_where_staged_deletions_were() {
+        let test = TestRepository::new();
+        test.write("docs/guide.txt", "guide\n");
+        test.write("tool", "tool\n");
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("b.txt", "b\n", "Second");
+        test.git(&["rm", "--quiet", "-r", "--", "docs", "tool"]);
+        test.write("docs", "local docs\n");
+        test.write("tool/output.txt", "local output\n");
+        let local_status = test.git(&["status", "--porcelain=v2", "--untracked-files=all"]);
+
+        let action = reset_with_snapshot(&test.repository, &first, ResetMode::Hard).unwrap();
+        assert_eq!(test.read("docs/guide.txt"), "guide\n");
+        assert_eq!(test.read("tool"), "tool\n");
+
+        action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second));
+        assert_eq!(test.read("docs"), "local docs\n");
+        assert_eq!(test.read("tool/output.txt"), "local output\n");
+        assert_eq!(
+            test.git(&["status", "--porcelain=v2", "--untracked-files=all"]),
+            local_status
+        );
+        assert!(test.repository.stashes().unwrap().is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn undoes_a_hard_reset_over_more_untracked_files_than_a_command_line_holds() {
