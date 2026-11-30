@@ -7,7 +7,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
@@ -35,6 +35,7 @@ struct ListedFile {
 
 struct MessageEditor {
     commit: String,
+    original: String,
     summary: Entity<InputState>,
     description: Entity<TextareaState>,
 }
@@ -107,8 +108,10 @@ impl DetailsPanel {
                 .default_value(commit.body.clone())
         });
         summary.focus_handle(cx).focus(window, cx);
+        let original = full_message(&summary.read(cx).value(), &description.read(cx).value());
         self.editor = Some(MessageEditor {
             commit: commit.id.clone(),
+            original,
             summary,
             description,
         });
@@ -124,25 +127,23 @@ impl DetailsPanel {
         let Some(editor) = &self.editor else {
             return;
         };
-        let summary = editor.summary.read(cx).value().trim().to_string();
-        let description = editor.description.read(cx).value().trim().to_string();
-        if summary.is_empty() {
+        let summary = editor.summary.read(cx).value();
+        if summary.trim().is_empty() {
             return;
         }
-        let message = if description.is_empty() {
-            summary
-        } else {
-            format!("{summary}\n\n{description}")
-        };
-        let commit = editor.commit.clone();
-        self.editor = None;
-        self.store
-            .update(cx, |store, cx| store.update_message(commit, message, cx));
+        let message = full_message(&summary, &editor.description.read(cx).value());
+        let reworded = (message != editor.original).then(|| editor.commit.clone());
+        self.cancel_editing(cx);
+        if let Some(commit) = reworded {
+            self.store
+                .update(cx, |store, cx| store.update_message(commit, message, cx));
+        }
     }
 
     fn render_message(&self, commit: &Commit, cx: &Context<Self>) -> AnyElement {
         let palette = Palette::of(cx);
         if let Some(editor) = &self.editor {
+            let has_summary = !editor.summary.read(cx).value().trim().is_empty();
             return v_flex()
                 .m_2()
                 .gap_2()
@@ -163,6 +164,7 @@ impl DetailsPanel {
                                 .small()
                                 .primary()
                                 .label("Update message")
+                                .disabled(!has_summary)
                                 .on_click(cx.listener(|panel, _, _, cx| panel.update_message(cx))),
                         ),
                 )
@@ -491,6 +493,16 @@ fn summary_group(kind: ChangeKind) -> ChangeKind {
     }
 }
 
+fn full_message(summary: &str, description: &str) -> String {
+    let summary = summary.trim();
+    let description = description.trim();
+    if description.is_empty() {
+        summary.to_string()
+    } else {
+        format!("{summary}\n\n{description}")
+    }
+}
+
 impl Render for DetailsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
@@ -552,5 +564,20 @@ impl Render for DetailsPanel {
                         .vertical_scrollbar(&self.scroll_handle)
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_the_same_message_when_only_surrounding_whitespace_differs() {
+        let original = full_message("Fix A", "Because it broke.");
+
+        assert_eq!(original, "Fix A\n\nBecause it broke.");
+        assert_eq!(full_message(" Fix A ", "\nBecause it broke.\n\n"), original);
+        assert_ne!(full_message("Fix B", "Because it broke."), original);
+        assert_eq!(full_message("Fix A", " \n "), "Fix A");
     }
 }
