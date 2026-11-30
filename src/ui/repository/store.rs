@@ -141,11 +141,14 @@ impl RepositoryStore {
                     }
                     store.loading = false;
                     match loaded {
-                        Ok(snapshot) if snapshot == store.snapshot => store.follow_opened_file(cx),
+                        Ok(snapshot) if snapshot == store.snapshot => {
+                            store.follow_opened_file(false, cx)
+                        }
                         Ok(snapshot) => {
+                            let head_moved = snapshot.head_id != store.snapshot.head_id;
                             store.apply(snapshot);
                             store.load_commit_changes(cx);
-                            store.follow_opened_file(cx);
+                            store.follow_opened_file(head_moved, cx);
                         }
                         Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
                     }
