@@ -25,8 +25,8 @@ const DEFAULT_BRANCH: &str = "main";
 pub fn open_repository(path: &Path, window: &mut Window, cx: &mut App) {
     match Repository::open(path) {
         Ok(repository) => {
-            let root = repository.root().to_path_buf();
-            SettingsStore::update_profile(cx, |profile| profile.open_repository(&root));
+            let location = repository.location().to_path_buf();
+            SettingsStore::update_profile(cx, |profile| profile.open_repository(&location));
         }
         Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
     }

@@ -114,7 +114,7 @@ impl RepositoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let root = store.read(cx).repository().root().to_path_buf();
+        let location = store.read(cx).repository().location().to_path_buf();
         let store = store.downgrade();
         cx.spawn_in(window, async move |_, cx| {
             let mut last_fetch = Instant::now();
@@ -125,7 +125,7 @@ impl RepositoryView {
                     let interval = Duration::from_secs(u64::from(minutes) * SECONDS_PER_MINUTE);
                     let shown = SettingsStore::active_profile(cx)
                         .and_then(|profile| profile.active_repository.as_deref());
-                    let is_visible = window.is_window_active() && shown == Some(root.as_path());
+                    let is_visible = window.is_window_active() && shown == Some(location.as_path());
                     (is_visible, interval)
                 }) else {
                     break;
