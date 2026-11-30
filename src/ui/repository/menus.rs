@@ -3,16 +3,17 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, ClipboardItem, Context, Entity, SharedString, Window};
 
 use crate::git::{
-    Branch, ChangeKind, Commit, FileChange, Remote, RemoteBranch, ResetMode, Stash, Submodule,
-    SubmoduleState, Tag,
+    Branch, ChangeKind, Commit, FileChange, PullMode, Remote, RemoteBranch, ResetMode, Stash,
+    Submodule, SubmoduleState, Tag,
 };
 use crate::settings::SettingsStore;
 use crate::ui::repository::dialogs::{
     confirm, open_create_annotated_tag_dialog, open_create_branch_dialog, open_create_tag_dialog,
     open_remote_url_dialog, open_rename_branch_dialog, open_rename_remote_dialog,
+    open_set_upstream_dialog,
 };
 use crate::ui::repository::menu_entries::{
-    self, MenuAction, MenuEntry, MenuSection, commit_sections,
+    MenuAction, MenuEntry, MenuSection, branch_sections, commit_sections, remote_branch_sections,
 };
 use crate::ui::repository::rebase_dialog::open_rebase_dialog;
 use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
@@ -130,116 +131,100 @@ pub fn file_view_items(
     menu.item(copy("Copy the path", change.path.clone()))
 }
 
-fn current_name(store: &Store, cx: &App) -> String {
-    menu_entries::current_name(store.read(cx).snapshot())
-}
-
-fn integration_items(
+pub fn branch_menu(
     menu: PopupMenu,
     store: &Store,
-    name: &str,
-    reference: String,
-    cx: &App,
+    branch: &Branch,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let current = current_name(store, cx);
-    let merged = reference.clone();
-    let rebased = reference;
-    menu.item(run(
-        format!("Merge {name} into {current}"),
-        store,
-        move |store, cx| store.merge(merged.clone(), cx),
-    ))
-    .item(run(
-        format!("Rebase {current} onto {name}"),
-        store,
-        move |store, cx| store.rebase(rebased.clone(), cx),
-    ))
-}
-
-pub fn branch_menu(menu: PopupMenu, store: &Store, branch: &Branch, cx: &App) -> PopupMenu {
-    let name = branch.name.clone();
-    let mut menu = menu;
-    if !branch.is_head {
-        let checked_out = name.clone();
-        menu = menu.item(run("Checkout", store, move |store, cx| {
-            store.checkout_branch(checked_out.clone(), cx)
-        }));
-        menu = integration_items(menu, store, &name, branch.reference(), cx).separator();
-    }
-    let start_point = branch.reference();
-    let renamed = name.clone();
-    menu = menu
-        .item(open(
-            "Create branch here...",
-            store,
-            move |store, window, cx| {
-                open_create_branch_dialog(store, start_point.clone(), window, cx)
-            },
-        ))
-        .item(open("Rename...", store, move |store, window, cx| {
-            open_rename_branch_dialog(store, renamed.clone(), window, cx)
-        }));
-    if !branch.is_head {
-        let deleted = branch.clone();
-        menu = menu.item(open(
-            format!("Delete {name}"),
-            store,
-            move |store, window, cx| {
-                let deleted = deleted.clone();
-                confirm(
-                    "Delete the branch",
-                    format!("Delete the local branch {}?", deleted.name),
-                    "Delete",
-                    window,
-                    cx,
-                    move |cx| {
-                        let deleted = deleted.clone();
-                        store.update(cx, |store, cx| store.delete_branch(deleted, cx));
-                    },
-                );
-            },
-        ));
-    }
-    menu.separator().item(copy("Copy branch name", name))
+    let sections = branch_sections(store.read(cx).snapshot(), branch);
+    sections_menu(menu, store, sections, window, cx)
 }
 
 pub fn remote_branch_menu(
     menu: PopupMenu,
     store: &Store,
     branch: &RemoteBranch,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let full_name = branch.full_name();
-    let checked_out = branch.clone();
-    let deleted = branch.clone();
-    let menu = menu.item(run("Checkout", store, move |store, cx| {
-        store.checkout_remote_branch(checked_out.clone(), cx)
-    }));
-    integration_items(menu, store, &full_name, branch.reference(), cx)
-        .separator()
-        .item(open(
-            format!("Delete {full_name}"),
-            store,
-            move |store, window, cx| {
-                let deleted = deleted.clone();
-                confirm(
-                    "Delete the remote branch",
-                    format!(
-                        "Delete {} from {}? This cannot be undone.",
-                        deleted.name, deleted.remote
-                    ),
-                    "Delete",
-                    window,
-                    cx,
-                    move |cx| {
-                        let deleted = deleted.clone();
-                        store.update(cx, |store, cx| store.delete_remote_branch(deleted, cx));
-                    },
-                );
-            },
-        ))
-        .separator()
-        .item(copy("Copy branch name", full_name))
+    let sections = remote_branch_sections(store.read(cx).snapshot(), branch);
+    sections_menu(menu, store, sections, window, cx)
+}
+
+fn delete_branch(store: Store, branch: Branch, window: &mut Window, cx: &mut App) {
+    if refuse_deleting_checked_out(&store, &branch, cx) {
+        return;
+    }
+    confirm(
+        "Delete the branch",
+        format!("Delete the local branch {}?", branch.name),
+        "Delete",
+        window,
+        cx,
+        move |cx| {
+            let branch = branch.clone();
+            store.update(cx, |store, cx| store.delete_branch(branch, cx));
+        },
+    );
+}
+
+fn delete_remote_branch(store: Store, branch: RemoteBranch, window: &mut Window, cx: &mut App) {
+    confirm(
+        "Delete the remote branch",
+        format!(
+            "Delete {} from {}? This cannot be undone.",
+            branch.name, branch.remote
+        ),
+        "Delete",
+        window,
+        cx,
+        move |cx| {
+            let branch = branch.clone();
+            store.update(cx, |store, cx| store.delete_remote_branch(branch, cx));
+        },
+    );
+}
+
+fn delete_branch_and_remote(
+    store: Store,
+    branch: Branch,
+    remote: RemoteBranch,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if refuse_deleting_checked_out(&store, &branch, cx) {
+        return;
+    }
+    confirm(
+        "Delete the branches",
+        format!(
+            "Delete the local branch {} and {} from {}? Deleting it from {} cannot be undone.",
+            branch.name, remote.name, remote.remote, remote.remote
+        ),
+        "Delete",
+        window,
+        cx,
+        move |cx| {
+            let branch = branch.clone();
+            let remote = remote.clone();
+            store.update(cx, |store, cx| {
+                store.delete_branch_and_remote(branch, remote, cx)
+            });
+        },
+    );
+}
+
+fn refuse_deleting_checked_out(store: &Store, branch: &Branch, cx: &mut App) -> bool {
+    if branch.is_head {
+        let message = format!(
+            "{} is checked out, check out another branch before deleting it",
+            branch.name
+        );
+        store.update(cx, |store, cx| store.report_failure(message, cx));
+    }
+    branch.is_head
 }
 
 pub fn tag_menu(menu: PopupMenu, store: &Store, tag: &Tag, cx: &App) -> PopupMenu {
@@ -400,9 +385,34 @@ fn entry_item(
 ) -> PopupMenu {
     let label = entry.label;
     match entry.action {
+        MenuAction::Pull => menu.item(run(label, store, |store, cx| {
+            store.pull(PullMode::FastForwardIfPossible, cx)
+        })),
+        MenuAction::Push(branch) => menu.item(run(label, store, move |store, cx| {
+            store.push_branch(branch.clone(), cx)
+        })),
+        MenuAction::SetUpstream(branch) => {
+            menu.item(open(label, store, move |store, window, cx| {
+                open_set_upstream_dialog(store, branch.clone(), window, cx)
+            }))
+        }
+        MenuAction::FastForward(reference) => menu.item(run(label, store, move |store, cx| {
+            store.fast_forward(reference.clone(), cx)
+        })),
+        MenuAction::Merge(reference) => menu.item(run(label, store, move |store, cx| {
+            store.merge(reference.clone(), cx)
+        })),
         MenuAction::Rebase(onto) => menu.item(run(label, store, move |store, cx| {
             store.rebase(onto.clone(), cx)
         })),
+        MenuAction::CheckoutBranch(name) => menu.item(run(label, store, move |store, cx| {
+            store.checkout_branch(name.clone(), cx)
+        })),
+        MenuAction::CheckoutRemoteBranch(branch) => {
+            menu.item(run(label, store, move |store, cx| {
+                store.checkout_remote_branch(branch.clone(), cx)
+            }))
+        }
         MenuAction::CheckoutCommit(id) => menu.item(run(label, store, move |store, cx| {
             store.checkout_commit(id.clone(), cx)
         })),
@@ -424,6 +434,26 @@ fn entry_item(
         MenuAction::RebaseInteractively(id) => {
             menu.item(open(label, store, move |store, window, cx| {
                 open_rebase_dialog(store, id.clone(), window, cx)
+            }))
+        }
+        MenuAction::RenameBranch(name) => {
+            menu.item(open(label, store, move |store, window, cx| {
+                open_rename_branch_dialog(store, name.clone(), window, cx)
+            }))
+        }
+        MenuAction::DeleteBranch(branch) => {
+            menu.item(open(label, store, move |store, window, cx| {
+                delete_branch(store, branch.clone(), window, cx)
+            }))
+        }
+        MenuAction::DeleteRemoteBranch(branch) => {
+            menu.item(open(label, store, move |store, window, cx| {
+                delete_remote_branch(store, branch.clone(), window, cx)
+            }))
+        }
+        MenuAction::DeleteBranchAndRemote(branch, remote) => {
+            menu.item(open(label, store, move |store, window, cx| {
+                delete_branch_and_remote(store, branch.clone(), remote.clone(), window, cx)
             }))
         }
         MenuAction::Copy(text) => menu.item(copy(label, text)),

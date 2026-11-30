@@ -1,9 +1,16 @@
-use crate::git::Head;
+use crate::git::{Branch, Head, RemoteBranch};
 use crate::history::Snapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuAction {
+    Pull,
+    Push(String),
+    SetUpstream(Branch),
+    FastForward(String),
+    Merge(String),
     Rebase(String),
+    CheckoutBranch(String),
+    CheckoutRemoteBranch(RemoteBranch),
     CheckoutCommit(String),
     CreateBranch(String),
     CherryPick(String),
@@ -12,6 +19,10 @@ pub enum MenuAction {
     Revert(String),
     RebaseInteractively(String),
     Copy(String),
+    RenameBranch(String),
+    DeleteBranch(Branch),
+    DeleteRemoteBranch(RemoteBranch),
+    DeleteBranchAndRemote(Branch, RemoteBranch),
     CreateTag(String),
     CreateAnnotatedTag(String),
 }
@@ -61,6 +72,146 @@ pub fn commit_sections(snapshot: &Snapshot, commit: &str) -> Vec<MenuSection> {
             MenuAction::Copy(commit.to_string()),
         )],
         tag_creation(commit),
+    ]
+}
+
+pub fn branch_sections(snapshot: &Snapshot, branch: &Branch) -> Vec<MenuSection> {
+    let name = &branch.name;
+    let commit = &branch.target;
+    let remotes = remote_branches_beside(snapshot, branch);
+    let mut synchronization = Vec::new();
+    if branch.is_head && branch.upstream.is_some() && !branch.upstream_gone {
+        synchronization.push(entry("Pull (fast-forward if possible)", MenuAction::Pull));
+    }
+    if !snapshot.remotes.is_empty() {
+        synchronization.push(entry("Push", MenuAction::Push(name.clone())));
+        synchronization.push(entry(
+            "Set Upstream",
+            MenuAction::SetUpstream(branch.clone()),
+        ));
+    }
+    let integration = if branch.is_head {
+        Vec::new()
+    } else {
+        integration(snapshot, name, &branch.reference(), commit)
+    };
+    let mut checkout = Vec::new();
+    if !branch.is_head {
+        checkout.push(entry(
+            format!("Checkout {name}"),
+            MenuAction::CheckoutBranch(name.clone()),
+        ));
+    }
+    checkout.extend(remotes.iter().map(|remote| {
+        entry(
+            format!("Checkout {}", remote.full_name()),
+            MenuAction::CheckoutRemoteBranch((*remote).clone()),
+        )
+    }));
+    checkout.push(checkout_commit(commit));
+    let mut management = vec![
+        entry(
+            format!("Rename {name}"),
+            MenuAction::RenameBranch(name.clone()),
+        ),
+        entry(
+            format!("Delete {name}"),
+            MenuAction::DeleteBranch(branch.clone()),
+        ),
+    ];
+    management.extend(remotes.iter().map(|remote| {
+        entry(
+            format!("Delete {}", remote.full_name()),
+            MenuAction::DeleteRemoteBranch((*remote).clone()),
+        )
+    }));
+    management.extend(remotes.iter().map(|remote| {
+        entry(
+            format!("Delete {name} and {}", remote.full_name()),
+            MenuAction::DeleteBranchAndRemote(branch.clone(), (*remote).clone()),
+        )
+    }));
+    vec![
+        synchronization,
+        integration,
+        checkout,
+        commit_actions(snapshot, commit),
+        management,
+        copy_names("Copy branch name to clipboard", name, commit),
+        tag_creation(commit),
+    ]
+}
+
+pub fn remote_branch_sections(snapshot: &Snapshot, branch: &RemoteBranch) -> Vec<MenuSection> {
+    let name = branch.full_name();
+    let commit = &branch.target;
+    vec![
+        integration(snapshot, &name, &branch.reference(), commit),
+        vec![
+            entry(
+                format!("Checkout {name}"),
+                MenuAction::CheckoutRemoteBranch(branch.clone()),
+            ),
+            checkout_commit(commit),
+        ],
+        commit_actions(snapshot, commit),
+        vec![entry(
+            format!("Delete {name}"),
+            MenuAction::DeleteRemoteBranch(branch.clone()),
+        )],
+        copy_names("Copy branch name to clipboard", &name, commit),
+        tag_creation(commit),
+    ]
+}
+
+fn remote_branches_beside<'a>(snapshot: &'a Snapshot, branch: &Branch) -> Vec<&'a RemoteBranch> {
+    snapshot
+        .references
+        .remote_branches
+        .iter()
+        .filter(|remote| remote.name == branch.name && remote.target == branch.target)
+        .collect()
+}
+
+fn integration(snapshot: &Snapshot, name: &str, reference: &str, commit: &str) -> MenuSection {
+    let Some(head) = &snapshot.head else {
+        return Vec::new();
+    };
+    let current = current_name(snapshot);
+    let mut section = Vec::new();
+    if can_fast_forward_to(snapshot, commit) {
+        section.push(entry(
+            format!("Fast-forward {current} to {name}"),
+            MenuAction::FastForward(reference.to_string()),
+        ));
+    }
+    section.push(entry(
+        format!("Merge {name} into {current}"),
+        MenuAction::Merge(reference.to_string()),
+    ));
+    if !matches!(head, Head::Unborn(_)) {
+        section.push(entry(
+            format!("Rebase {current} onto {name}"),
+            MenuAction::Rebase(reference.to_string()),
+        ));
+    }
+    section
+}
+
+fn can_fast_forward_to(snapshot: &Snapshot, commit: &str) -> bool {
+    match snapshot.head_id.as_deref() {
+        Some(head_id) => head_id != commit && snapshot.is_ancestor(head_id, commit),
+        None => matches!(snapshot.head, Some(Head::Unborn(_))),
+    }
+}
+
+fn copy_names(label: &str, name: &str, commit: &str) -> MenuSection {
+    vec![
+        entry(label, MenuAction::Copy(name.to_string())),
+        entry(
+            "Copy commit id to clipboard",
+            MenuAction::Copy(commit.to_string()),
+        ),
     ]
 }
 
@@ -157,6 +308,242 @@ mod tests {
             .filter(|section| !section.is_empty())
             .map(|section| section.iter().map(|entry| entry.label.as_str()).collect())
             .collect()
+    }
+
+    fn branch(snapshot: &Snapshot, name: &str) -> Branch {
+        snapshot
+            .references
+            .branches
+            .iter()
+            .find(|branch| branch.name == name)
+            .unwrap()
+            .clone()
+    }
+
+    fn remote_branch(snapshot: &Snapshot, name: &str) -> RemoteBranch {
+        snapshot
+            .references
+            .remote_branches
+            .iter()
+            .find(|branch| branch.full_name() == name)
+            .unwrap()
+            .clone()
+    }
+
+    fn published(test: &TestRepository, branch: &str) {
+        test.repository
+            .push_branch("origin", branch, branch, true, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn the_current_branch_beside_its_remote_branch_offers_the_full_menu() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        published(&test, "main");
+        test.git(&["switch", "--quiet", "--create", "dev"]);
+        test.commit_file("a.txt", "b\n", "Second");
+        published(&test, "dev");
+        let snapshot = snapshot(&test);
+
+        let sections = branch_sections(&snapshot, &branch(&snapshot, "dev"));
+
+        assert_eq!(
+            labels(&sections),
+            vec![
+                vec!["Pull (fast-forward if possible)", "Push", "Set Upstream"],
+                vec!["Checkout origin/dev", "Checkout this commit"],
+                vec![
+                    "Create branch here",
+                    "Reset dev to this commit",
+                    "Edit commit message",
+                    "Revert commit",
+                ],
+                vec![
+                    "Rename dev",
+                    "Delete dev",
+                    "Delete origin/dev",
+                    "Delete dev and origin/dev",
+                ],
+                vec![
+                    "Copy branch name to clipboard",
+                    "Copy commit id to clipboard"
+                ],
+                vec!["Create tag here", "Create annotated tag here"],
+            ]
+        );
+    }
+
+    #[test]
+    fn another_branch_ahead_of_the_current_one_can_be_fast_forwarded_to() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        test.commit_file("a.txt", "b\n", "Feature");
+        test.git(&["switch", "--quiet", "main"]);
+        let snapshot = snapshot(&test);
+
+        let sections = branch_sections(&snapshot, &branch(&snapshot, "feature"));
+
+        assert_eq!(
+            labels(&sections),
+            vec![
+                vec!["Push", "Set Upstream"],
+                vec![
+                    "Fast-forward main to feature",
+                    "Merge feature into main",
+                    "Rebase main onto feature",
+                ],
+                vec!["Checkout feature", "Checkout this commit"],
+                vec![
+                    "Create branch here",
+                    "Cherrypick commit",
+                    "Reset main to this commit",
+                    "Revert commit",
+                ],
+                vec!["Rename feature", "Delete feature"],
+                vec![
+                    "Copy branch name to clipboard",
+                    "Copy commit id to clipboard"
+                ],
+                vec!["Create tag here", "Create annotated tag here"],
+            ]
+        );
+        assert_eq!(
+            sections[1][0].action,
+            MenuAction::FastForward("refs/heads/feature".to_string())
+        );
+    }
+
+    #[test]
+    fn a_diverged_branch_cannot_be_fast_forwarded_to() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        test.commit_file("b.txt", "b\n", "Feature");
+        test.git(&["switch", "--quiet", "main"]);
+        test.commit_file("c.txt", "c\n", "Main");
+        let snapshot = snapshot(&test);
+
+        let sections = branch_sections(&snapshot, &branch(&snapshot, "feature"));
+
+        assert_eq!(
+            labels(&sections)[0],
+            vec!["Merge feature into main", "Rebase main onto feature"]
+        );
+    }
+
+    #[test]
+    fn the_current_branch_pulls_only_while_its_upstream_exists() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        published(&test, "main");
+        test.git(&["switch", "--quiet", "--create", "topic"]);
+        published(&test, "topic");
+        test.repository
+            .delete_remote_branch("origin", "topic")
+            .unwrap();
+        let snapshot = snapshot(&test);
+
+        let sections = branch_sections(&snapshot, &branch(&snapshot, "topic"));
+
+        assert_eq!(labels(&sections)[0], vec!["Push", "Set Upstream"]);
+    }
+
+    #[test]
+    fn a_branch_without_any_remote_cannot_be_pushed() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let snapshot = snapshot(&test);
+
+        let sections = branch_sections(&snapshot, &branch(&snapshot, "main"));
+
+        assert_eq!(labels(&sections)[0], vec!["Checkout this commit"]);
+    }
+
+    #[test]
+    fn a_remote_branch_offers_the_full_menu() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        published(&test, "main");
+        test.git(&["switch", "--quiet", "--create", "topic"]);
+        test.commit_file("a.txt", "b\n", "Topic");
+        published(&test, "topic");
+        test.git(&["switch", "--quiet", "main"]);
+        test.git(&["branch", "--quiet", "--delete", "--force", "topic"]);
+        let snapshot = snapshot(&test);
+
+        let sections = remote_branch_sections(&snapshot, &remote_branch(&snapshot, "origin/topic"));
+
+        assert_eq!(
+            labels(&sections),
+            vec![
+                vec![
+                    "Fast-forward main to origin/topic",
+                    "Merge origin/topic into main",
+                    "Rebase main onto origin/topic",
+                ],
+                vec!["Checkout origin/topic", "Checkout this commit"],
+                vec![
+                    "Create branch here",
+                    "Cherrypick commit",
+                    "Reset main to this commit",
+                    "Revert commit",
+                ],
+                vec!["Delete origin/topic"],
+                vec![
+                    "Copy branch name to clipboard",
+                    "Copy commit id to clipboard"
+                ],
+                vec!["Create tag here", "Create annotated tag here"],
+            ]
+        );
+        assert_eq!(
+            sections[4][0].action,
+            MenuAction::Copy("origin/topic".to_string())
+        );
+    }
+
+    #[test]
+    fn a_detached_head_integrates_branches_by_name() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.commit_file("a.txt", "b\n", "Second");
+        test.git(&["checkout", "--quiet", "--detach", &first]);
+        let snapshot = snapshot(&test);
+
+        let sections = branch_sections(&snapshot, &branch(&snapshot, "main"));
+
+        assert_eq!(
+            labels(&sections)[0..2],
+            [
+                vec![
+                    "Fast-forward HEAD to main",
+                    "Merge main into HEAD",
+                    "Rebase HEAD onto main",
+                ],
+                vec!["Checkout main", "Checkout this commit"],
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unborn_branch_can_take_another_branch_but_not_rebase_onto_it() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["checkout", "--quiet", "--orphan", "fresh"]);
+        let snapshot = snapshot(&test);
+
+        let sections = branch_sections(&snapshot, &branch(&snapshot, "main"));
+
+        assert_eq!(
+            labels(&sections)[0..3],
+            [
+                vec!["Fast-forward fresh to main", "Merge main into fresh"],
+                vec!["Checkout main", "Checkout this commit"],
+                vec!["Create branch here"],
+            ]
+        );
     }
 
     #[test]

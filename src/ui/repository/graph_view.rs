@@ -673,8 +673,10 @@ fn render_label(
     if label.kind == RefLabelKind::DetachedHead {
         return chip.into_any_element();
     }
-    chip.context_menu(move |menu, _, cx| label_menu(menu, &menu_store, &menu_label, cx))
-        .into_any_element()
+    chip.context_menu(move |menu, window, cx| {
+        label_menu(menu, &menu_store, &menu_label, window, cx)
+    })
+    .into_any_element()
 }
 
 fn activate_label(store: &Entity<RepositoryStore>, label: &RefLabel, cx: &mut App) {
@@ -698,9 +700,10 @@ fn label_menu(
     menu: PopupMenu,
     store: &Entity<RepositoryStore>,
     label: &RefLabel,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let references = &store.read(cx).snapshot().references;
+    let references = store.read(cx).snapshot().references.clone();
     match label.kind {
         RefLabelKind::Branch => {
             let branch = references
@@ -708,7 +711,7 @@ fn label_menu(
                 .iter()
                 .find(|branch| branch.name == label.name);
             match branch {
-                Some(branch) => branch_menu(menu, store, branch, cx),
+                Some(branch) => branch_menu(menu, store, branch, window, cx),
                 None => menu,
             }
         }
@@ -718,7 +721,7 @@ fn label_menu(
                 .iter()
                 .find(|branch| branch.full_name() == label.name);
             match branch {
-                Some(branch) => remote_branch_menu(menu, store, branch, cx),
+                Some(branch) => remote_branch_menu(menu, store, branch, window, cx),
                 None => menu,
             }
         }

@@ -10,7 +10,7 @@ use gpui_kit::{
     Styled, Window, div, px,
 };
 
-use crate::git::{Remote, Repository};
+use crate::git::{Branch, Remote, Repository};
 use crate::theme::Palette;
 use crate::ui::dialog::{TextPrompt, confirm_footer, open_text_prompt};
 use crate::ui::repository::store::{PushTarget, RepositoryStore};
@@ -124,15 +124,106 @@ pub fn open_upstream_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let remotes: Vec<String> = store
-        .read(cx)
-        .snapshot()
-        .remotes
+    let pushed = store.clone();
+    let form = UpstreamFields {
+        title: "Choose where to push".into(),
+        confirm_label: "Push",
+        remote: None,
+        remote_branch: branch.clone(),
+    };
+    open_upstream_form(
+        &store,
+        form,
+        window,
+        cx,
+        move |remote, remote_branch, cx| {
+            let target = PushTarget {
+                branch: branch.clone(),
+                remote,
+                remote_branch,
+            };
+            pushed.update(cx, |store, cx| store.push_to(target, true, false, cx));
+        },
+    );
+}
+
+pub fn open_set_upstream_dialog(
+    store: Entity<RepositoryStore>,
+    branch: Branch,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let remotes = remote_names(&store, cx);
+    let upstream = branch
+        .upstream
+        .as_deref()
+        .and_then(|upstream| split_upstream(upstream, &remotes));
+    let (remote, remote_branch) = match upstream {
+        Some((remote, remote_branch)) => (Some(remote), remote_branch),
+        None => (None, branch.name.clone()),
+    };
+    let form = UpstreamFields {
+        title: format!("Set the upstream of {}", branch.name).into(),
+        confirm_label: "Set upstream",
+        remote,
+        remote_branch,
+    };
+    let updated = store.clone();
+    open_upstream_form(
+        &store,
+        form,
+        window,
+        cx,
+        move |remote, remote_branch, cx| {
+            let name = branch.name.clone();
+            updated.update(cx, |store, cx| {
+                store.set_upstream(name, remote, remote_branch, cx)
+            });
+        },
+    );
+}
+
+fn split_upstream(upstream: &str, remotes: &[String]) -> Option<(String, String)> {
+    remotes
         .iter()
-        .map(|remote| remote.name.clone())
-        .collect();
-    let form = cx.new(|cx| UpstreamForm::new(remotes, &branch, window, cx));
+        .filter_map(|remote| {
+            let remote_branch = upstream.strip_prefix(remote.as_str())?.strip_prefix('/')?;
+            Some((remote.clone(), remote_branch.to_string()))
+        })
+        .max_by_key(|(remote, _)| remote.len())
+}
+
+fn remote_names(store: &Entity<RepositoryStore>, cx: &App) -> Vec<String> {
+    let remotes = &store.read(cx).snapshot().remotes;
+    remotes.iter().map(|remote| remote.name.clone()).collect()
+}
+
+struct UpstreamFields {
+    title: SharedString,
+    confirm_label: &'static str,
+    remote: Option<String>,
+    remote_branch: String,
+}
+
+fn open_upstream_form(
+    store: &Entity<RepositoryStore>,
+    fields: UpstreamFields,
+    window: &mut Window,
+    cx: &mut App,
+    on_submit: impl Fn(String, String, &mut App) + 'static,
+) {
+    let remotes = remote_names(store, cx);
+    let form = cx.new(|cx| {
+        UpstreamForm::new(
+            remotes,
+            fields.remote.as_deref(),
+            &fields.remote_branch,
+            window,
+            cx,
+        )
+    });
     let needs_focus = Cell::new(true);
+    let on_submit = Rc::new(on_submit);
     window.open_dialog(cx, move |dialog, window, cx| {
         if needs_focus.replace(false) {
             form.read(cx)
@@ -140,11 +231,10 @@ pub fn open_upstream_dialog(
                 .focus_handle(cx)
                 .focus(window, cx);
         }
-        let store = store.clone();
         let submitted_form = form.clone();
-        let branch = branch.clone();
+        let on_submit = on_submit.clone();
         dialog
-            .title("Choose where to push")
+            .title(fields.title.clone())
             .width(px(DIALOG_WIDTH))
             .child(form.clone())
             .on_ok(move |_, _, cx| {
@@ -156,15 +246,10 @@ pub fn open_upstream_dialog(
                 if remote_branch.is_empty() {
                     return false;
                 }
-                let target = PushTarget {
-                    branch: branch.clone(),
-                    remote,
-                    remote_branch,
-                };
-                store.update(cx, |store, cx| store.push_to(target, true, false, cx));
+                on_submit(remote, remote_branch, cx);
                 true
             })
-            .footer(confirm_footer("Push"))
+            .footer(confirm_footer(fields.confirm_label))
     });
 }
 
@@ -443,16 +528,18 @@ struct UpstreamForm {
 impl UpstreamForm {
     fn new(
         remotes: Vec<String>,
-        branch: &str,
+        remote: Option<&str>,
+        remote_branch: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let preferred = remote.unwrap_or("origin");
         let selected = remotes
             .iter()
-            .position(|remote| remote == "origin")
+            .position(|remote| remote == preferred)
             .unwrap_or(0);
         let remote_branch =
-            cx.new(|cx| InputState::new(window, cx).default_value(branch.to_string()));
+            cx.new(|cx| InputState::new(window, cx).default_value(remote_branch.to_string()));
         Self {
             remotes,
             selected,
@@ -490,6 +577,21 @@ impl Render for UpstreamForm {
 mod tests {
     use super::*;
     use crate::git::test_support::TestRepository;
+
+    #[test]
+    fn splits_an_upstream_on_the_remote_with_the_longest_matching_name() {
+        let remotes = vec!["origin".to_string(), "origin/mirror".to_string()];
+
+        assert_eq!(
+            split_upstream("origin/feature/login", &remotes),
+            Some(("origin".to_string(), "feature/login".to_string()))
+        );
+        assert_eq!(
+            split_upstream("origin/mirror/main", &remotes),
+            Some(("origin/mirror".to_string(), "main".to_string()))
+        );
+        assert_eq!(split_upstream("main", &remotes), None);
+    }
 
     #[test]
     fn turns_spaces_into_dashes_in_branch_names() {

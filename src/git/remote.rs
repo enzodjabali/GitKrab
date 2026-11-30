@@ -390,6 +390,38 @@ mod tests {
     }
 
     #[test]
+    fn sets_an_upstream_that_is_fetched_or_not_pushed_yet() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+        test.repository
+            .create_branch("feature", "HEAD", false)
+            .unwrap();
+
+        test.repository
+            .set_upstream_branch("feature", "origin", "main")
+            .unwrap();
+        assert_eq!(
+            branch(&test, "feature").upstream.as_deref(),
+            Some("origin/main")
+        );
+
+        test.repository
+            .set_upstream_branch("feature", "origin", "feature")
+            .unwrap();
+        assert_eq!(
+            test.git(&["config", "branch.feature.merge"]).trim(),
+            "refs/heads/feature"
+        );
+        assert_eq!(
+            test.repository.push_destination("feature").unwrap(),
+            Some(("origin".to_string(), "feature".to_string()))
+        );
+    }
+
+    #[test]
     fn fetches_and_pulls_what_others_pushed() {
         let test = TestRepository::with_remote();
         test.commit_file("a.txt", "a\n", "First");
