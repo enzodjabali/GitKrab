@@ -76,6 +76,7 @@ impl Render for Onboarding {
                     .child(self.form.clone())
                     .child(
                         Button::new("create-profile")
+                            .cursor_pointer()
                             .primary()
                             .label("Create profile")
                             .on_click(move |_, _, cx| {

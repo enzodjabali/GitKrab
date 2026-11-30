@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 
 use crate::theme::Palette;
+use crate::ui::dialog::TitleWithClose;
 use crate::ui::repository::store::RepositoryStore;
 
 const DIALOG_WIDTH: f32 = 460.;
@@ -113,7 +114,7 @@ fn open_drop_dialog(
             )
         });
         dialog
-            .title(title)
+            .title_with_close(title)
             .width(px(DIALOG_WIDTH))
             .child(
                 v_flex()
@@ -130,6 +131,7 @@ fn open_drop_dialog(
             .footer(
                 DialogFooter::new().child(
                     Button::new("cancel-drop")
+                        .cursor_pointer()
                         .label("Cancel")
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),
@@ -144,6 +146,7 @@ fn choice(
     on_click: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
     Button::new(id)
+        .cursor_pointer()
         .outline()
         .w_full()
         .justify_start()

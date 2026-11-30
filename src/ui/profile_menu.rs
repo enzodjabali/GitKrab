@@ -1,4 +1,4 @@
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use std::cell::Cell;
@@ -14,7 +14,7 @@ use gpui_kit::{
 use crate::settings::{Profile, ProfileId, SettingsStore};
 use crate::theme::Palette;
 use crate::ui::avatar::Avatar;
-use crate::ui::dialog::confirm_footer;
+use crate::ui::dialog::{TitleWithClose, confirm_footer, destructive_footer};
 use crate::ui::profile_form::ProfileForm;
 
 const DIALOG_WIDTH: f32 = 420.;
@@ -29,6 +29,7 @@ impl RenderOnce for ProfileMenu {
             return div().into_any_element();
         };
         Button::new("profile-menu")
+            .cursor_pointer()
             .ghost()
             .child(
                 h_flex()
@@ -105,7 +106,7 @@ pub fn open_profile_dialog(profile: Option<ProfileId>, window: &mut Window, cx: 
         }
         let submitted_form = form.clone();
         dialog
-            .title(title.clone())
+            .title_with_close(title.clone())
             .width(px(DIALOG_WIDTH))
             .child(form.clone())
             .on_ok(move |_, _, cx| {
@@ -136,18 +137,20 @@ pub fn open_manage_profiles_dialog(window: &mut Window, cx: &mut App) {
             .map(|profile| profile_row(profile, can_delete, cx))
             .collect();
         dialog
-            .title("Profiles")
+            .title_with_close("Profiles")
             .width(px(DIALOG_WIDTH))
             .child(v_flex().gap_1().children(rows))
             .footer(
                 DialogFooter::new()
                     .child(
                         Button::new("close-profiles")
+                            .cursor_pointer()
                             .label("Close")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("add-profile")
+                            .cursor_pointer()
                             .primary()
                             .label("Add profile")
                             .on_click(|_, window, cx| open_profile_dialog(None, window, cx)),
@@ -184,6 +187,7 @@ fn profile_row(profile: &Profile, can_delete: bool, cx: &App) -> impl IntoElemen
         )
         .child(
             Button::new(("edit-profile", id))
+                .cursor_pointer()
                 .ghost()
                 .small()
                 .icon(IconName::Pencil)
@@ -193,6 +197,7 @@ fn profile_row(profile: &Profile, can_delete: bool, cx: &App) -> impl IntoElemen
         .when(can_delete, |row| {
             row.child(
                 Button::new(("delete-profile", id))
+                    .cursor_pointer()
                     .ghost()
                     .small()
                     .icon(IconName::Trash)
@@ -211,13 +216,11 @@ fn confirm_profile_removal(id: ProfileId, window: &mut Window, cx: &mut App) {
         .unwrap_or_default();
     window.open_alert_dialog(cx, move |alert, _, _| {
         alert
-            .confirm()
             .title("Delete profile")
             .description(format!(
                 "Delete the profile {name}? Its tabs are forgotten, the repositories stay on disk."
             ))
-            .ok_text("Delete")
-            .ok_variant(ButtonVariant::Danger)
+            .footer(destructive_footer("Delete"))
             .on_ok(move |_, _, cx| {
                 SettingsStore::update(cx, |settings| settings.remove_profile(id));
                 true

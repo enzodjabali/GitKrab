@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -11,7 +11,8 @@ use gpui_kit::{
 
 use crate::git::{Commit, RebaseAction, RebaseStep};
 use crate::theme::Palette;
-use crate::ui::dialog::confirm_footer;
+use crate::ui::clickable::Clickable;
+use crate::ui::dialog::{TitleWithClose, confirm_footer};
 use crate::ui::repository::store::RepositoryStore;
 use crate::ui::segmented::SegmentedControl;
 
@@ -157,7 +158,7 @@ impl RebasePlan {
                 .ghost()
                 .xsmall()
                 .icon(icon)
-                .disabled(target.is_none())
+                .clickable_when(target.is_some())
                 .on_click(cx.listener(move |plan, _, _, cx| {
                     if let Some(target) = target {
                         plan.move_row(index, target, cx);
@@ -293,7 +294,7 @@ pub fn open_rebase_dialog(
         let base = base.clone();
         let planned_head = planned_head.clone();
         dialog
-            .title("Interactive rebase")
+            .title_with_close("Interactive rebase")
             .width(px(DIALOG_WIDTH))
             .child(plan.clone())
             .on_ok(move |_, _, cx| {

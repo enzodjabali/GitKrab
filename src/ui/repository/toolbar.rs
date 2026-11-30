@@ -174,6 +174,7 @@ fn branch_menu(store: &Entity<RepositoryStore>, current: String, cx: &App) -> im
     let palette = Palette::of(cx);
     let store = store.clone();
     Button::new("branch-menu")
+        .cursor_pointer()
         .ghost()
         .h_auto()
         .child(
@@ -209,6 +210,7 @@ fn branch_menu(store: &Entity<RepositoryStore>, current: String, cx: &App) -> im
 fn pull_menu(store: &Entity<RepositoryStore>) -> impl IntoElement {
     let store = store.clone();
     Button::new("pull-menu")
+        .cursor_pointer()
         .ghost()
         .xsmall()
         .icon(IconName::ChevronDown)

@@ -2,12 +2,12 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Disableable, Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
@@ -17,6 +17,8 @@ use gpui_kit::{
 
 use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus};
 use crate::theme::Palette;
+use crate::ui::clickable::Clickable;
+use crate::ui::dialog::destructive_footer;
 use crate::ui::repository::file_list::{file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
 use crate::ui::repository::menus::file_view_items;
@@ -390,7 +392,7 @@ impl ChangesPanel {
                     .small()
                     .icon(IconName::Trash)
                     .tooltip("Discard all changes")
-                    .disabled(count == 0)
+                    .clickable_when(count > 0)
                     .on_click(move |_, window, cx| {
                         confirm_discard_all(discard_store.clone(), window, cx)
                     }),
@@ -442,7 +444,7 @@ impl ChangesPanel {
                                 Area::Staged => button.danger(),
                             })
                             .label(button)
-                            .disabled(count == 0)
+                            .clickable_when(count > 0)
                             .on_click(move |_, _, cx| {
                                 store.update(cx, |store, cx| match area {
                                     Area::Unstaged => store.stage_all(cx),
@@ -499,7 +501,7 @@ impl ChangesPanel {
                         Checkbox::new("amend")
                             .label("Amend")
                             .checked(self.amending())
-                            .disabled(!self.can_amend(cx))
+                            .clickable_when(self.can_amend(cx))
                             .on_click(cx.listener(|panel, checked: &bool, window, cx| {
                                 panel.set_amending(*checked, window, cx);
                             })),
@@ -512,7 +514,7 @@ impl ChangesPanel {
                     .primary()
                     .label(label)
                     .loading(busy)
-                    .disabled(!self.can_commit(cx))
+                    .clickable_when(self.can_commit(cx))
                     .on_click(cx.listener(|panel, _, _, cx| panel.commit(cx))),
             )
     }
@@ -586,6 +588,7 @@ fn row_action(
         .group_hover(ROW_GROUP, |action| action.visible())
         .child(
             Button::new(id)
+                .cursor_pointer()
                 .small()
                 .outline()
                 .label(label)
@@ -687,14 +690,12 @@ fn confirm_discard(
         let store = store.clone();
         let change = change.clone();
         alert
-            .confirm()
             .title("Discard changes")
             .description(format!(
                 "Discard the changes made to {}?{note}",
                 change.path
             ))
-            .ok_text("Discard")
-            .ok_variant(ButtonVariant::Danger)
+            .footer(destructive_footer("Discard"))
             .on_ok(move |_, _, cx| {
                 let changes = vec![change.clone()];
                 store.update(cx, |store, cx| store.discard(changes, cx));
@@ -708,13 +709,11 @@ fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: 
     window.open_alert_dialog(cx, move |alert, _, _| {
         let store = store.clone();
         alert
-            .confirm()
             .title("Discard all changes")
             .description(format!(
                 "Discard every change in the working directory, staged or not?{note}"
             ))
-            .ok_text("Discard all")
-            .ok_variant(ButtonVariant::Danger)
+            .footer(destructive_footer("Discard all"))
             .on_ok(move |_, _, cx| {
                 store.update(cx, |store, cx| store.discard_all(cx));
                 true

@@ -7,7 +7,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
@@ -19,6 +19,7 @@ use crate::git::{ChangeKind, Commit, FileChange, short_id};
 use crate::theme::Palette;
 use crate::time::local_date_time;
 use crate::ui::avatar::Avatar;
+use crate::ui::clickable::Clickable;
 use crate::ui::repository::file_list::{change_color, change_icon, file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
 use crate::ui::repository::menus::file_view_items;
@@ -162,6 +163,7 @@ impl DetailsPanel {
                         .justify_end()
                         .child(
                             Button::new("cancel-message")
+                                .cursor_pointer()
                                 .small()
                                 .label("Cancel")
                                 .on_click(cx.listener(|panel, _, _, cx| panel.cancel_editing(cx))),
@@ -171,7 +173,7 @@ impl DetailsPanel {
                                 .small()
                                 .primary()
                                 .label("Update message")
-                                .disabled(!has_summary)
+                                .clickable_when(has_summary)
                                 .on_click(cx.listener(|panel, _, _, cx| panel.update_message(cx))),
                         ),
                 )
@@ -204,6 +206,7 @@ impl DetailsPanel {
                             .when(is_head, |row| {
                                 row.child(
                                     Button::new("edit-message")
+                                        .cursor_pointer()
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Pencil)

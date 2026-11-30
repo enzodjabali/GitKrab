@@ -1,10 +1,11 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, div, px};
 
 use crate::theme::{Palette, mix};
+use crate::ui::clickable::Clickable;
 use crate::ui::repository::dialogs::confirm;
 use crate::ui::repository::store::RepositoryStore;
 
@@ -50,7 +51,7 @@ pub fn render_pending_banner(
                     Button::new("skip-operation")
                         .small()
                         .label("Skip")
-                        .disabled(busy)
+                        .clickable_when(!busy)
                         .on_click(move |_, window, cx| {
                             let store = skip_store.clone();
                             confirm(
@@ -71,7 +72,7 @@ pub fn render_pending_banner(
                     .small()
                     .danger()
                     .label("Abort")
-                    .disabled(busy)
+                    .clickable_when(!busy)
                     .on_click(move |_, window, cx| {
                         let store = abort_store.clone();
                         confirm(
@@ -93,7 +94,7 @@ pub fn render_pending_banner(
                     .small()
                     .primary()
                     .label("Continue")
-                    .disabled(busy || conflicts > 0)
+                    .clickable_when(!busy && conflicts == 0)
                     .on_click(move |_, _, cx| {
                         continue_store.update(cx, |store, cx| store.continue_operation(cx));
                     }),

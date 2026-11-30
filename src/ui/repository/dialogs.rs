@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{WindowExt, h_flex, v_flex};
@@ -12,7 +11,9 @@ use gpui_kit::{
 
 use crate::git::{Branch, Remote, Repository};
 use crate::theme::Palette;
-use crate::ui::dialog::{TextPrompt, confirm_footer, open_text_prompt};
+use crate::ui::dialog::{
+    TextPrompt, TitleWithClose, confirm_footer, destructive_footer, open_text_prompt,
+};
 use crate::ui::repository::store::{PushTarget, RepositoryStore};
 use crate::ui::segmented::SegmentedControl;
 
@@ -102,14 +103,12 @@ pub fn open_force_push_dialog(
         let store = store.clone();
         let target = target.clone();
         alert
-            .confirm()
             .title("The push was rejected")
             .description(format!(
                 "{}/{} has commits that {} does not have. Pull first, or force the push and replace them.",
                 target.remote, target.remote_branch, target.branch
             ))
-            .ok_text("Force push")
-            .ok_variant(ButtonVariant::Danger)
+            .footer(destructive_footer("Force push"))
             .on_ok(move |_, _, cx| {
                 let target = target.clone();
                 store.update(cx, |store, cx| store.push_to(target, set_upstream, true, cx));
@@ -234,7 +233,7 @@ fn open_upstream_form(
         let submitted_form = form.clone();
         let on_submit = on_submit.clone();
         dialog
-            .title(fields.title.clone())
+            .title_with_close(fields.title.clone())
             .width(px(DIALOG_WIDTH))
             .child(form.clone())
             .on_ok(move |_, _, cx| {
@@ -438,11 +437,9 @@ pub fn confirm(
     window.open_alert_dialog(cx, move |alert, _, _| {
         let on_confirm = on_confirm.clone();
         alert
-            .confirm()
             .title(title)
             .description(description.clone())
-            .ok_text(confirm_label)
-            .ok_variant(ButtonVariant::Danger)
+            .footer(destructive_footer(confirm_label))
             .on_ok(move |_, _, cx| {
                 on_confirm(cx);
                 true
@@ -467,7 +464,7 @@ fn open_pair_dialog(
         let submitted_form = form.clone();
         let on_submit = on_submit.clone();
         dialog
-            .title(title)
+            .title_with_close(title)
             .width(px(DIALOG_WIDTH))
             .child(form.clone())
             .on_ok(move |_, _, cx| {

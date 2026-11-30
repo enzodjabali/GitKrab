@@ -9,6 +9,7 @@ use crate::actions::SHORTCUTS;
 use crate::brand::{APP_NAME, logo};
 use crate::settings::{Appearance, SettingsStore};
 use crate::theme::{Palette, set_appearance};
+use crate::ui::dialog::TitleWithClose;
 use crate::ui::profile_menu::open_manage_profiles_dialog;
 use crate::ui::segmented::SegmentedControl;
 use crate::version::VERSION;
@@ -28,6 +29,7 @@ const AUTO_FETCH_CHOICES: [(u32, &str); 5] = [
 fn close_footer() -> DialogFooter {
     DialogFooter::new().child(
         Button::new("close-dialog")
+            .cursor_pointer()
             .label("Close")
             .on_click(|_, window, cx| window.close_dialog(cx)),
     )
@@ -90,7 +92,7 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
             },
         );
         dialog
-            .title("Preferences")
+            .title_with_close("Preferences")
             .width(px(PREFERENCES_WIDTH))
             .child(
                 v_flex()
@@ -111,6 +113,7 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
                         "Profiles",
                         "Each profile has its own tabs and commit identity.",
                         Button::new("manage-profiles")
+                            .cursor_pointer()
                             .label("Manage profiles")
                             .on_click(|_, window, cx| open_manage_profiles_dialog(window, cx)),
                         &palette,
@@ -132,7 +135,7 @@ pub fn open_shortcuts_dialog(window: &mut Window, cx: &mut App) {
                 .children(shortcut.keystroke(cx).map(Kbd::new))
         });
         dialog
-            .title("Keyboard shortcuts")
+            .title_with_close("Keyboard shortcuts")
             .width(px(DIALOG_WIDTH))
             .child(
                 div().h(px(SHORTCUTS_HEIGHT)).child(
@@ -151,7 +154,7 @@ pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, |dialog, window, cx| {
         let palette = Palette::of(cx);
         dialog
-            .title("About")
+            .title_with_close("About")
             .width(px(360.))
             .child(
                 v_flex()

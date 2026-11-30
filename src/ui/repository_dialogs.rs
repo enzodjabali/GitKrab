@@ -16,7 +16,7 @@ use gpui_kit::{
 use crate::git::Repository;
 use crate::settings::SettingsStore;
 use crate::theme::Palette;
-use crate::ui::dialog::confirm_footer;
+use crate::ui::dialog::{TitleWithClose, confirm_footer};
 use crate::ui::folder_browser::pick_folder;
 
 const DIALOG_WIDTH: f32 = 520.;
@@ -47,7 +47,7 @@ pub fn open_clone_dialog(window: &mut Window, cx: &mut App) {
         }
         let submitted_form = form.clone();
         dialog
-            .title("Clone a repo")
+            .title_with_close("Clone a repo")
             .width(px(DIALOG_WIDTH))
             .child(form.clone())
             .on_ok(move |_, window, cx| {
@@ -67,7 +67,7 @@ pub fn open_init_dialog(window: &mut Window, cx: &mut App) {
         }
         let submitted_form = form.clone();
         dialog
-            .title("Start a local repo")
+            .title_with_close("Start a local repo")
             .width(px(DIALOG_WIDTH))
             .child(form.clone())
             .on_ok(move |_, window, cx| {
@@ -139,6 +139,7 @@ fn folder_field(
         .child(div().flex_1().child(Input::new(input)))
         .child(
             Button::new("browse")
+                .cursor_pointer()
                 .label("Browse")
                 .on_click(move |_, window, cx| on_browse(window, cx)),
         )
@@ -390,6 +391,7 @@ impl Render for InitForm {
             )
             .child(
                 Checkbox::new("first-commit")
+                    .cursor_pointer()
                     .label("Create a first commit with a README")
                     .checked(self.first_commit)
                     .on_click(cx.listener(|form, checked: &bool, _, cx| {
