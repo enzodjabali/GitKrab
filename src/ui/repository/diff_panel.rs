@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::diff::{
@@ -5,12 +8,12 @@ use gpui_kit::component::diff::{
     DiffSide, DiffState,
 };
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled,
-    Subscription, Window, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
+    Styled, Subscription, Window, canvas, div, px,
 };
 
 use crate::git::{ConflictSide, HunkSide, short_id};
@@ -22,6 +25,8 @@ use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
 use crate::ui::segmented::SegmentedControl;
 
 const HUNK_CONTEXT_LINES: usize = 3;
+const REM_FONT_SIZE: f32 = 16.;
+const DIFF_ROW_HEIGHT_PER_FONT_SIZE: f32 = 1.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiffLayout {
@@ -36,6 +41,45 @@ enum DiffContent {
     Message(SharedString),
 }
 
+#[derive(Default)]
+struct DiffViewport {
+    top: Pixels,
+    row_height: Pixels,
+    first_hunk: Option<(DiffLinePosition, Pixels)>,
+}
+
+impl DiffViewport {
+    fn see_hunk(&mut self, position: DiffLinePosition, top: Pixels) {
+        if self
+            .first_hunk
+            .as_ref()
+            .is_none_or(|(_, first_top)| top < *first_top)
+        {
+            self.first_hunk = Some((position, top));
+        }
+    }
+
+    fn first_line(&self, most_rows_above_hunk: Option<usize>) -> Option<DiffLinePosition> {
+        let (position, top) = self.first_hunk.as_ref()?;
+        if self.row_height <= px(0.) {
+            return None;
+        }
+        let rows_to_hunk = ((*top - self.top) / self.row_height).floor() - 1.;
+        let rows_above_hunk = rows_to_hunk.max(0.) as usize;
+        let rows_above_hunk =
+            most_rows_above_hunk.map_or(rows_above_hunk, |most| rows_above_hunk.min(most));
+        let line = position
+            .line()
+            .checked_sub(rows_above_hunk)
+            .filter(|line| *line > 0)?;
+        Some(DiffLinePosition::new(
+            position.path().clone(),
+            position.side(),
+            line,
+        ))
+    }
+}
+
 pub struct DiffPanel {
     store: Entity<RepositoryStore>,
     state: Entity<DiffState>,
@@ -43,6 +87,8 @@ pub struct DiffPanel {
     blame: Entity<BlameView>,
     layout: DiffLayout,
     content: DiffContent,
+    shown: Option<(String, DiffSource)>,
+    viewport: Rc<RefCell<DiffViewport>>,
     shown_revision: usize,
     refresh_after_layout: bool,
     _subscriptions: Vec<Subscription>,
@@ -70,6 +116,8 @@ impl DiffPanel {
             state,
             layout: DiffLayout::Split,
             content: DiffContent::Loading,
+            shown: None,
+            viewport: Rc::default(),
             shown_revision: usize::MAX,
             refresh_after_layout: false,
             _subscriptions: subscriptions,
@@ -122,10 +170,25 @@ impl DiffPanel {
                 ),
             ),
         };
+        let shown = opened
+            .filter(|_| matches!(content, DiffContent::Ready))
+            .map(|opened| (opened.change.path.clone(), opened.source.clone()));
+        let kept_line = if shown.is_some() && shown == self.shown {
+            let most_rows_above_hunk =
+                (self.layout == DiffLayout::Hunks).then_some(HUNK_CONTEXT_LINES);
+            self.viewport.borrow().first_line(most_rows_above_hunk)
+        } else {
+            None
+        };
+        self.shown = shown;
         self.content = content;
         self.state
             .update(cx, |state, cx| state.set_files(files, cx));
         self.apply_layout(is_conflict, cx);
+        if let Some(line) = kept_line {
+            self.state
+                .update(cx, |state, cx| state.scroll_to_line(line, cx));
+        }
         self.refresh_after_layout = true;
         cx.notify();
     }
@@ -202,14 +265,51 @@ impl DiffPanel {
             .enumerate()
             .map(|(index, position)| DiffAnnotation::line(("hunk", index), position.clone()));
         let store = self.store.clone();
+        let viewport = self.viewport.clone();
         diff.annotations(annotations)
             .render_annotation(move |annotation, _, _| {
                 let index = positions
                     .iter()
                     .position(|position| Some(position) == annotation.position());
-                hunk_actions(index, staged, &store)
+                let viewport = viewport.clone();
+                let position = annotation.position().cloned();
+                div()
+                    .relative()
+                    .child(hunk_actions(index, staged, &store))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                if let Some(position) = position {
+                                    viewport.borrow_mut().see_hunk(position, bounds.top());
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
             })
             .into_any_element()
+    }
+
+    fn track_viewport(&self) -> impl IntoElement + use<> {
+        let viewport = self.viewport.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let font_size =
+                    window.rem_size() * (f32::from(cx.theme().mono_font_size) / REM_FONT_SIZE);
+                let mut viewport = viewport.borrow_mut();
+                viewport.top = bounds.top();
+                viewport.row_height = font_size * DIFF_ROW_HEIGHT_PER_FONT_SIZE;
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     fn conflicted_path(&self, cx: &Context<Self>) -> Option<String> {
@@ -570,6 +670,7 @@ impl Render for DiffPanel {
         if std::mem::take(&mut self.refresh_after_layout) {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
+        self.viewport.borrow_mut().first_hunk = None;
         let palette = Palette::of(cx);
         let focus_handle = self.state.focus_handle(cx);
         let body = match &self.content {
@@ -598,7 +699,14 @@ impl Render for DiffPanel {
                 Some(path) => self.render_conflict_bar(&path, cx).into_any_element(),
                 None => self.render_toolbar(cx).into_any_element(),
             })
-            .child(div().flex_1().overflow_hidden().child(body));
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(body)
+                    .child(self.track_viewport()),
+            );
         let content = match view {
             FileView::Diff => diff.into_any_element(),
             FileView::History => h_flex()
@@ -660,4 +768,93 @@ fn hunk_actions(
             }))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewport_with_hunk(line: usize, rows_above_hunk: f32) -> DiffViewport {
+        let row_height = px(20.);
+        let top = px(100.);
+        let mut viewport = DiffViewport {
+            top,
+            row_height,
+            first_hunk: None,
+        };
+        let hunk_top = top + row_height * (rows_above_hunk + 1.) + px(13.);
+        viewport.see_hunk(
+            DiffLinePosition::new("long.txt", DiffSide::Modified, line),
+            hunk_top,
+        );
+        viewport
+    }
+
+    fn line_of(position: Option<DiffLinePosition>) -> Option<usize> {
+        position.map(|position| position.line())
+    }
+
+    #[test]
+    fn keeps_the_line_shown_at_the_top_above_the_first_hunk() {
+        assert_eq!(
+            line_of(viewport_with_hunk(45, 10.).first_line(None)),
+            Some(35)
+        );
+        assert_eq!(
+            line_of(viewport_with_hunk(45, 0.).first_line(None)),
+            Some(45)
+        );
+        assert_eq!(
+            line_of(viewport_with_hunk(45, 10.5).first_line(None)),
+            Some(34)
+        );
+        assert_eq!(
+            line_of(viewport_with_hunk(45, 10.25).first_line(None)),
+            Some(35)
+        );
+    }
+
+    #[test]
+    fn stays_on_the_hunk_when_it_starts_above_the_viewport() {
+        assert_eq!(
+            line_of(viewport_with_hunk(45, -2.).first_line(None)),
+            Some(45)
+        );
+    }
+
+    #[test]
+    fn stays_at_the_top_of_the_file_when_it_was_shown() {
+        assert_eq!(line_of(viewport_with_hunk(5, 10.).first_line(None)), None);
+    }
+
+    #[test]
+    fn reaches_only_the_context_of_the_hunk_in_the_hunks_layout() {
+        assert_eq!(
+            line_of(viewport_with_hunk(45, 10.).first_line(Some(HUNK_CONTEXT_LINES))),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn follows_the_highest_hunk_on_screen() {
+        let mut viewport = viewport_with_hunk(75, 20.);
+        viewport.see_hunk(
+            DiffLinePosition::new("long.txt", DiffSide::Modified, 45),
+            px(100.) + px(20.) * 11. + px(13.),
+        );
+        viewport.see_hunk(
+            DiffLinePosition::new("long.txt", DiffSide::Modified, 105),
+            px(600.),
+        );
+
+        assert_eq!(line_of(viewport.first_line(None)), Some(35));
+    }
+
+    #[test]
+    fn keeps_nothing_without_a_hunk_or_a_measured_row() {
+        assert!(DiffViewport::default().first_line(None).is_none());
+        let mut viewport = viewport_with_hunk(45, 10.);
+        viewport.row_height = px(0.);
+        assert!(viewport.first_line(None).is_none());
+    }
 }
