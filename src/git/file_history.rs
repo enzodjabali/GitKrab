@@ -1,12 +1,13 @@
+use super::diff::parse_name_status;
 use super::error::GitResult;
 use super::log::parse_commit;
 use super::model::{ChangeKind, Commit, FileChange};
 use super::repository::Repository;
 
-const FIELD_SEPARATOR: char = '\u{1f}';
 const RECORD_SEPARATOR: char = '\u{1e}';
+const COMMIT_TERMINATOR: char = '\0';
 const HISTORY_FORMAT: &str =
-    "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%s%x1f%b%x1f";
+    "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ce%x1f%ct%x1f%s%x1f%b";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileRevision {
@@ -23,7 +24,7 @@ impl Repository {
     ) -> GitResult<Vec<FileRevision>> {
         let output = self
             .git()
-            .args(["log", "--follow", "--name-status", HISTORY_FORMAT])
+            .args(["log", "--follow", "--name-status", "-z", HISTORY_FORMAT])
             .arg(format!("--max-count={limit}"))
             .args(revisions)
             .arg("--")
@@ -38,36 +39,20 @@ fn parse_file_history(output: &str, path: &str) -> Vec<FileRevision> {
     output
         .split(RECORD_SEPARATOR)
         .filter_map(|record| {
-            let (commit, status) = record.rsplit_once(FIELD_SEPARATOR)?;
+            let (commit, status) = record.split_once(COMMIT_TERMINATOR)?;
             let commit = parse_commit(commit)?;
-            let change = parse_status(status).unwrap_or_else(|| FileChange {
-                path: current_path.clone(),
-                old_path: None,
-                kind: ChangeKind::Modified,
-            });
+            let change = parse_name_status(status.trim_start_matches('\n'))
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| FileChange {
+                    path: current_path.clone(),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                });
             current_path = change.old_path.clone().unwrap_or(change.path.clone());
             Some(FileRevision { commit, change })
         })
         .collect()
-}
-
-fn parse_status(status: &str) -> Option<FileChange> {
-    let line = status.lines().find(|line| !line.trim().is_empty())?;
-    let mut fields = line.split('\t');
-    let kind = ChangeKind::from_status_letter(fields.next()?.chars().next()?)?;
-    let first_path = fields.next()?.to_string();
-    Some(match fields.next() {
-        Some(new_path) => FileChange {
-            path: new_path.to_string(),
-            old_path: Some(first_path),
-            kind,
-        },
-        None => FileChange {
-            path: first_path,
-            old_path: None,
-            kind,
-        },
-    })
 }
 
 #[cfg(test)]
@@ -144,5 +129,52 @@ mod tests {
         assert_eq!(from_first.len(), 1);
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[0].commit.summary, "Third");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_names_with_quotes_and_control_characters_as_they_are() {
+        let test = TestRepository::new();
+        test.commit_file("say \"hi\".txt", "one\ntwo\nthree\n", "Add the file");
+        test.git(&["mv", "say \"hi\".txt", "tab\there.txt"]);
+        test.git(&["commit", "--quiet", "-m", "Rename the file"]);
+        test.commit_file(
+            "tab\there.txt",
+            "one\ntwo\nthree\nfour\n",
+            "Extend the file",
+        );
+
+        let history = test
+            .repository
+            .file_history(&[], "tab\there.txt", 50)
+            .unwrap();
+
+        let paths: Vec<(&str, Option<&str>)> = history
+            .iter()
+            .map(|revision| {
+                (
+                    revision.change.path.as_str(),
+                    revision.change.old_path.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("tab\there.txt", None),
+                ("tab\there.txt", Some("say \"hi\".txt")),
+                ("say \"hi\".txt", None),
+            ]
+        );
+        let patch = test
+            .repository
+            .commit_file_patch(&history[0].commit, &history[0].change, 3)
+            .unwrap();
+        assert!(patch.contains("+four"), "{patch}");
+        let blame = test
+            .repository
+            .blame(Some(&history[1].commit.id), &history[1].change.path)
+            .unwrap();
+        assert_eq!(blame.lines.len(), 3);
     }
 }
