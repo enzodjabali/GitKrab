@@ -369,6 +369,43 @@ mod tests {
     }
 
     #[test]
+    fn stages_a_submodule_hunk_whatever_the_submodule_diff_setting() {
+        let dependency = TestRepository::new();
+        let first = dependency.commit_file("lib.txt", "one\n", "First");
+        let second = dependency.commit_file("lib.txt", "two\n", "Second");
+        for setting in ["diff", "log"] {
+            let test = TestRepository::new();
+            test.commit_file("a.txt", "a\n", "First");
+            let url = dependency.repository.root().display().to_string();
+            test.git(&[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                &url,
+                "libs/dep",
+            ]);
+            test.git(&["-C", "libs/dep", "checkout", "--quiet", "--detach", &first]);
+            test.git(&["add", "libs/dep"]);
+            test.git(&["commit", "--quiet", "-m", "Add the dependency"]);
+            test.git(&["-C", "libs/dep", "checkout", "--quiet", "--detach", &second]);
+            test.git(&["config", "diff.submodule", setting]);
+            let change = test.repository.status().unwrap().status.unstaged[0].clone();
+
+            let hunks = test.repository.working_hunks(&change, false).unwrap();
+            assert_eq!(hunks.len(), 1, "{setting}");
+            test.repository
+                .apply_patch(&hunks[0].patch, PatchTarget::Index, false)
+                .unwrap_or_else(|error| panic!("{setting}: {error}"));
+
+            assert_eq!(test.git(&["rev-parse", ":libs/dep"]).trim(), second);
+            assert_eq!(test.read("libs/dep/lib.txt"), "two\n", "{setting}");
+            assert!(test.repository.status().unwrap().status.unstaged.is_empty());
+        }
+    }
+
+    #[test]
     fn unstages_a_hunk_of_a_renamed_file_without_undoing_the_rename() {
         let mut renames = vec![("old name.txt", "new name.txt")];
         if cfg!(unix) {
