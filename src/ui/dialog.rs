@@ -40,16 +40,20 @@ fn choice_footer(confirm_label: &'static str, variant: ButtonVariant) -> DialogF
         .child(dismiss_control(
             DialogClose::new().trigger(|button| button.cursor_pointer().label("Cancel")),
         ))
-        .child(
-            div().child(
-                DialogAction::new().child(
-                    Button::new("confirm")
-                        .cursor_pointer()
-                        .with_variant(variant)
-                        .label(confirm_label),
-                ),
-            ),
-        )
+        .child(div().child(DialogAction::new().child(confirm_button(confirm_label, variant))))
+}
+
+fn confirm_button(label: &'static str, variant: ButtonVariant) -> Button {
+    let clicked = Cell::new(false);
+    Button::new("confirm")
+        .cursor_pointer()
+        .with_variant(variant)
+        .label(label)
+        .on_click(move |_, _, cx| {
+            if clicked.replace(true) {
+                cx.stop_propagation();
+            }
+        })
 }
 
 pub trait TitleWithClose {
