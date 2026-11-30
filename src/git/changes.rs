@@ -13,6 +13,8 @@ const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
 const KEPT_STASH_MESSAGE: &str = "Changes gitrsui could not put back";
 const EVERY_PATH: [&str; 0] = [];
 const INDEX_FILE_VARIABLE: &str = "GIT_INDEX_FILE";
+const LINE_BREAKS: [char; 2] = ['\n', '\r'];
+const PATTERN_SPECIAL_CHARACTERS: [char; 5] = ['\\', '*', '?', '[', ']'];
 
 static NEXT_SNAPSHOT_INDEX: AtomicUsize = AtomicUsize::new(0);
 
@@ -294,9 +296,10 @@ impl Repository {
             .run()
     }
 
-    pub fn ignore(&self, pattern: &str) -> GitResult<()> {
-        let path = self.root().join(".gitignore");
-        let content = match std::fs::read(&path) {
+    pub fn ignore(&self, path: &str) -> GitResult<()> {
+        let pattern = ignore_pattern(path)?;
+        let ignore_file = self.root().join(".gitignore");
+        let content = match std::fs::read(&ignore_file) {
             Ok(content) => content,
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
@@ -305,12 +308,12 @@ impl Repository {
         if content.last().is_some_and(|last| *last != b'\n') {
             addition.push('\n');
         }
-        addition.push_str(pattern);
+        addition.push_str(&pattern);
         addition.push('\n');
         OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)?
+            .open(ignore_file)?
             .write_all(addition.as_bytes())?;
         Ok(())
     }
@@ -461,6 +464,24 @@ fn intent_to_add_paths(changes: &[FileChange]) -> Vec<&str> {
         .filter(|change| is_intent_to_add(change))
         .map(|change| change.path.as_str())
         .collect()
+}
+
+fn ignore_pattern(path: &str) -> GitResult<String> {
+    if path.contains(LINE_BREAKS) {
+        return Err(GitError::Io(
+            "A file with a line break in its name cannot be added to .gitignore".to_string(),
+        ));
+    }
+    let name = path.trim_end_matches(' ');
+    let mut pattern = String::from("/");
+    for character in name.chars() {
+        if PATTERN_SPECIAL_CHARACTERS.contains(&character) {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push_str(&"\\ ".repeat(path.len() - name.len()));
+    Ok(pattern)
 }
 
 #[cfg(test)]
@@ -952,13 +973,14 @@ mod tests {
     fn adds_patterns_to_the_ignore_file() {
         let test = repository_with_changes();
         test.write(".gitignore", "target");
+        test.write("sub/new.txt", "new\n");
 
         test.repository.ignore("new.txt").unwrap();
 
-        assert_eq!(test.read(".gitignore"), "target\nnew.txt\n");
+        assert_eq!(test.read(".gitignore"), "target\n/new.txt\n");
         assert_eq!(
             paths(&status(&test).unstaged),
-            vec![".gitignore", "a.txt", "b.txt"]
+            vec![".gitignore", "a.txt", "b.txt", "sub/new.txt"]
         );
     }
 
@@ -973,11 +995,89 @@ mod tests {
 
         assert_eq!(
             std::fs::read(&ignore_file).unwrap(),
-            b"# r\xe9pertoires de build\nbuild/\nnew.txt\n"
+            b"# r\xe9pertoires de build\nbuild/\n/new.txt\n"
         );
         assert_eq!(
             paths(&status(&test).unstaged),
             vec![".gitignore", "a.txt", "b.txt"]
+        );
+    }
+
+    #[test]
+    fn ignores_only_the_chosen_file_when_its_name_has_brackets() {
+        let test = repository_with_changes();
+        let chosen = ["app/[id]/page.js", "notes[1].txt", "#notes", "!notes"];
+        let others = ["app/d/page.js", "notes1.txt", "notes"];
+        for path in chosen.iter().chain(&others) {
+            test.write(path, "content\n");
+        }
+
+        for path in chosen {
+            test.repository.ignore(path).unwrap();
+        }
+
+        assert_eq!(
+            test.read(".gitignore"),
+            "/app/\\[id\\]/page.js\n/notes\\[1\\].txt\n/#notes\n/!notes\n"
+        );
+        assert_eq!(
+            paths(&status(&test).unstaged),
+            vec![
+                ".gitignore",
+                "a.txt",
+                "app/d/page.js",
+                "b.txt",
+                "new.txt",
+                "notes",
+                "notes1.txt"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_only_the_chosen_file_when_its_name_has_wildcards_or_trailing_spaces() {
+        let test = repository_with_changes();
+        let chosen = ["star*x", "q?x", "back\\slash", "trail  "];
+        let others = ["starAx", "qAx", "backXslash", "trail"];
+        for path in chosen.iter().chain(&others) {
+            test.write(path, "content\n");
+        }
+
+        for path in chosen {
+            test.repository.ignore(path).unwrap();
+        }
+
+        assert_eq!(
+            test.read(".gitignore"),
+            "/star\\*x\n/q\\?x\n/back\\\\slash\n/trail\\ \\ \n"
+        );
+        assert_eq!(
+            paths(&status(&test).unstaged),
+            vec![
+                ".gitignore",
+                "a.txt",
+                "b.txt",
+                "backXslash",
+                "new.txt",
+                "qAx",
+                "starAx",
+                "trail"
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_to_ignore_a_name_with_a_line_break() {
+        let test = repository_with_changes();
+        test.write("break", "content\n");
+
+        assert!(test.repository.ignore("line\nbreak").is_err());
+
+        assert!(!test.repository.root().join(".gitignore").exists());
+        assert_eq!(
+            paths(&status(&test).unstaged),
+            vec!["a.txt", "b.txt", "break", "new.txt"]
         );
     }
 }

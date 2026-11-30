@@ -25,10 +25,8 @@ impl RepositoryStore {
         self.enqueue("Unstaging", cx, |repository| repository.unstage_all());
     }
 
-    pub fn ignore(&mut self, pattern: String, cx: &mut Context<Self>) {
-        self.enqueue("Ignoring", cx, move |repository| {
-            repository.ignore(&pattern)
-        });
+    pub fn ignore(&mut self, path: String, cx: &mut Context<Self>) {
+        self.enqueue("Ignoring", cx, move |repository| repository.ignore(&path));
     }
 
     pub fn discard(&mut self, changes: Vec<FileChange>, cx: &mut Context<Self>) {
