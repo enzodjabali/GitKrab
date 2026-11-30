@@ -5,10 +5,13 @@ use std::io::{ErrorKind, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::branch::ResetMode;
+use super::command::{excluded_pathspec, literal_pathspec};
 use super::error::{GitError, GitResult};
-use super::model::{ChangeKind, FileChange};
+use super::model::{ChangeKind, FileChange, WorkingStatus};
 use super::repository::Repository;
+use super::status::parse_status;
 
+const WHOLE_WORK_TREE: &str = ":/";
 const DISCARD_STASH_MESSAGE: &str = "gitrsui discarded changes";
 const KEPT_STASH_MESSAGE: &str = "Changes gitrsui could not put back";
 const EVERY_PATH: [&str; 0] = [];
@@ -56,10 +59,7 @@ impl Repository {
 
     pub fn unstage(&self, paths: &[String]) -> GitResult<()> {
         if self.has_commits() {
-            self.git()
-                .args(["reset", "--quiet", "HEAD"])
-                .literal_paths(paths)
-                .run()
+            self.unstage_pathspecs(paths.iter().map(|path| literal_pathspec(path)).collect())
         } else {
             self.git()
                 .args(["rm", "--cached", "--quiet", "-r"])
@@ -70,12 +70,36 @@ impl Repository {
 
     pub fn unstage_all(&self) -> GitResult<()> {
         if self.has_commits() {
-            self.git().args(["reset", "--quiet", "HEAD"]).run()
+            self.unstage_pathspecs(vec![WHOLE_WORK_TREE.to_string()])
         } else {
             self.git()
                 .args(["rm", "--cached", "--quiet", "-r", "."])
                 .run()
         }
+    }
+
+    fn unstage_pathspecs(&self, mut pathspecs: Vec<String>) -> GitResult<()> {
+        if pathspecs.is_empty() {
+            return Ok(());
+        }
+        let conflicted = self.tracked_changes()?.conflicted;
+        pathspecs.extend(
+            conflicted
+                .iter()
+                .map(|change| excluded_pathspec(&change.path)),
+        );
+        self.git()
+            .args(["reset", "--quiet"])
+            .pathspecs_from_input(&pathspecs)
+            .run()
+    }
+
+    fn tracked_changes(&self) -> GitResult<WorkingStatus> {
+        let output = self
+            .git()
+            .args(["status", "--porcelain=v2", "-z", "--untracked-files=no"])
+            .text()?;
+        Ok(parse_status(&output).status)
     }
 
     pub fn discard(&self, changes: &[FileChange]) -> GitResult<DiscardSnapshot> {
@@ -488,7 +512,7 @@ fn ignore_pattern(path: &str) -> GitResult<String> {
 mod tests {
     use super::*;
     use crate::git::test_support::TestRepository;
-    use crate::git::{StatusReport, WorkingStatus};
+    use crate::git::{PendingOperation, StatusReport};
 
     fn status(test: &TestRepository) -> WorkingStatus {
         let StatusReport { status, .. } = test.repository.status().unwrap();
@@ -527,6 +551,61 @@ mod tests {
         test.repository.unstage_all().unwrap();
         assert!(status(&test).staged.is_empty());
         assert_eq!(status(&test).unstaged.len(), 3);
+    }
+
+    fn merge_with_conflicts_next_to_merged_files() -> TestRepository {
+        let test = TestRepository::new();
+        let feature_files = ["merged.txt", "src/merged.txt", "src/conflict.txt"];
+        for path in feature_files {
+            test.write(path, "base\n");
+        }
+        test.commit_file("conflict.txt", "base\n", "Base");
+        test.git(&["checkout", "--quiet", "-b", "feature"]);
+        for path in feature_files {
+            test.write(path, "incoming\n");
+        }
+        test.commit_file("conflict.txt", "incoming\n", "Incoming");
+        test.git(&["checkout", "--quiet", "main"]);
+        test.write("src/conflict.txt", "current\n");
+        test.commit_file("conflict.txt", "current\n", "Current");
+        assert!(test.repository.merge("feature", true).is_err());
+        test
+    }
+
+    #[test]
+    fn unstaging_everything_keeps_the_pending_merge_and_its_conflicts() {
+        let test = merge_with_conflicts_next_to_merged_files();
+        let conflicted = status(&test).conflicted;
+        assert_eq!(paths(&conflicted), vec!["conflict.txt", "src/conflict.txt"]);
+        assert_eq!(
+            paths(&status(&test).staged),
+            vec!["merged.txt", "src/merged.txt"]
+        );
+
+        test.repository.unstage_all().unwrap();
+
+        assert_eq!(
+            test.repository.pending_operation(),
+            Some(PendingOperation::Merge)
+        );
+        assert_eq!(status(&test).conflicted, conflicted);
+        assert!(status(&test).staged.is_empty());
+        assert_eq!(
+            paths(&status(&test).unstaged),
+            vec!["merged.txt", "src/merged.txt"]
+        );
+    }
+
+    #[test]
+    fn unstaging_a_folder_keeps_the_conflicts_inside_it() {
+        let test = merge_with_conflicts_next_to_merged_files();
+        let conflicted = status(&test).conflicted;
+
+        test.repository.unstage(&["src".to_string()]).unwrap();
+
+        assert_eq!(status(&test).conflicted, conflicted);
+        assert_eq!(paths(&status(&test).staged), vec!["merged.txt"]);
+        assert_eq!(paths(&status(&test).unstaged), vec!["src/merged.txt"]);
     }
 
     #[test]

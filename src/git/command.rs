@@ -16,6 +16,16 @@ const BASE_ARGUMENTS: [&str; 6] = [
     "log.showSignature=false",
 ];
 const LITERAL_PATHSPEC: &str = ":(literal)";
+const EXCLUDED_PATHSPEC: &str = ":(exclude,literal)";
+const PATHSPECS_FROM_INPUT: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+
+pub fn literal_pathspec(path: &str) -> String {
+    format!("{LITERAL_PATHSPEC}{path}")
+}
+
+pub fn excluded_pathspec(path: &str) -> String {
+    format!("{EXCLUDED_PATHSPEC}{path}")
+}
 
 pub struct GitCommand {
     directory: Option<PathBuf>,
@@ -71,6 +81,14 @@ impl GitCommand {
             self.arguments.push(pathspec);
         }
         self
+    }
+
+    pub fn pathspecs_from_input(self, pathspecs: &[String]) -> Self {
+        let input: Vec<u8> = pathspecs
+            .iter()
+            .flat_map(|pathspec| pathspec.bytes().chain([0]))
+            .collect();
+        self.args(PATHSPECS_FROM_INPUT).input(input)
     }
 
     pub fn env(mut self, key: &str, value: &str) -> Self {
