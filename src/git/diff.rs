@@ -1,10 +1,11 @@
 use super::command::GitCommand;
 use super::error::GitResult;
-use super::model::{ChangeKind, Commit, FileChange};
+use super::model::{ChangeKind, Commit, FileChange, Stash};
 use super::repository::Repository;
 use super::status::sort_changes;
 
 const NULL_DEVICE: &str = "/dev/null";
+const STASH_UNTRACKED_PARENT: usize = 2;
 
 impl Repository {
     pub fn empty_tree(&self) -> GitResult<String> {
@@ -17,14 +18,22 @@ impl Repository {
     }
 
     pub fn commit_changes(&self, commit: &Commit) -> GitResult<Vec<FileChange>> {
-        let base = self.comparison_base(commit)?;
-        let output = self
-            .git()
-            .args(["diff", "--name-status", "--find-renames", "-z"])
-            .arg(&base)
-            .arg(&commit.id)
-            .text()?;
-        Ok(parse_name_status(&output))
+        let base = self.comparison_base(&commit.parents)?;
+        self.changes_between(&base, &commit.id)
+    }
+
+    pub fn stash_changes(&self, stash: &Stash) -> GitResult<Vec<FileChange>> {
+        let base = self.comparison_base(&stash.parents)?;
+        let mut changes = self.changes_between(&base, &stash.id)?;
+        if let Some(untracked) = stash.parents.get(STASH_UNTRACKED_PARENT) {
+            let untracked_changes = self.changes_between(&self.empty_tree()?, untracked)?;
+            changes.extend(untracked_changes.into_iter().map(|change| FileChange {
+                kind: ChangeKind::Untracked,
+                ..change
+            }));
+            sort_changes(&mut changes);
+        }
+        Ok(changes)
     }
 
     pub fn commit_file_patch(
@@ -33,16 +42,25 @@ impl Repository {
         change: &FileChange,
         context_lines: usize,
     ) -> GitResult<String> {
-        let base = self.comparison_base(commit)?;
-        self.git()
-            .args(["diff", "--find-renames", "--no-ext-diff"])
-            .arg(format!("--unified={context_lines}"))
-            .arg(&base)
-            .arg(&commit.id)
-            .arg("--")
-            .args(change.old_path.as_ref())
-            .arg(&change.path)
-            .text()
+        let base = self.comparison_base(&commit.parents)?;
+        self.patch_between(&base, &commit.id, change, context_lines)
+    }
+
+    pub fn stash_file_patch(
+        &self,
+        stash: &Stash,
+        change: &FileChange,
+        context_lines: usize,
+    ) -> GitResult<String> {
+        match stash.parents.get(STASH_UNTRACKED_PARENT) {
+            Some(untracked) if change.kind == ChangeKind::Untracked => {
+                self.patch_between(&self.empty_tree()?, untracked, change, context_lines)
+            }
+            _ => {
+                let base = self.comparison_base(&stash.parents)?;
+                self.patch_between(&base, &stash.id, change, context_lines)
+            }
+        }
     }
 
     pub fn working_file_patch(
@@ -99,8 +117,36 @@ impl Repository {
             .arg(&change.path)
     }
 
-    fn comparison_base(&self, commit: &Commit) -> GitResult<String> {
-        match commit.parents.first() {
+    fn changes_between(&self, base: &str, target: &str) -> GitResult<Vec<FileChange>> {
+        let output = self
+            .git()
+            .args(["diff", "--name-status", "--find-renames", "-z"])
+            .arg(base)
+            .arg(target)
+            .text()?;
+        Ok(parse_name_status(&output))
+    }
+
+    fn patch_between(
+        &self,
+        base: &str,
+        target: &str,
+        change: &FileChange,
+        context_lines: usize,
+    ) -> GitResult<String> {
+        self.git()
+            .args(["diff", "--find-renames", "--no-ext-diff"])
+            .arg(format!("--unified={context_lines}"))
+            .arg(base)
+            .arg(target)
+            .arg("--")
+            .args(change.old_path.as_ref())
+            .arg(&change.path)
+            .text()
+    }
+
+    fn comparison_base(&self, parents: &[String]) -> GitResult<String> {
+        match parents.first() {
             Some(parent) => Ok(parent.clone()),
             None => self.empty_tree(),
         }
@@ -303,5 +349,57 @@ mod tests {
         assert!(unstaged_patch.contains("+unstaged"));
         assert!(untracked_patch.contains("+fresh"));
         assert!(untracked_patch.contains("new file.txt"));
+    }
+
+    #[test]
+    fn lists_and_shows_the_untracked_files_of_a_stash() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.write("a.txt", "changed\n");
+        test.write("added.txt", "staged\n");
+        test.git(&["add", "added.txt"]);
+        test.write("notes/new.txt", "fresh\n");
+        test.repository.stash_push("Half done").unwrap();
+        let stash = test.repository.stashes().unwrap().remove(0);
+
+        let changes = test.repository.stash_changes(&stash).unwrap();
+
+        let summary: Vec<(&str, ChangeKind)> = changes
+            .iter()
+            .map(|change| (change.path.as_str(), change.kind))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("a.txt", ChangeKind::Modified),
+                ("added.txt", ChangeKind::Added),
+                ("notes/new.txt", ChangeKind::Untracked),
+            ]
+        );
+        let patch =
+            |change: &FileChange| test.repository.stash_file_patch(&stash, change, 3).unwrap();
+        assert!(patch(&changes[0]).contains("+changed"));
+        assert!(patch(&changes[1]).contains("+staged"));
+        assert!(patch(&changes[2]).contains("+fresh"));
+    }
+
+    #[test]
+    fn lists_a_stash_that_holds_only_untracked_files() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.write("new.txt", "fresh\n");
+        test.repository.stash_push("").unwrap();
+        let stash = test.repository.stashes().unwrap().remove(0);
+
+        let changes = test.repository.stash_changes(&stash).unwrap();
+
+        assert_eq!(
+            changes,
+            vec![FileChange {
+                path: "new.txt".to_string(),
+                old_path: None,
+                kind: ChangeKind::Untracked,
+            }]
+        );
     }
 }

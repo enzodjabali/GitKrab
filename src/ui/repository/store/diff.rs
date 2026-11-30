@@ -106,13 +106,23 @@ impl RepositoryStore {
                 .cloned(),
             _ => None,
         };
+        let stash = match &source {
+            DiffSource::Commit(id) => self.find_stash(id).cloned(),
+            _ => None,
+        };
         cx.spawn(async move |store, cx| {
             let loaded: GitResult<(String, Vec<Hunk>, bool)> = cx
                 .background_spawn(async move {
                     match (&source, &commit) {
-                        (DiffSource::Commit(_), Some(commit)) => repository
-                            .commit_file_patch(commit, &change, DIFF_CONTEXT_LINES)
-                            .map(|patch| (patch, Vec::new(), false)),
+                        (DiffSource::Commit(_), Some(commit)) => match &stash {
+                            Some(stash) => {
+                                repository.stash_file_patch(stash, &change, DIFF_CONTEXT_LINES)
+                            }
+                            None => {
+                                repository.commit_file_patch(commit, &change, DIFF_CONTEXT_LINES)
+                            }
+                        }
+                        .map(|patch| (patch, Vec::new(), false)),
                         (DiffSource::Conflict, _) => {
                             repository
                                 .working_file(&change.path)
