@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_channel::Sender;
@@ -12,9 +13,10 @@ use crate::git::Repository;
 const MAX_WATCHED_DIRECTORIES: usize = 5000;
 const REFS_FOLDER: &str = "refs";
 const LOCK_EXTENSION: &str = "lock";
+const INDEX_FILE: &str = "index";
 const RELEVANT_GIT_FILES: [&str; 7] = [
     "HEAD",
-    "index",
+    INDEX_FILE,
     "packed-refs",
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
@@ -54,6 +56,7 @@ impl RepositoryWatcher {
         let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
             if let Ok(event) = result {
                 noticing.record_new_directories(&event);
+                noticing.record_index_change(&event);
                 if noticing.should_refresh(&event) {
                     let _ = changes.try_send(());
                 }
@@ -71,14 +74,37 @@ impl RepositoryWatcher {
     }
 
     pub fn has_new_directories(&self) -> bool {
-        !lock(&self.paths.created).is_empty()
+        !lock(&self.paths.created).is_empty() || self.paths.index_changed.load(Ordering::Relaxed)
     }
 
     pub fn follow_new_directories(&mut self) {
         let created = std::mem::take(&mut *lock(&self.paths.created));
-        let Ok(found) = self.repository.unignored_directories(created) else {
-            return;
+        if !created.is_empty()
+            && let Ok(found) = self.repository.unignored_directories(created)
+        {
+            self.follow(found);
+        }
+        if self.paths.index_changed.swap(false, Ordering::Relaxed) {
+            let tracked = self.unwatched_tracked_directories();
+            self.follow(tracked);
+        }
+    }
+
+    fn unwatched_tracked_directories(&self) -> Vec<PathBuf> {
+        if !self.repository.hides_untracked_files() {
+            return Vec::new();
+        }
+        let Ok(tracked) = self.repository.watched_directories() else {
+            return Vec::new();
         };
+        let directories = read(&self.paths.directories);
+        tracked
+            .into_iter()
+            .filter(|directory| !directories.contains(directory))
+            .collect()
+    }
+
+    fn follow(&mut self, found: Vec<PathBuf>) {
         for directory in found {
             let followed = match PLATFORM_WATCH {
                 WorkTreeWatch::Recursive => true,
@@ -111,17 +137,21 @@ impl RepositoryWatcher {
 struct WatchedPaths {
     root: PathBuf,
     git_directory: PathBuf,
+    index: PathBuf,
     directories: RwLock<HashSet<PathBuf>>,
     created: Mutex<BTreeSet<PathBuf>>,
+    index_changed: AtomicBool,
 }
 
 impl WatchedPaths {
     fn new(root: PathBuf, git_directory: PathBuf, directories: HashSet<PathBuf>) -> Self {
         Self {
             root,
+            index: git_directory.join(INDEX_FILE),
             git_directory,
             directories: RwLock::new(directories),
             created: Mutex::new(BTreeSet::new()),
+            index_changed: AtomicBool::new(false),
         }
     }
 
@@ -154,6 +184,12 @@ impl WatchedPaths {
                 .collect()
         };
         lock(&self.created).extend(created);
+    }
+
+    fn record_index_change(&self, event: &Event) {
+        if !event.kind.is_access() && event.paths.contains(&self.index) {
+            self.index_changed.store(true, Ordering::Relaxed);
+        }
     }
 
     fn is_relevant(&self, path: &Path, directories: &HashSet<PathBuf>) -> bool {
@@ -597,5 +633,57 @@ mod tests {
         settle(&changes);
         test.write("build/cache/entry", "cached\n");
         assert!(!signalled(&changes, QUIET));
+    }
+
+    #[test]
+    fn follows_folders_whose_files_become_tracked_when_untracked_files_are_hidden() {
+        let test = TestRepository::new();
+        test.commit_file(".bashrc", "alias ll='ls -l'\n", "Track the shell settings");
+        test.git(&["config", "status.showUntrackedFiles", "no"]);
+        test.write(".config/kitty/kitty.conf", "font_size 11\n");
+        test.write("downloads/archive.zip", "untracked\n");
+        let root = test.repository.root();
+        let (mut watcher, changes) = start(&test);
+        assert!(!read(&watcher.paths.directories).contains(&root.join(".config/kitty")));
+
+        test.git(&["add", ".config/kitty/kitty.conf"]);
+        assert!(signalled(&changes, PATIENCE));
+        settle(&changes);
+        assert!(watcher.has_new_directories());
+        watcher.follow_new_directories();
+        assert!(!watcher.has_new_directories());
+        {
+            let directories = read(&watcher.paths.directories);
+            assert!(directories.contains(&root.join(".config")));
+            assert!(directories.contains(&root.join(".config/kitty")));
+            assert!(!directories.contains(&root.join("downloads")));
+        }
+
+        test.write(".config/kitty/kitty.conf", "font_size 12\n");
+        assert!(signalled(&changes, PATIENCE));
+    }
+
+    #[test]
+    fn notes_writes_of_the_index_only() {
+        let paths = sample_paths("/work/app/.git");
+
+        for (kind, written) in [
+            (
+                EventKind::Access(AccessKind::Close(AccessMode::Read)),
+                "/work/app/.git/index",
+            ),
+            (MODIFIED, "/work/app/.git/index.lock"),
+            (MODIFIED, "/work/app/.git/HEAD"),
+            (MODIFIED, "/work/app/src/index"),
+        ] {
+            paths.record_index_change(&event(kind, &[written]));
+            assert!(!paths.index_changed.load(Ordering::Relaxed), "{written}");
+        }
+
+        paths.record_index_change(&event(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            &["/work/app/.git/index.lock", "/work/app/.git/index"],
+        ));
+        assert!(paths.index_changed.load(Ordering::Relaxed));
     }
 }
