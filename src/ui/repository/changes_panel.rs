@@ -15,7 +15,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
-use crate::git::{ChangeKind, ConflictSide, FileChange, Head};
+use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus};
 use crate::theme::Palette;
 use crate::ui::repository::file_list::{file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
@@ -239,13 +239,17 @@ impl ChangesPanel {
         self.store.read(cx).snapshot().head_id.is_some()
     }
 
+    fn can_commit(&self, cx: &Context<Self>) -> bool {
+        let store = self.store.read(cx);
+        let (_, possible) = commit_label(&store.snapshot().status, self.amending());
+        possible && store.activity().is_none() && !self.summary.read(cx).value().trim().is_empty()
+    }
+
     fn commit(&mut self, cx: &mut Context<Self>) {
-        let summary = self.summary.read(cx).value().trim().to_string();
-        let nothing_to_commit =
-            !self.amending() && self.staged_count(cx) == 0 && self.unstaged_count(cx) == 0;
-        if summary.is_empty() || nothing_to_commit {
+        if !self.can_commit(cx) {
             return;
         }
+        let summary = self.summary.read(cx).value().trim().to_string();
         let description = self.description.read(cx).value().trim().to_string();
         let message = if description.is_empty() {
             summary
@@ -471,21 +475,9 @@ impl ChangesPanel {
 
     fn render_commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let staged = self.staged_count(cx);
-        let unstaged = self.unstaged_count(cx);
-        let has_summary = !self.summary.read(cx).value().trim().is_empty();
-        let busy = self.store.read(cx).activity().is_some();
-        let (label, possible): (SharedString, bool) = if self.amending() {
-            ("Amend previous commit".into(), true)
-        } else if staged == 1 {
-            ("Commit changes to 1 file".into(), true)
-        } else if staged > 1 {
-            (format!("Commit changes to {staged} files").into(), true)
-        } else if unstaged > 0 {
-            ("Stage all changes and commit".into(), true)
-        } else {
-            ("Nothing to commit".into(), false)
-        };
+        let store = self.store.read(cx);
+        let (label, _) = commit_label(&store.snapshot().status, self.amending());
+        let busy = store.activity().is_some();
         v_flex()
             .flex_shrink_0()
             .p_3()
@@ -520,7 +512,7 @@ impl ChangesPanel {
                     .primary()
                     .label(label)
                     .loading(busy)
-                    .disabled(!possible || !has_summary || busy)
+                    .disabled(!self.can_commit(cx))
                     .on_click(cx.listener(|panel, _, _, cx| panel.commit(cx))),
             )
     }
@@ -556,6 +548,21 @@ impl Render for ChangesPanel {
             .child(self.render_section(Area::Unstaged, cx))
             .child(self.render_section(Area::Staged, cx))
             .child(self.render_commit_box(cx))
+    }
+}
+
+fn commit_label(status: &WorkingStatus, amending: bool) -> (SharedString, bool) {
+    let staged = status.staged.len();
+    if amending {
+        ("Amend previous commit".into(), true)
+    } else if staged == 1 {
+        ("Commit changes to 1 file".into(), true)
+    } else if staged > 1 {
+        (format!("Commit changes to {staged} files").into(), true)
+    } else if status.unstaged.len() + status.conflicted.len() > 0 {
+        ("Stage all changes and commit".into(), true)
+    } else {
+        ("Nothing to commit".into(), false)
     }
 }
 
