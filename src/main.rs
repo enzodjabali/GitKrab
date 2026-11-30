@@ -4,6 +4,7 @@ mod actions;
 mod brand;
 mod git;
 mod graph;
+mod graphics;
 mod history;
 mod settings;
 mod theme;
@@ -20,6 +21,7 @@ fn main() {
     if let Some(exit_code) = git::askpass::run_as_helper() {
         std::process::exit(exit_code);
     }
+    graphics::avoid_software_vulkan_on_x11();
     let application = gpui_kit::application().with_assets(brand::Assets);
     application.on_reopen(|cx| {
         if cx.windows().is_empty() {
