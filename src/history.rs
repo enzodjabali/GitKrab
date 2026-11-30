@@ -657,6 +657,71 @@ mod tests {
     }
 
     #[test]
+    fn lists_every_reference_of_a_commit_with_where_it_lives() {
+        let remote = |remote: &str, name: &str, target: &str| RemoteBranch {
+            remote: remote.to_string(),
+            name: name.to_string(),
+            target: target.to_string(),
+        };
+        let tag = |name: &str, annotated: bool| Tag {
+            name: name.to_string(),
+            target: "b".to_string(),
+            annotated,
+        };
+        let references = References {
+            branches: vec![
+                branch("feature", "c", false),
+                branch("main", "b", true),
+                branch("wip", "b", false),
+            ],
+            remote_branches: vec![
+                remote("backup", "main", "b"),
+                remote("origin", "feature", "b"),
+                remote("origin", "main", "b"),
+                remote("origin", "review", "b"),
+            ],
+            tags: vec![tag("1.0.0", true), tag("nightly", false)],
+        };
+        let rows = build_rows(
+            vec![commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])],
+            &Head::Branch("main".to_string()),
+            &references,
+            &[],
+            false,
+        );
+        let places = |row: &HistoryRow| match row {
+            HistoryRow::Commit { labels, .. } => labels
+                .iter()
+                .map(|label| {
+                    let mut place = vec![label.name.clone(), format!("{:?}", label.kind)];
+                    if label.is_current {
+                        place.push("current".to_string());
+                    }
+                    if label.is_local {
+                        place.push("local".to_string());
+                    }
+                    place.extend(label.remotes.iter().cloned());
+                    place.join(" ")
+                })
+                .collect::<Vec<_>>(),
+            _ => panic!("expected a commit row"),
+        };
+
+        assert_eq!(places(&rows[0]), ["feature Branch local"]);
+        assert_eq!(
+            places(&rows[1]),
+            [
+                "main Branch current local backup origin",
+                "wip Branch local",
+                "origin/feature RemoteBranch origin",
+                "origin/review RemoteBranch origin",
+                "1.0.0 Tag local",
+                "nightly Tag local",
+            ]
+        );
+    }
+
+    #[test]
     fn labels_name_their_full_reference() {
         let references = References {
             branches: vec![branch("release", "b", false)],

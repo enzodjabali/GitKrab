@@ -9,6 +9,7 @@ mod file_list;
 mod file_rows;
 mod graph_canvas;
 mod graph_view;
+mod label_list;
 mod menu_entries;
 mod menus;
 mod pending_banner;
