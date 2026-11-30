@@ -42,7 +42,7 @@ impl Render for DraggedReference {
             .gap_1()
             .rounded_sm()
             .bg(palette.segment)
-            .text_xs()
+            .text_sm()
             .text_color(palette.text_strong)
             .child(Icon::new(IconName::GitBranch).xsmall())
             .child(self.name.clone())

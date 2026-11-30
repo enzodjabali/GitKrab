@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::git::{BlameCommit, short_id};
-use crate::theme::Palette;
+use crate::theme::{Palette, code_font_size};
 use crate::time::{local_date_time, now, relative_time};
 use crate::ui::avatar::seed_color;
 use crate::ui::repository::store::{Loadable, RepositoryStore};
@@ -42,12 +42,12 @@ impl BlameView {
     fn render_rows(
         &mut self,
         range: Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let palette = Palette::of(cx);
         let font = cx.theme().mono_font_family.clone();
-        let font_size = cx.theme().mono_font_size;
+        let font_size = code_font_size(window, cx);
         let Some(Loadable::Ready(blame)) = self.store.read(cx).blame() else {
             return Vec::new();
         };
@@ -70,7 +70,7 @@ impl BlameView {
                             .flex_shrink_0()
                             .pr_3()
                             .text_right()
-                            .text_xs()
+                            .text_sm()
                             .text_color(palette.text_muted)
                             .child((index + 1).to_string()),
                     )
@@ -139,7 +139,7 @@ impl BlameView {
             .border_l_3()
             .border_color(color)
             .bg(palette.panel)
-            .text_xs()
+            .text_sm()
             .hover(move |gutter| gutter.bg(hover))
             .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx))
             .when(starts_group, |gutter| {

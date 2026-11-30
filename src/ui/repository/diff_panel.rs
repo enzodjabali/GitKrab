@@ -8,7 +8,7 @@ use gpui_kit::component::diff::{
     DiffSide, DiffState,
 };
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable,
@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::git::{ConflictSide, Hunk, HunkLine, HunkSide, short_id};
-use crate::theme::Palette;
+use crate::theme::{Palette, code_font_size};
 use crate::ui::repository::blame_view::BlameView;
 use crate::ui::repository::file_history::FileHistoryList;
 use crate::ui::repository::file_list::{change_color, change_icon};
@@ -25,7 +25,6 @@ use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
 use crate::ui::segmented::SegmentedControl;
 
 const HUNK_CONTEXT_LINES: usize = 3;
-const REM_FONT_SIZE: f32 = 16.;
 const DIFF_ROW_HEIGHT_PER_FONT_SIZE: f32 = 1.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,11 +363,9 @@ impl DiffPanel {
         let viewport = self.viewport.clone();
         canvas(
             move |bounds, window, cx| {
-                let font_size =
-                    window.rem_size() * (f32::from(cx.theme().mono_font_size) / REM_FONT_SIZE);
                 let mut viewport = viewport.borrow_mut();
                 viewport.top = bounds.top();
-                viewport.row_height = font_size * DIFF_ROW_HEIGHT_PER_FONT_SIZE;
+                viewport.row_height = code_font_size(window, cx) * DIFF_ROW_HEIGHT_PER_FONT_SIZE;
             },
             |_, _, _, _| {},
         )
@@ -813,7 +810,7 @@ fn hunk_actions(
          run: fn(&mut RepositoryStore, usize, &mut Context<RepositoryStore>)| {
             let store = store.clone();
             Button::new((id, index))
-                .xsmall()
+                .small()
                 .outline()
                 .label(label)
                 .on_click(move |_, _, cx| {

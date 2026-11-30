@@ -7,7 +7,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
@@ -197,7 +197,7 @@ impl DetailsPanel {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_semibold()
+                                    .text_lg()
                                     .text_color(palette.text_strong)
                                     .child(commit.summary.clone()),
                             )
@@ -364,7 +364,7 @@ impl DetailsPanel {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(palette.text_muted)
                                     .child(format!(
                                         "authored {}",
@@ -374,7 +374,7 @@ impl DetailsPanel {
                             .when(commit.committer_name != commit.author_name, |people| {
                                 people.child(
                                     div()
-                                        .text_xs()
+                                        .text_sm()
                                         .text_color(palette.text_muted)
                                         .child(format!("committed by {}", commit.committer_name)),
                                 )
@@ -385,7 +385,7 @@ impl DetailsPanel {
                             h_flex()
                                 .flex_shrink_0()
                                 .gap_1()
-                                .text_xs()
+                                .text_sm()
                                 .text_color(palette.text_muted)
                                 .child("parent:")
                                 .children(parents.into_iter().enumerate().map(
@@ -459,7 +459,7 @@ impl DetailsPanel {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(palette.text_muted)
                             .child(match file_count {
                                 1 => "1 file".to_string(),

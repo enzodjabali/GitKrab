@@ -49,7 +49,7 @@ fn setting(
                 .child(div().text_color(palette.text_strong).child(title))
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(palette.text_muted)
                         .child(description),
                 ),
