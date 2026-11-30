@@ -58,18 +58,39 @@ impl Repository {
     }
 
     pub fn unstage(&self, paths: &[String]) -> GitResult<()> {
-        self.unstage_pathspecs(paths.iter().map(|path| literal_pathspec(path)).collect())
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let tracked = self.tracked_changes()?;
+        let rename_sources = tracked.staged.iter().filter_map(|change| {
+            let old_path = change
+                .old_path
+                .as_deref()
+                .filter(|_| change.kind == ChangeKind::Renamed)?;
+            Some(if is_within(&change.path, paths) {
+                literal_pathspec(old_path)
+            } else {
+                excluded_pathspec(old_path)
+            })
+        });
+        let pathspecs = paths
+            .iter()
+            .map(|path| literal_pathspec(path))
+            .chain(rename_sources)
+            .collect();
+        self.unstage_pathspecs(pathspecs, &tracked.conflicted)
     }
 
     pub fn unstage_all(&self) -> GitResult<()> {
-        self.unstage_pathspecs(vec![WHOLE_WORK_TREE.to_string()])
+        let conflicted = self.tracked_changes()?.conflicted;
+        self.unstage_pathspecs(vec![WHOLE_WORK_TREE.to_string()], &conflicted)
     }
 
-    fn unstage_pathspecs(&self, mut pathspecs: Vec<String>) -> GitResult<()> {
-        if pathspecs.is_empty() {
-            return Ok(());
-        }
-        let conflicted = self.tracked_changes()?.conflicted;
+    fn unstage_pathspecs(
+        &self,
+        mut pathspecs: Vec<String>,
+        conflicted: &[FileChange],
+    ) -> GitResult<()> {
         pathspecs.extend(
             conflicted
                 .iter()
@@ -448,6 +469,13 @@ impl Repository {
     }
 }
 
+fn is_within(path: &str, chosen: &[String]) -> bool {
+    chosen.iter().any(|chosen| {
+        path.strip_prefix(chosen.trim_end_matches('/'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 fn is_intent_to_add(change: &FileChange) -> bool {
     change.kind == ChangeKind::Added
 }
@@ -538,6 +566,54 @@ mod tests {
         test.repository.unstage_all().unwrap();
         assert!(status(&test).staged.is_empty());
         assert_eq!(status(&test).unstaged.len(), 3);
+    }
+
+    fn repository_with_a_staged_rename() -> TestRepository {
+        let test = TestRepository::new();
+        test.write("old/a.txt", "a\n");
+        test.commit_file("old/b.txt", "b\n", "First");
+        std::fs::create_dir(test.repository.root().join("new")).unwrap();
+        test.git(&["mv", "old/a.txt", "new/a.txt"]);
+        test.write("old/b.txt", "b changed\n");
+        test.repository.stage(&["old/b.txt".to_string()]).unwrap();
+        let staged = status(&test).staged;
+        assert_eq!(staged[0].kind, ChangeKind::Renamed);
+        assert_eq!(staged[0].old_path.as_deref(), Some("old/a.txt"));
+        test
+    }
+
+    #[test]
+    fn unstages_both_paths_of_a_renamed_file() {
+        for unstaged in ["new/a.txt", "new"] {
+            let test = repository_with_a_staged_rename();
+
+            test.repository.unstage(&[unstaged.to_string()]).unwrap();
+
+            assert_eq!(paths(&status(&test).staged), vec!["old/b.txt"]);
+            let kinds: Vec<(String, ChangeKind)> = status(&test)
+                .unstaged
+                .into_iter()
+                .map(|change| (change.path, change.kind))
+                .collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    ("new/a.txt".to_string(), ChangeKind::Untracked),
+                    ("old/a.txt".to_string(), ChangeKind::Deleted),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn unstaging_the_former_folder_of_a_renamed_file_keeps_the_rename_staged() {
+        let test = repository_with_a_staged_rename();
+        let rename = status(&test).staged[0].clone();
+
+        test.repository.unstage(&["old".to_string()]).unwrap();
+
+        assert_eq!(status(&test).staged, vec![rename]);
+        assert_eq!(paths(&status(&test).unstaged), vec!["old/b.txt"]);
     }
 
     fn merge_with_conflicts_next_to_merged_files() -> TestRepository {
