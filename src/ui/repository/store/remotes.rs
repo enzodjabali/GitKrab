@@ -109,7 +109,11 @@ impl RepositoryStore {
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let message: SharedString = format!("Pushed {} to {}", target.branch, target.remote).into();
+        let message: SharedString = format!(
+            "Pushed {} to {}/{}",
+            target.branch, target.remote, target.remote_branch
+        )
+        .into();
         let pushed = target.clone();
         self.enqueue_operation(
             Operation {
