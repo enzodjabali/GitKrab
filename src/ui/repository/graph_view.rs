@@ -39,6 +39,7 @@ const LABEL_HEIGHT: f32 = ROW_HEIGHT - BAND_INSET * 2.;
 const LABEL_MAX_WIDTH: f32 = 150.;
 const TIME_WIDTH: f32 = 110.;
 const SUMMARY_MIN_WIDTH: f32 = 120.;
+const MESSAGE_SPACING: f32 = 26.5;
 const LOAD_MORE_MARGIN: usize = 50;
 const PAGE_ROWS: isize = 20;
 const WORKING_TREE_TITLE: &str = "// WIP";
@@ -367,6 +368,7 @@ impl GraphView {
                     .h(px(ROW_HEIGHT - BAND_INSET * 2.))
                     .min_w_0()
                     .pl_2()
+                    .pr_3()
                     .gap_2()
                     .border_l_2()
                     .border_color(lane_color)
@@ -380,6 +382,7 @@ impl GraphView {
                         div()
                             .flex_1()
                             .min_w(px(SUMMARY_MIN_WIDTH))
+                            .when(content.changes.is_some(), |summary| summary.min_w_0())
                             .truncate()
                             .child(content.summary),
                     )
@@ -388,17 +391,17 @@ impl GraphView {
                             .changes
                             .map(|changes| render_change_counts(changes, palette)),
                     )
-                    .child(
-                        div()
-                            .w(px(TIME_WIDTH))
-                            .min_w_0()
-                            .flex_shrink(1.)
-                            .pr_3()
-                            .truncate()
-                            .text_right()
-                            .text_color(palette.text_muted)
-                            .children(content.starts_period.then_some(content.period)),
-                    ),
+                    .when(layout.shows_time, |cell| {
+                        cell.child(
+                            div()
+                                .w(px(TIME_WIDTH))
+                                .flex_shrink_0()
+                                .truncate()
+                                .text_right()
+                                .text_color(palette.text_muted)
+                                .children(content.starts_period.then_some(content.period)),
+                        )
+                    }),
             )
             .on_click(cx.listener(move |view, _, window, cx| view.select_row(index, window, cx)))
             .context_menu(move |menu, window, cx| match &menu_row {
@@ -464,6 +467,7 @@ impl Render for GraphView {
 struct RowLayout {
     labels_width: Pixels,
     column: GraphColumn,
+    shows_time: bool,
 }
 
 impl RowLayout {
@@ -471,9 +475,12 @@ impl RowLayout {
         let room = row_width - px(MESSAGE_MIN_WIDTH);
         let full_graph_width = GraphColumn::new(lane_count, Pixels::MAX).width;
         let labels_width = (room - full_graph_width).clamp(px(LABELS_MIN_WIDTH), px(LABELS_WIDTH));
+        let column = GraphColumn::new(lane_count, room - labels_width);
+        let message_width = row_width - labels_width - column.width;
         Self {
             labels_width,
-            column: GraphColumn::new(lane_count, room - labels_width),
+            column,
+            shows_time: message_width >= px(MESSAGE_SPACING + SUMMARY_MIN_WIDTH + TIME_WIDTH),
         }
     }
 }
@@ -780,15 +787,26 @@ mod tests {
     }
 
     #[test]
+    fn dates_show_only_where_they_fit_whole_next_to_the_shortest_message() {
+        assert!(!RowLayout::fit(8, px(394.)).shows_time);
+        assert!(RowLayout::fit(8, px(1200.)).shows_time);
+    }
+
+    #[test]
     fn messages_keep_their_room_in_any_panel_wide_enough_for_the_narrowest_graph() {
         for lane_count in 1..=30 {
             for row_width in (300..1600).step_by(10) {
                 let row_width = px(row_width as f32);
                 let layout = RowLayout::fit(lane_count, row_width);
+                let message_width = row_width - layout.labels_width - layout.column.width;
 
                 assert!(layout.labels_width >= px(LABELS_MIN_WIDTH));
                 assert!(
                     layout.labels_width + layout.column.width + px(MESSAGE_MIN_WIDTH) <= row_width
+                );
+                assert!(
+                    !layout.shows_time
+                        || message_width >= px(MESSAGE_SPACING + SUMMARY_MIN_WIDTH + TIME_WIDTH)
                 );
             }
         }
