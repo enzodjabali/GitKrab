@@ -40,6 +40,15 @@ for size in $icon_sizes; do
     "$package/usr/share/icons/hicolor/${size}x${size}/apps/gitrsui.png"
 done
 install -D -m 0644 "$root/packaging/linux/copyright" "$package/usr/share/doc/gitrsui/copyright"
+cat > "$work/changelog" <<EOF
+gitrsui ($package_version) stable; urgency=medium
+
+  * Release $package_version.
+
+ -- $maintainer  $(date -R)
+EOF
+gzip -9n "$work/changelog"
+install -m 0644 "$work/changelog.gz" "$package/usr/share/doc/gitrsui/changelog.gz"
 find "$package" -type d -exec chmod 0755 {} +
 mkdir -m 0755 "$package/DEBIAN"
 
