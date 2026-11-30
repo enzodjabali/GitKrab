@@ -1,5 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::branch::ResetMode;
@@ -294,13 +296,22 @@ impl Repository {
 
     pub fn ignore(&self, pattern: &str) -> GitResult<()> {
         let path = self.root().join(".gitignore");
-        let mut content = std::fs::read_to_string(&path).unwrap_or_default();
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
+        let content = match std::fs::read(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut addition = String::new();
+        if content.last().is_some_and(|last| *last != b'\n') {
+            addition.push('\n');
         }
-        content.push_str(pattern);
-        content.push('\n');
-        std::fs::write(path, content)?;
+        addition.push_str(pattern);
+        addition.push('\n');
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(addition.as_bytes())?;
         Ok(())
     }
 
@@ -945,6 +956,25 @@ mod tests {
         test.repository.ignore("new.txt").unwrap();
 
         assert_eq!(test.read(".gitignore"), "target\nnew.txt\n");
+        assert_eq!(
+            paths(&status(&test).unstaged),
+            vec![".gitignore", "a.txt", "b.txt"]
+        );
+    }
+
+    #[test]
+    fn keeps_the_rules_of_an_ignore_file_that_is_not_utf8() {
+        let test = repository_with_changes();
+        let ignore_file = test.repository.root().join(".gitignore");
+        std::fs::write(&ignore_file, b"# r\xe9pertoires de build\nbuild/").unwrap();
+        test.write("build/out.o", "binary\n");
+
+        test.repository.ignore("new.txt").unwrap();
+
+        assert_eq!(
+            std::fs::read(&ignore_file).unwrap(),
+            b"# r\xe9pertoires de build\nbuild/\nnew.txt\n"
+        );
         assert_eq!(
             paths(&status(&test).unstaged),
             vec![".gitignore", "a.txt", "b.txt"]
