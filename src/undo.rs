@@ -55,6 +55,11 @@ pub enum UndoableAction {
         from: String,
         to: String,
     },
+    FastForward {
+        branch: Option<String>,
+        from: String,
+        to: String,
+    },
 }
 
 impl UndoableAction {
@@ -70,6 +75,7 @@ impl UndoableAction {
             UndoableAction::Reset { .. } => "reset",
             UndoableAction::RemoveRemote { .. } => "remote removal",
             UndoableAction::Rebase { .. } => "rebase",
+            UndoableAction::FastForward { .. } => "fast-forward",
         }
     }
 
@@ -128,7 +134,8 @@ impl UndoableAction {
             UndoableAction::RemoveRemote { name, state } => {
                 repository.restore_remote(name, state)?;
             }
-            UndoableAction::Rebase { branch, from, to } => {
+            UndoableAction::Rebase { branch, from, to }
+            | UndoableAction::FastForward { branch, from, to } => {
                 expect_head(repository, branch, Some(to))?;
                 repository.reset_keeping_changes(from)?;
             }
@@ -204,10 +211,19 @@ impl UndoableAction {
                 repository.remove_remote(&name)?;
                 Ok(UndoableAction::RemoveRemote { name, state })
             }
-            UndoableAction::Rebase { branch, from, to } => {
-                expect_head(repository, &branch, Some(&from))?;
-                repository.reset_keeping_changes(&to)?;
-                Ok(UndoableAction::Rebase { branch, from, to })
+            UndoableAction::Rebase {
+                ref branch,
+                ref from,
+                ref to,
+            }
+            | UndoableAction::FastForward {
+                ref branch,
+                ref from,
+                ref to,
+            } => {
+                expect_head(repository, branch, Some(from))?;
+                repository.reset_keeping_changes(to)?;
+                Ok(self)
             }
         }
     }
@@ -846,6 +862,31 @@ mod tests {
         test.write("b.txt", "b\n");
         action.redo(&test.repository).unwrap();
         assert_eq!(test.repository.head_id(), Some(first));
+        assert_eq!(test.read("a.txt"), "local edit\n");
+    }
+
+    #[test]
+    fn undoes_and_redoes_a_fast_forward_keeping_local_changes() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        let tip = test.commit_file("b.txt", "b\n", "Feature");
+        test.git(&["switch", "--quiet", "main"]);
+        test.repository.fast_forward("refs/heads/feature").unwrap();
+        test.write("a.txt", "local edit\n");
+        let action = UndoableAction::FastForward {
+            branch: Some("main".to_string()),
+            from: first.clone(),
+            to: tip.clone(),
+        };
+        assert_eq!(action.label(), "fast-forward");
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(first));
+        assert_eq!(test.read("a.txt"), "local edit\n");
+
+        action.redo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(tip));
         assert_eq!(test.read("a.txt"), "local edit\n");
     }
 

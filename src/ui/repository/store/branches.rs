@@ -3,8 +3,8 @@ use gpui_kit::Context;
 use crate::git::{Branch, GitError, Head, RebaseStep, RemoteBranch, ResetMode};
 use crate::undo::{CheckoutTarget, UndoableAction, reset_with_snapshot};
 
-use super::RepositoryStore;
 use super::operations::Effect;
+use super::{RepositoryStore, StoreEvent};
 
 impl RepositoryStore {
     pub fn create_branch(&mut self, name: String, start_point: String, cx: &mut Context<Self>) {
@@ -70,6 +70,21 @@ impl RepositoryStore {
             Ok(UndoableAction::Checkout {
                 from,
                 to: CheckoutTarget::Branch(branch.name),
+            })
+        });
+    }
+
+    pub fn fast_forward(&mut self, reference: String, cx: &mut Context<Self>) {
+        self.enqueue_effect("Fast-forwarding", cx, move |repository| {
+            let branch = repository.current_branch();
+            let from = repository.head_id();
+            repository.fast_forward(&reference)?;
+            Ok(match (from, repository.head_id()) {
+                (Some(from), Some(to)) if from == to => Effect::Nothing,
+                (Some(from), Some(to)) => {
+                    Effect::Recorded(UndoableAction::FastForward { branch, from, to })
+                }
+                _ => Effect::HistoryChanged,
             })
         });
     }
@@ -160,6 +175,28 @@ impl RepositoryStore {
                 upstream: branch.upstream.filter(|_| !branch.upstream_gone),
             })
         });
+    }
+
+    pub fn delete_branch_and_remote(
+        &mut self,
+        branch: Branch,
+        remote: RemoteBranch,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue_recorded("Deleting the branches", cx, move |repository| {
+            let target = repository.branch_tip(&branch.name)?;
+            repository.delete_remote_branch(&remote.remote, &remote.name)?;
+            repository.delete_branch(&branch.name, true)?;
+            Ok(UndoableAction::DeleteBranch {
+                name: branch.name,
+                target,
+                upstream: branch.upstream.filter(|_| !branch.upstream_gone),
+            })
+        });
+    }
+
+    pub fn report_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        cx.emit(StoreEvent::Failed(message.into()));
     }
 
     pub fn create_tag(

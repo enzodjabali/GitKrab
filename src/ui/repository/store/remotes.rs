@@ -70,6 +70,10 @@ impl RepositoryStore {
             ));
             return;
         };
+        self.push_branch(branch, cx);
+    }
+
+    pub fn push_branch(&mut self, branch: String, cx: &mut Context<Self>) {
         if self.snapshot.remotes.is_empty() {
             cx.emit(StoreEvent::Failed("Add a remote before pushing".into()));
             return;
@@ -134,6 +138,18 @@ impl RepositoryStore {
             },
             cx,
         );
+    }
+
+    pub fn set_upstream(
+        &mut self,
+        branch: String,
+        remote: String,
+        remote_branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue("Setting the upstream", cx, move |repository| {
+            repository.set_upstream_branch(&branch, &remote, &remote_branch)
+        });
     }
 
     pub fn delete_remote_branch(&mut self, branch: RemoteBranch, cx: &mut Context<Self>) {

@@ -351,11 +351,13 @@ impl Sidebar {
                     sidebar.reveal(&revealed, cx);
                 }
             }))
-            .context_menu(move |menu, _, cx| {
+            .context_menu(move |menu, window, cx| {
                 let menu = match &menu_reference {
-                    SidebarReference::Branch(branch) => branch_menu(menu, &store, branch, cx),
+                    SidebarReference::Branch(branch) => {
+                        branch_menu(menu, &store, branch, window, cx)
+                    }
                     SidebarReference::RemoteBranch(branch) => {
-                        remote_branch_menu(menu, &store, branch, cx)
+                        remote_branch_menu(menu, &store, branch, window, cx)
                     }
                     SidebarReference::Stash(stash) => stash_menu(menu, &store, stash),
                     SidebarReference::Tag(tag) => tag_menu(menu, &store, tag, cx),

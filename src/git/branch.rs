@@ -123,6 +123,41 @@ impl Repository {
             .run()
     }
 
+    pub fn set_upstream_branch(
+        &self,
+        branch: &str,
+        remote: &str,
+        remote_branch: &str,
+    ) -> GitResult<()> {
+        let tracking = format!("refs/remotes/{remote}/{remote_branch}");
+        let is_fetched = self
+            .git()
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(&tracking)
+            .run()
+            .is_ok();
+        if is_fetched {
+            return self.set_upstream(branch, &tracking);
+        }
+        self.git()
+            .arg("config")
+            .arg(format!("branch.{branch}.remote"))
+            .arg(remote)
+            .run()?;
+        self.git()
+            .arg("config")
+            .arg(format!("branch.{branch}.merge"))
+            .arg(format!("refs/heads/{remote_branch}"))
+            .run()
+    }
+
+    pub fn fast_forward(&self, reference: &str) -> GitResult<()> {
+        let commit = self.resolve(reference)?;
+        self.git()
+            .args(["merge", "--quiet", "--ff-only", &commit])
+            .run()
+    }
+
     pub fn merge(&self, reference: &str, fast_forward: bool) -> GitResult<()> {
         let strategy = if fast_forward { "--ff" } else { "--no-ff" };
         let name = self.shortest_unambiguous_name(reference);
@@ -258,6 +293,42 @@ mod tests {
                 .trim(),
             "1"
         );
+    }
+
+    #[test]
+    fn fast_forwards_only_when_the_current_branch_is_behind() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        let tip = test.commit_file("b.txt", "b\n", "Feature");
+        test.repository.checkout("main").unwrap();
+        test.repository
+            .create_tag("1.0.0", "feature", "Release")
+            .unwrap();
+
+        test.repository.fast_forward("refs/tags/1.0.0").unwrap();
+        assert_eq!(test.repository.head_id(), Some(tip.clone()));
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+
+        test.repository.reset("HEAD~1", ResetMode::Hard).unwrap();
+        test.commit_file("c.txt", "c\n", "Main");
+        assert!(test.repository.fast_forward("refs/heads/feature").is_err());
+        assert_ne!(test.repository.head_id(), Some(tip));
+    }
+
+    #[test]
+    fn fast_forwards_an_unborn_branch() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["checkout", "--quiet", "--orphan", "fresh"]);
+        test.git(&["rm", "--quiet", "-r", "--force", "."]);
+
+        test.repository.fast_forward("refs/heads/main").unwrap();
+
+        assert_eq!(head(&test), Head::Branch("fresh".to_string()));
+        assert_eq!(test.repository.head_id(), Some(first));
     }
 
     #[test]
