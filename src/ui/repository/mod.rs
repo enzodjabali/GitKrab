@@ -18,17 +18,19 @@ mod sidebar_rows;
 mod store;
 mod toolbar;
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt, h_resizable, resizable_panel, v_flex};
 use gpui_kit::{
-    AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, px,
+    App, AppContext, AsyncApp, Context, Entity, Focusable, IntoElement, ParentElement, Render,
+    Styled, Subscription, Task, WeakEntity, Window, div, px,
 };
 
 use crate::git::Repository;
 use crate::settings::SettingsStore;
+use crate::watcher::RepositoryWatcher;
 
 use changes_panel::ChangesPanel;
 pub use commands::RepositoryCommand;
@@ -43,6 +45,9 @@ pub use toolbar::TOOLBAR_HEIGHT;
 use toolbar::render_toolbar;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
+const SETTLE_DELAY: Duration = Duration::from_millis(300);
+const REFRESH_SPACING: Duration = Duration::from_secs(1);
+const LOADING_RECHECK: Duration = Duration::from_millis(100);
 const SECONDS_PER_MINUTE: u64 = 60;
 const SIDEBAR_WIDTH: f32 = 250.;
 const SIDEBAR_MIN_WIDTH: f32 = 170.;
@@ -58,6 +63,7 @@ pub struct RepositoryView {
     details: Entity<DetailsPanel>,
     changes: Entity<ChangesPanel>,
     diff: Entity<DiffPanel>,
+    watching: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -70,6 +76,7 @@ impl RepositoryView {
         let changes = cx.new(|cx| ChangesPanel::new(store.clone(), window, cx));
         let diff = cx.new(|cx| DiffPanel::new(store.clone(), cx));
         Self::poll_for_changes(&store, window, cx);
+        let watching = Self::watch_for_changes(&store, cx);
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&store, window, Self::on_store_event),
@@ -86,6 +93,7 @@ impl RepositoryView {
             details,
             changes,
             diff,
+            watching: Some(watching),
             _subscriptions: subscriptions,
         }
     }
@@ -95,6 +103,9 @@ impl RepositoryView {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.watching.is_none() {
+            self.watching = Some(Self::watch_for_changes(&self.store, cx));
+        }
         self.store
             .update(cx, |store, cx| store.refresh_when_idle(cx));
     }
@@ -116,20 +127,21 @@ impl RepositoryView {
     ) {
         let location = store.read(cx).repository().location().to_path_buf();
         let store = store.downgrade();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let mut last_fetch = Instant::now();
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
-                let Ok((is_visible, fetch_interval)) = cx.update(|window, cx| {
+                let Ok((shown, is_visible, fetch_interval)) = cx.update(|window, cx| {
                     let minutes = SettingsStore::preferences(cx).auto_fetch_minutes;
                     let interval = Duration::from_secs(u64::from(minutes) * SECONDS_PER_MINUTE);
-                    let shown = SettingsStore::active_profile(cx)
-                        .and_then(|profile| profile.active_repository.as_deref());
-                    let is_visible = window.is_window_active() && shown == Some(location.as_path());
-                    (is_visible, interval)
+                    let shown = is_shown(&location, cx);
+                    (shown, window.is_window_active() && shown, interval)
                 }) else {
                     break;
                 };
+                if !shown && view.update(cx, |view, _| view.watching = None).is_err() {
+                    break;
+                }
                 let fetch_is_due =
                     !fetch_interval.is_zero() && last_fetch.elapsed() >= fetch_interval;
                 if fetch_is_due {
@@ -148,6 +160,37 @@ impl RepositoryView {
             }
         })
         .detach();
+    }
+
+    fn watch_for_changes(store: &Entity<RepositoryStore>, cx: &mut Context<Self>) -> Task<()> {
+        let repository = store.read(cx).repository().clone();
+        let store = store.downgrade();
+        cx.spawn(async move |_, cx| {
+            let location = repository.location().to_path_buf();
+            let (sender, changes) = async_channel::bounded(1);
+            let started = cx
+                .background_spawn(async move { RepositoryWatcher::start(repository, sender) })
+                .await;
+            let Some(mut watcher) = started else {
+                return;
+            };
+            while changes.recv().await.is_ok() {
+                cx.background_executor().timer(SETTLE_DELAY).await;
+                while changes.try_recv().is_ok() {}
+                if watcher.has_new_directories() {
+                    watcher = cx
+                        .background_spawn(async move {
+                            watcher.follow_new_directories();
+                            watcher
+                        })
+                        .await;
+                }
+                if refresh_when_shown(&store, &location, cx).await.is_none() {
+                    break;
+                }
+                cx.background_executor().timer(REFRESH_SPACING).await;
+            }
+        })
     }
 
     fn on_store_event(
@@ -185,6 +228,34 @@ impl RepositoryView {
             }
             StoreEvent::Revealed | StoreEvent::Committed => {}
         }
+    }
+}
+
+fn is_shown(location: &Path, cx: &App) -> bool {
+    SettingsStore::active_profile(cx).and_then(|profile| profile.active_repository.as_deref())
+        == Some(location)
+}
+
+async fn refresh_when_shown(
+    store: &WeakEntity<RepositoryStore>,
+    location: &Path,
+    cx: &mut AsyncApp,
+) -> Option<()> {
+    loop {
+        let must_wait = store
+            .update(cx, |store, cx| {
+                let shown = is_shown(location, cx);
+                let loading = store.is_loading();
+                if shown {
+                    store.refresh_when_idle(cx);
+                }
+                shown && loading
+            })
+            .ok()?;
+        if !must_wait {
+            return Some(());
+        }
+        cx.background_executor().timer(LOADING_RECHECK).await;
     }
 }
 

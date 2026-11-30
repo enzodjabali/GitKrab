@@ -10,6 +10,7 @@ mod time;
 mod ui;
 mod undo;
 mod version;
+mod watcher;
 
 use gpui_kit::assets::AllAssets;
 
