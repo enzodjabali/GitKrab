@@ -44,6 +44,15 @@ pub enum ConflictSide {
     Incoming,
 }
 
+impl ConflictSide {
+    fn stage(&self) -> &'static str {
+        match self {
+            ConflictSide::Current => "2",
+            ConflictSide::Incoming => "3",
+        }
+    }
+}
+
 impl Repository {
     pub fn pending_operation(&self) -> Option<PendingOperation> {
         let exists = |name: &str| self.git_directory().join(name).exists();
@@ -73,11 +82,11 @@ impl Repository {
     }
 
     pub fn take_side(&self, path: &str, side: ConflictSide) -> GitResult<()> {
-        let (flag, stage) = match side {
-            ConflictSide::Current => ("--ours", "2"),
-            ConflictSide::Incoming => ("--theirs", "3"),
+        let flag = match side {
+            ConflictSide::Current => "--ours",
+            ConflictSide::Incoming => "--theirs",
         };
-        if let Some(commit) = self.conflicted_submodule_commit(path, stage)? {
+        if let Some(commit) = self.conflicted_submodule_commit(path, side.stage())? {
             return self
                 .git()
                 .args(["update-index", "--cacheinfo"])
@@ -112,6 +121,32 @@ impl Repository {
             (entry_path == path && entry_stage == stage && mode == SUBMODULE_MODE)
                 .then(|| object.to_string())
         }))
+    }
+
+    pub fn deleting_side(&self, path: &str) -> GitResult<Option<ConflictSide>> {
+        let entries = self
+            .git()
+            .args(["ls-files", "--unmerged", "-z"])
+            .literal_paths([path])
+            .text()?;
+        let stages: Vec<&str> = entries
+            .split('\0')
+            .filter_map(|entry| {
+                let (description, entry_path) = entry.split_once('\t')?;
+                if entry_path != path {
+                    return None;
+                }
+                description.split(' ').nth(2)
+            })
+            .collect();
+        let has = |side: ConflictSide| stages.contains(&side.stage());
+        Ok(
+            match (has(ConflictSide::Current), has(ConflictSide::Incoming)) {
+                (false, true) => Some(ConflictSide::Current),
+                (true, false) => Some(ConflictSide::Incoming),
+                _ => None,
+            },
+        )
     }
 
     pub fn resolve_with(&self, path: &str, content: &str) -> GitResult<()> {
@@ -301,6 +336,70 @@ mod tests {
 
         assert!(conflicted_paths(&test).is_empty());
         assert_eq!(test.git(&["rev-parse", ":libs/dep"]).trim(), current);
+    }
+
+    fn modify_delete_merge(deleted_by: ConflictSide) -> TestRepository {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "base\n", "Base");
+        test.git(&["checkout", "--quiet", "-b", "feature"]);
+        let change_or_delete = |deletes: bool, content: &str, message: &str| {
+            if deletes {
+                test.git(&["rm", "--quiet", "a.txt"]);
+                test.git(&["commit", "--quiet", "--message", message]);
+            } else {
+                test.commit_file("a.txt", content, message);
+            }
+        };
+        change_or_delete(
+            deleted_by == ConflictSide::Incoming,
+            "incoming\n",
+            "Feature change",
+        );
+        test.git(&["checkout", "--quiet", "main"]);
+        change_or_delete(
+            deleted_by == ConflictSide::Current,
+            "current\n",
+            "Main change",
+        );
+        assert!(test.repository.merge("feature", true).is_err());
+        assert_eq!(conflicted_paths(&test), vec!["a.txt"]);
+        test
+    }
+
+    #[test]
+    fn tells_which_side_deleted_a_conflicted_file() {
+        let test = modify_delete_merge(ConflictSide::Incoming);
+        assert_eq!(
+            test.repository.deleting_side("a.txt").unwrap(),
+            Some(ConflictSide::Incoming)
+        );
+        assert_eq!(test.read("a.txt"), "current\n");
+
+        let test = modify_delete_merge(ConflictSide::Current);
+        assert_eq!(
+            test.repository.deleting_side("a.txt").unwrap(),
+            Some(ConflictSide::Current)
+        );
+        assert_eq!(test.read("a.txt"), "incoming\n");
+
+        let test = conflicted_merge();
+        assert_eq!(test.repository.deleting_side("a.txt").unwrap(), None);
+    }
+
+    #[test]
+    fn takes_the_deleting_side_of_a_modify_delete_conflict() {
+        let test = modify_delete_merge(ConflictSide::Incoming);
+
+        test.repository
+            .take_side("a.txt", ConflictSide::Incoming)
+            .unwrap();
+
+        assert!(conflicted_paths(&test).is_empty());
+        assert!(!test.repository.root().join("a.txt").exists());
+        test.repository
+            .continue_operation(PendingOperation::Merge)
+            .unwrap();
+        assert!(test.repository.status().unwrap().status.is_clean());
     }
 
     #[test]

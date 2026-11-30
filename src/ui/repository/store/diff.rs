@@ -1,6 +1,6 @@
 use gpui_kit::{AppContext, Context};
 
-use crate::git::{FileChange, GitResult, Hunk};
+use crate::git::{ConflictSide, FileChange, GitResult, Hunk};
 
 use super::{RepositoryStore, StoreEvent};
 
@@ -20,6 +20,7 @@ pub struct OpenedDiff {
     pub patch: Option<String>,
     pub hunks: Vec<Hunk>,
     pub not_text: bool,
+    pub deleting_side: Option<ConflictSide>,
 }
 
 impl RepositoryStore {
@@ -38,6 +39,7 @@ impl RepositoryStore {
             patch: None,
             hunks: Vec::new(),
             not_text: false,
+            deleting_side: None,
         });
         self.reset_file_view();
         self.diff_revision += 1;
@@ -111,7 +113,7 @@ impl RepositoryStore {
             _ => None,
         };
         cx.spawn(async move |store, cx| {
-            let loaded: GitResult<(String, Vec<Hunk>, bool)> = cx
+            let loaded: GitResult<(String, Vec<Hunk>, bool, Option<ConflictSide>)> = cx
                 .background_spawn(async move {
                     match (&source, &commit) {
                         (DiffSource::Commit(_), Some(commit)) => match &stash {
@@ -122,13 +124,14 @@ impl RepositoryStore {
                                 repository.commit_file_patch(commit, &change, DIFF_CONTEXT_LINES)
                             }
                         }
-                        .map(|patch| (patch, Vec::new(), false)),
+                        .map(|patch| (patch, Vec::new(), false, None)),
                         (DiffSource::Conflict, _) => {
+                            let deleting_side = repository.deleting_side(&change.path)?;
                             repository
                                 .working_file(&change.path)
                                 .map(|content| match content {
-                                    Some(content) => (content, Vec::new(), false),
-                                    None => (String::new(), Vec::new(), true),
+                                    Some(content) => (content, Vec::new(), false, deleting_side),
+                                    None => (String::new(), Vec::new(), true, deleting_side),
                                 })
                         }
                         _ => {
@@ -139,7 +142,7 @@ impl RepositoryStore {
                                 DIFF_CONTEXT_LINES,
                             )?;
                             let hunks = repository.working_hunks(&change, staged)?;
-                            Ok((patch, hunks, false))
+                            Ok((patch, hunks, false, None))
                         }
                     }
                 })
@@ -150,14 +153,16 @@ impl RepositoryStore {
                         return;
                     }
                     match (loaded, &mut store.opened_diff) {
-                        (Ok((patch, hunks, not_text)), Some(opened)) => {
+                        (Ok((patch, hunks, not_text, deleting_side)), Some(opened)) => {
                             let changed = opened.patch.as_ref() != Some(&patch)
                                 || opened.hunks != hunks
-                                || opened.not_text != not_text;
+                                || opened.not_text != not_text
+                                || opened.deleting_side != deleting_side;
                             if changed {
                                 opened.patch = Some(patch);
                                 opened.hunks = hunks;
                                 opened.not_text = not_text;
+                                opened.deleting_side = deleting_side;
                                 store.diff_revision += 1;
                             }
                         }
