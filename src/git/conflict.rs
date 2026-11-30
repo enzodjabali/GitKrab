@@ -84,12 +84,17 @@ impl Repository {
                 .arg(format!("{SUBMODULE_MODE},{commit},{path}"))
                 .run();
         }
-        let taken = self.git().args(["checkout", flag, "--", path]).run();
+        let taken = self
+            .git()
+            .args(["checkout", flag])
+            .literal_paths([path])
+            .run();
         match taken {
-            Ok(()) => self.git().args(["add", "--", path]).run(),
+            Ok(()) => self.git().arg("add").literal_paths([path]).run(),
             Err(_) => self
                 .git()
-                .args(["rm", "--quiet", "--force", "--", path])
+                .args(["rm", "--quiet", "--force"])
+                .literal_paths([path])
                 .run(),
         }
     }
@@ -97,7 +102,8 @@ impl Repository {
     fn conflicted_submodule_commit(&self, path: &str, stage: &str) -> GitResult<Option<String>> {
         let entries = self
             .git()
-            .args(["ls-files", "--unmerged", "-z", "--", path])
+            .args(["ls-files", "--unmerged", "-z"])
+            .literal_paths([path])
             .text()?;
         Ok(entries.split('\0').find_map(|entry| {
             let (description, entry_path) = entry.split_once('\t')?;
@@ -110,7 +116,7 @@ impl Repository {
 
     pub fn resolve_with(&self, path: &str, content: &str) -> GitResult<()> {
         std::fs::write(self.root().join(path), content)?;
-        self.git().args(["add", "--", path]).run()
+        self.git().arg("add").literal_paths([path]).run()
     }
 
     pub fn working_file(&self, path: &str) -> GitResult<Option<String>> {
@@ -206,6 +212,33 @@ mod tests {
                 .trim(),
             "1"
         );
+    }
+
+    #[test]
+    fn takes_a_side_only_for_the_named_file() {
+        let test = TestRepository::new();
+        test.write("c1.txt", "base\n");
+        test.commit_file("c[1].txt", "base\n", "Base");
+        test.git(&["checkout", "--quiet", "-b", "feature"]);
+        test.commit_file("c[1].txt", "incoming\n", "Feature change");
+        test.git(&["checkout", "--quiet", "main"]);
+        test.commit_file("c[1].txt", "current\n", "Main change");
+        assert!(test.repository.merge("feature", true).is_err());
+        test.write("c1.txt", "local edit\n");
+
+        test.repository
+            .take_side("c[1].txt", ConflictSide::Incoming)
+            .unwrap();
+
+        assert_eq!(test.read("c[1].txt"), "incoming\n");
+        assert_eq!(test.read("c1.txt"), "local edit\n");
+        let status = test.repository.status().unwrap().status;
+        let staged: Vec<&str> = status
+            .staged
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        assert_eq!(staged, vec!["c[1].txt"]);
     }
 
     fn conflicted_submodule_merge() -> (TestRepository, String, String) {

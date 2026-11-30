@@ -27,8 +27,7 @@ impl Repository {
             .args(["log", "--follow", "--name-status", "-z", HISTORY_FORMAT])
             .arg(format!("--max-count={limit}"))
             .args(revisions)
-            .arg("--")
-            .arg(path)
+            .literal_paths([path])
             .text()?;
         Ok(parse_file_history(&output, path))
     }
@@ -114,6 +113,24 @@ mod tests {
             ]
         );
         assert_eq!(history[1].change.old_path.as_deref(), Some("old.txt"));
+    }
+
+    #[test]
+    fn lists_only_the_commits_of_the_named_file() {
+        let test = TestRepository::new();
+        let created = test.commit_file("file[1].txt", "one\n", "Add the file");
+        test.commit_file("file1.txt", "one\n", "Add a file with a similar name");
+
+        let history = test
+            .repository
+            .file_history(&[], "file[1].txt", 50)
+            .unwrap();
+
+        let ids: Vec<&str> = history
+            .iter()
+            .map(|revision| revision.commit.id.as_str())
+            .collect();
+        assert_eq!(ids, vec![created.as_str()]);
     }
 
     #[test]
