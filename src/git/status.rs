@@ -5,6 +5,7 @@ use super::repository::Repository;
 const UNCHANGED: char = '.';
 const INITIAL_COMMIT: &str = "(initial)";
 const DETACHED_HEAD: &str = "(detached)";
+const SHOW_UNTRACKED_FILES_SETTING: &str = "status.showUntrackedFiles";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusReport {
@@ -14,6 +15,11 @@ pub struct StatusReport {
 
 impl Repository {
     pub fn status(&self) -> GitResult<StatusReport> {
+        let untracked_files = if self.hides_untracked_files() {
+            "--untracked-files=no"
+        } else {
+            "--untracked-files=all"
+        };
         let output = self
             .git()
             .args([
@@ -21,10 +27,22 @@ impl Repository {
                 "--porcelain=v2",
                 "--branch",
                 "-z",
-                "--untracked-files=all",
+                untracked_files,
             ])
             .text()?;
         Ok(parse_status(&output))
+    }
+
+    pub fn hides_untracked_files(&self) -> bool {
+        self.git()
+            .args([
+                "config",
+                "--type=bool",
+                "--get",
+                SHOW_UNTRACKED_FILES_SETTING,
+            ])
+            .text()
+            .is_ok_and(|setting| setting.trim() == "false")
     }
 }
 
@@ -107,6 +125,7 @@ pub fn sort_changes(changes: &mut [FileChange]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::test_support::TestRepository;
 
     const HASH: &str = "0000000000000000000000000000000000000000";
 
@@ -160,6 +179,44 @@ mod tests {
         );
         assert_eq!(report.status.conflicted[0].path, "conflict.rs");
         assert_eq!(report.status.change_count(), 8);
+    }
+
+    #[test]
+    fn leaves_out_untracked_files_when_the_repository_hides_them() {
+        let test = TestRepository::new();
+        test.commit_file("config/app.toml", "debug = false\n", "Track the settings");
+        test.git(&["config", "status.showUntrackedFiles", "no"]);
+        test.write("config/app.toml", "debug = true\n");
+        test.write(".ssh/id_ed25519", "private\n");
+
+        let report = test.repository.status().unwrap();
+
+        let unstaged: Vec<&str> = report
+            .status
+            .unstaged
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        assert_eq!(unstaged, vec!["config/app.toml"]);
+    }
+
+    #[test]
+    fn reads_every_spelling_of_the_setting_that_hides_untracked_files() {
+        let test = TestRepository::new();
+        assert!(!test.repository.hides_untracked_files());
+
+        for (setting, hidden) in [
+            ("no", true),
+            ("false", true),
+            ("off", true),
+            ("0", true),
+            ("normal", false),
+            ("all", false),
+            ("true", false),
+        ] {
+            test.git(&["config", SHOW_UNTRACKED_FILES_SETTING, setting]);
+            assert_eq!(test.repository.hides_untracked_files(), hidden, "{setting}");
+        }
     }
 
     #[test]

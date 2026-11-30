@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::branch::ResetMode;
-use super::command::{excluded_pathspec, literal_pathspec};
+use super::command::{GitCommand, excluded_pathspec, literal_pathspec};
 use super::error::{GitError, GitResult};
 use super::model::{ChangeKind, FileChange, WorkingStatus};
 use super::repository::Repository;
@@ -50,11 +50,20 @@ impl Repository {
     }
 
     pub fn stage(&self, paths: &[String]) -> GitResult<()> {
-        self.git().args(["add", "--all"]).literal_paths(paths).run()
+        self.add_shown_changes().literal_paths(paths).run()
     }
 
     pub fn stage_all(&self) -> GitResult<()> {
-        self.git().args(["add", "--all"]).run()
+        self.add_shown_changes().run()
+    }
+
+    fn add_shown_changes(&self) -> GitCommand {
+        let files = if self.hides_untracked_files() {
+            "--update"
+        } else {
+            "--all"
+        };
+        self.git().args(["add", files])
     }
 
     pub fn unstage(&self, paths: &[String]) -> GitResult<()> {
@@ -223,14 +232,27 @@ impl Repository {
     }
 
     pub fn discard_all(&self) -> GitResult<Option<String>> {
+        let hides_untracked_files = self.hides_untracked_files();
         if !self.has_commits() {
-            self.unstage_all()?;
-            self.git()
-                .args(["clean", "--force", "-d", "--quiet"])
-                .run()?;
+            if hides_untracked_files {
+                self.git()
+                    .args(["rm", "-r", "--force", "--quiet", "--ignore-unmatch"])
+                    .args(["--", WHOLE_WORK_TREE])
+                    .run()?;
+            } else {
+                self.unstage_all()?;
+                self.git()
+                    .args(["clean", "--force", "-d", "--quiet"])
+                    .run()?;
+            }
             return Ok(None);
         }
-        self.snapshot_into_dropped_stash(&["--include-untracked"])
+        let options: &[&str] = if hides_untracked_files {
+            &[]
+        } else {
+            &["--include-untracked"]
+        };
+        self.snapshot_into_dropped_stash(options)
     }
 
     pub fn snapshot_changes_overwritten_by(&self, commit: &str) -> GitResult<DiscardSnapshot> {
@@ -1244,6 +1266,70 @@ mod tests {
         assert!(test.git(&["ls-files"]).is_empty());
         assert!(!test.repository.root().join("notes").exists());
         assert!(!test.repository.root().join("draft.txt").exists());
+    }
+
+    fn repository_hiding_untracked_files() -> TestRepository {
+        let test = TestRepository::new();
+        test.commit_file("config/app.toml", "debug = false\n", "Track the settings");
+        test.git(&["config", "status.showUntrackedFiles", "no"]);
+        test.write("config/app.toml", "debug = true\n");
+        test.write("config/local.key", "private\n");
+        test.write(".ssh/id_ed25519", "private\n");
+        test
+    }
+
+    fn untracked_files(test: &TestRepository) -> Vec<String> {
+        test.git(&["ls-files", "--others", "-z"])
+            .split_terminator('\0')
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn stages_only_tracked_files_when_the_repository_hides_untracked_ones() {
+        let test = repository_hiding_untracked_files();
+
+        test.repository.stage(&["config".to_string()]).unwrap();
+        assert_eq!(paths(&status(&test).staged), vec!["config/app.toml"]);
+        test.repository.unstage_all().unwrap();
+        test.repository.stage_all().unwrap();
+
+        assert_eq!(paths(&status(&test).staged), vec!["config/app.toml"]);
+        assert_eq!(
+            untracked_files(&test),
+            vec![".ssh/id_ed25519", "config/local.key"]
+        );
+    }
+
+    #[test]
+    fn discarding_everything_keeps_the_untracked_files_the_repository_hides() {
+        let test = repository_hiding_untracked_files();
+
+        let snapshot = test.repository.discard_all().unwrap().unwrap();
+
+        assert_eq!(test.read("config/app.toml"), "debug = false\n");
+        assert_eq!(
+            untracked_files(&test),
+            vec![".ssh/id_ed25519", "config/local.key"]
+        );
+        test.repository.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(test.read("config/app.toml"), "debug = true\n");
+    }
+
+    #[test]
+    fn discarding_everything_without_commits_keeps_the_untracked_files_the_repository_hides() {
+        let test = TestRepository::new();
+        test.git(&["config", "status.showUntrackedFiles", "no"]);
+        test.write("notes/plan.txt", "staged\n");
+        test.git(&["add", "notes/plan.txt"]);
+        test.write("notes/plan.txt", "edited after staging\n");
+        test.write(".ssh/id_ed25519", "private\n");
+
+        assert_eq!(test.repository.discard_all().unwrap(), None);
+
+        assert!(test.git(&["ls-files"]).is_empty());
+        assert!(!test.repository.root().join("notes").exists());
+        assert_eq!(untracked_files(&test), vec![".ssh/id_ed25519"]);
     }
 
     #[test]
