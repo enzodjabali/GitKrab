@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
-use crate::git::{Commit, FileChange, Repository};
+use crate::git::{Commit, FileChange, Repository, Stash};
 use crate::history::{HistoryRow, RefFilter, Snapshot};
 use crate::undo::UndoableAction;
 
@@ -224,6 +224,10 @@ impl RepositoryStore {
             .and_then(HistoryRow::commit)
     }
 
+    pub(super) fn find_stash(&self, id: &str) -> Option<&Stash> {
+        self.snapshot.stashes.iter().find(|stash| stash.id == id)
+    }
+
     fn load_commit_changes(&mut self, cx: &mut Context<Self>) {
         let Some(commit) = self.selected_commit().cloned() else {
             return;
@@ -231,11 +235,17 @@ impl RepositoryStore {
         if self.selected_changes().is_some() {
             return;
         }
+        let stash = self.find_stash(&commit.id).cloned();
         let repository = self.repository.clone();
         cx.spawn(async move |store, cx| {
             let id = commit.id.clone();
             let loaded = cx
-                .background_spawn(async move { repository.commit_changes(&commit) })
+                .background_spawn(async move {
+                    match &stash {
+                        Some(stash) => repository.stash_changes(stash),
+                        None => repository.commit_changes(&commit),
+                    }
+                })
                 .await;
             store
                 .update(cx, |store, cx| {
