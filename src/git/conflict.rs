@@ -93,6 +93,12 @@ impl Repository {
                 .arg(format!("{SUBMODULE_MODE},{commit},{path}"))
                 .run();
         }
+        let keeps_surviving_file = self
+            .deleting_side(path)?
+            .is_some_and(|deleting| deleting != side);
+        if keeps_surviving_file && self.has_working_file(path) {
+            return self.git().arg("add").literal_paths([path]).run();
+        }
         let taken = self
             .git()
             .args(["checkout", flag])
@@ -106,6 +112,10 @@ impl Repository {
                 .literal_paths([path])
                 .run(),
         }
+    }
+
+    fn has_working_file(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(self.root().join(path)).is_ok_and(|metadata| !metadata.is_dir())
     }
 
     fn conflicted_submodule_commit(&self, path: &str, stage: &str) -> GitResult<Option<String>> {
@@ -400,6 +410,37 @@ mod tests {
             .continue_operation(PendingOperation::Merge)
             .unwrap();
         assert!(test.repository.status().unwrap().status.is_clean());
+    }
+
+    #[test]
+    fn keeps_the_edits_made_to_the_surviving_file_of_a_modify_delete_conflict() {
+        for (deleted_by, kept) in [
+            (ConflictSide::Incoming, ConflictSide::Current),
+            (ConflictSide::Current, ConflictSide::Incoming),
+        ] {
+            let test = modify_delete_merge(deleted_by);
+            test.write("a.txt", "adapted\n");
+
+            test.repository.take_side("a.txt", kept).unwrap();
+
+            assert!(conflicted_paths(&test).is_empty());
+            assert_eq!(test.read("a.txt"), "adapted\n");
+            assert_eq!(test.git(&["show", ":a.txt"]), "adapted\n");
+        }
+    }
+
+    #[test]
+    fn restores_the_surviving_file_of_a_modify_delete_conflict_removed_from_disk() {
+        let test = modify_delete_merge(ConflictSide::Incoming);
+        std::fs::remove_file(test.repository.root().join("a.txt")).unwrap();
+
+        test.repository
+            .take_side("a.txt", ConflictSide::Current)
+            .unwrap();
+
+        assert!(conflicted_paths(&test).is_empty());
+        assert_eq!(test.read("a.txt"), "current\n");
+        assert_eq!(test.git(&["show", ":a.txt"]), "current\n");
     }
 
     #[test]
