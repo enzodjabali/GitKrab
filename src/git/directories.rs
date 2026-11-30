@@ -8,15 +8,15 @@ const GIT_ENTRY: &str = ".git";
 
 impl Repository {
     pub fn watched_directories(&self) -> GitResult<HashSet<PathBuf>> {
+        let untracked: &[&str] = if self.hides_untracked_files() {
+            &[]
+        } else {
+            &["--others", "--exclude-standard"]
+        };
         let listed = self
             .git()
-            .args([
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ])
+            .args(["ls-files", "-z", "--cached"])
+            .args(untracked)
             .text()?;
         let mut directories = HashSet::from([self.root().to_path_buf()]);
         for path in listed.split('\0') {
@@ -33,12 +33,16 @@ impl Repository {
         &self,
         created: impl IntoIterator<Item = PathBuf>,
     ) -> GitResult<Vec<PathBuf>> {
-        let mut seen = HashSet::new();
-        let mut found = Vec::new();
-        let mut level: Vec<PathBuf> = created
+        let created: Vec<PathBuf> = created
             .into_iter()
             .filter(|path| self.is_directory_inside_work_tree(path))
             .collect();
+        if self.hides_untracked_files() {
+            return self.tracked_directories_within(&created);
+        }
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        let mut level = created;
         while !level.is_empty() {
             level.retain(|directory| seen.insert(directory.clone()));
             let kept = self.without_ignored(level)?;
@@ -49,6 +53,17 @@ impl Repository {
             found.extend(kept);
         }
         Ok(found)
+    }
+
+    fn tracked_directories_within(&self, created: &[PathBuf]) -> GitResult<Vec<PathBuf>> {
+        if created.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .watched_directories()?
+            .into_iter()
+            .filter(|directory| created.iter().any(|new| directory.starts_with(new)))
+            .collect())
     }
 
     fn is_directory_inside_work_tree(&self, path: &Path) -> bool {
@@ -163,6 +178,39 @@ mod tests {
                 "src/ui/repository"
             ]
         );
+    }
+
+    #[test]
+    fn watches_only_tracked_folders_when_untracked_files_are_hidden() {
+        let test = TestRepository::new();
+        test.commit_file(".config/app/settings.toml", "theme\n", "Track a setting");
+        test.git(&["config", "status.showUntrackedFiles", "no"]);
+        test.write("projects/app/main.c", "untracked\n");
+        test.write(".ssh/id_ed25519", "secret\n");
+
+        let directories = test.repository.watched_directories().unwrap();
+
+        assert_eq!(
+            relative(&test, directories),
+            vec!["", ".config", ".config/app"]
+        );
+    }
+
+    #[test]
+    fn follows_only_new_folders_with_tracked_files_when_untracked_files_are_hidden() {
+        let test = TestRepository::new();
+        test.commit_file("readme.txt", "home\n", "Start the dotfiles");
+        test.git(&["config", "status.showUntrackedFiles", "no"]);
+        test.commit_file(".local/bin/tool", "script\n", "Track a tool");
+        test.write("downloads/archive/data.bin", "untracked\n");
+        let created = vec![
+            test.repository.root().join(".local"),
+            test.repository.root().join("downloads"),
+        ];
+
+        let found = test.repository.unignored_directories(created).unwrap();
+
+        assert_eq!(relative(&test, found), vec![".local", ".local/bin"]);
     }
 
     #[test]
