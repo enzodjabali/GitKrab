@@ -70,6 +70,21 @@ fn has_remote(store: &Entity<RepositoryStore>, name: &str, cx: &App) -> bool {
     remotes.iter().any(|remote| remote.name == name)
 }
 
+fn has_remote_upstream(store: &Entity<RepositoryStore>, name: &str, cx: &App) -> bool {
+    let remotes = remote_names(store, cx);
+    let branches = &store.read(cx).snapshot().references.branches;
+    branches
+        .iter()
+        .any(|branch| branch.name == name && tracks_a_remote_branch(branch, &remotes))
+}
+
+fn tracks_a_remote_branch(branch: &Branch, remotes: &[String]) -> bool {
+    branch
+        .upstream
+        .as_deref()
+        .is_some_and(|upstream| split_upstream(upstream, remotes).is_some())
+}
+
 pub fn open_create_branch_dialog(
     store: Entity<RepositoryStore>,
     start_point: String,
@@ -124,6 +139,7 @@ pub fn open_upstream_dialog(
     cx: &mut App,
 ) {
     let pushed = store.clone();
+    let set_upstream = !has_remote_upstream(&store, &branch, cx);
     let form = UpstreamFields {
         title: "Choose where to push".into(),
         confirm_label: "Push",
@@ -141,7 +157,9 @@ pub fn open_upstream_dialog(
                 remote,
                 remote_branch,
             };
-            pushed.update(cx, |store, cx| store.push_to(target, true, false, cx));
+            pushed.update(cx, |store, cx| {
+                store.push_to(target, set_upstream, false, cx)
+            });
         },
     );
 }
@@ -608,6 +626,29 @@ mod tests {
             Some(("origin/mirror".to_string(), "main".to_string()))
         );
         assert_eq!(split_upstream("main", &remotes), None);
+    }
+
+    #[test]
+    fn keeps_only_an_upstream_on_a_remote_when_pushing_from_the_dialog() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        test.git(&["branch", "--track", "on-remote", "origin/main"]);
+        test.git(&["branch", "--track", "on-local", "main"]);
+        test.git(&["branch", "--no-track", "untracked", "main"]);
+
+        let remotes = test.repository.remotes().unwrap();
+        let names: Vec<String> = remotes.iter().map(|remote| remote.name.clone()).collect();
+        let references = test.repository.references(&remotes).unwrap();
+        let kept: Vec<&str> = references
+            .branches
+            .iter()
+            .filter(|branch| tracks_a_remote_branch(branch, &names))
+            .map(|branch| branch.name.as_str())
+            .collect();
+        assert_eq!(kept, ["main", "on-remote"]);
     }
 
     #[test]

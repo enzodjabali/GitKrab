@@ -131,38 +131,34 @@ impl Repository {
     }
 
     pub fn push_destination(&self, branch: &str) -> GitResult<Option<(String, String)>> {
-        let output = self
+        let push_remote = self
             .git()
-            .args([
-                "for-each-ref",
-                "--format=%(push:remotename)%1f%(upstream:remotename)%1f%(upstream:remoteref)",
-            ])
+            .args(["for-each-ref", "--format=%(push:remotename)"])
             .arg(format!("refs/heads/{branch}"))
             .text()?;
-        let mut fields = output.trim_end().split('\u{1f}');
-        let push_remote = fields.next().unwrap_or_default();
-        let upstream_remote = fields.next().unwrap_or_default();
-        let upstream_branch = fields
-            .next()
-            .unwrap_or_default()
-            .strip_prefix("refs/heads/");
+        let push_remote = push_remote.trim_end();
         if push_remote.is_empty() || push_remote == "." {
             return Ok(None);
         }
-        let push_default = self
-            .git()
-            .args(["config", "--get", "push.default"])
-            .accept_exit_code(1)
-            .text()?;
-        let same_remote = push_remote == upstream_remote;
-        let remote_branch = match push_default.trim() {
+        let same_remote = self.setting(&format!("branch.{branch}.remote"))? == push_remote;
+        let merge = self.setting(&format!("branch.{branch}.merge"))?;
+        let upstream_branch = merge.strip_prefix("refs/heads/");
+        let remote_branch = match self.setting("push.default")?.as_str() {
             "current" | "matching" => Some(branch),
-            "upstream" if same_remote => upstream_branch,
+            _ if same_remote => upstream_branch,
             "upstream" => None,
-            _ if same_remote => upstream_branch.filter(|name| *name == branch),
             _ => Some(branch),
         };
         Ok(remote_branch.map(|name| (push_remote.to_string(), name.to_string())))
+    }
+
+    fn setting(&self, key: &str) -> GitResult<String> {
+        let value = self
+            .git()
+            .args(["config", "--get", "--", key])
+            .accept_exit_code(1)
+            .text()?;
+        Ok(value.trim().to_string())
     }
 
     pub fn delete_remote_branch(&self, remote: &str, branch: &str) -> GitResult<()> {
@@ -606,7 +602,82 @@ mod tests {
     }
 
     #[test]
-    fn asks_where_to_push_a_branch_whose_upstream_has_another_name() {
+    fn pushes_to_the_chosen_upstream_with_another_name_before_and_after_it_exists() {
+        let test = TestRepository::with_remote();
+        test.git(&["config", "push.default", "simple"]);
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_branch("topic2", "HEAD", true)
+            .unwrap();
+        test.repository
+            .set_upstream_branch("topic2", "origin", "topic-remote")
+            .unwrap();
+        let upstream = Some(("origin".to_string(), "topic-remote".to_string()));
+        assert_eq!(
+            test.repository.push_destination("topic2").unwrap(),
+            upstream
+        );
+
+        test.repository
+            .push_branch("origin", "topic2", "topic-remote", false, false)
+            .unwrap();
+
+        let pushed = test.repository.resolve("topic2").unwrap();
+        assert_eq!(remote_tip(&test, "topic-remote"), pushed);
+        assert_eq!(remote_tip(&test, "topic2"), "");
+        let topic2 = branch(&test, "topic2");
+        assert_eq!(topic2.upstream.as_deref(), Some("origin/topic-remote"));
+        assert_eq!((topic2.ahead, topic2.upstream_gone), (0, false));
+        test.commit_file("b.txt", "b\n", "Second");
+        assert_eq!(
+            test.repository.push_destination("topic2").unwrap(),
+            upstream
+        );
+    }
+
+    #[test]
+    fn pushes_to_the_chosen_upstream_of_a_clone_that_fetches_only_some_branches() {
+        let test = TestRepository::with_remote();
+        test.git(&["config", "push.default", "simple"]);
+        test.git(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ]);
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_branch("topic2", "HEAD", true)
+            .unwrap();
+        test.repository
+            .set_upstream_branch("topic2", "origin", "topic-remote")
+            .unwrap();
+        let upstream = Some(("origin".to_string(), "topic-remote".to_string()));
+        assert_eq!(
+            test.repository.push_destination("topic2").unwrap(),
+            upstream
+        );
+
+        test.repository
+            .push_branch("origin", "topic2", "topic-remote", false, false)
+            .unwrap();
+
+        let pushed = test.repository.resolve("topic2").unwrap();
+        assert_eq!(remote_tip(&test, "topic-remote"), pushed);
+        assert_eq!(remote_tip(&test, "topic2"), "");
+        test.git(&["config", "push.default", "upstream"]);
+        assert_eq!(
+            test.repository.push_destination("topic2").unwrap(),
+            upstream
+        );
+        test.git(&["config", "push.default", "current"]);
+        assert_eq!(
+            test.repository.push_destination("topic2").unwrap(),
+            Some(("origin".to_string(), "topic2".to_string()))
+        );
+    }
+
+    #[test]
+    fn pushes_to_an_upstream_with_another_name_unless_git_pushes_to_the_same_name() {
         let test = TestRepository::with_remote();
         test.git(&["config", "push.default", "simple"]);
         test.commit_file("a.txt", "a\n", "First");
@@ -621,14 +692,17 @@ mod tests {
             "feature",
             "origin/main",
         ]);
-        test.commit_file("b.txt", "b\n", "Unreviewed feature work");
+        test.commit_file("b.txt", "b\n", "Feature work");
+        let upstream = Some(("origin".to_string(), "main".to_string()));
 
-        assert_eq!(test.repository.push_destination("feature").unwrap(), None);
-
+        assert_eq!(
+            test.repository.push_destination("feature").unwrap(),
+            upstream
+        );
         test.git(&["config", "push.default", "upstream"]);
         assert_eq!(
             test.repository.push_destination("feature").unwrap(),
-            Some(("origin".to_string(), "main".to_string()))
+            upstream
         );
         test.git(&["config", "push.default", "current"]);
         assert_eq!(
