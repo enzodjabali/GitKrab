@@ -13,3 +13,10 @@ pub mod segmented;
 pub mod start_page;
 pub mod tab_bar;
 pub mod workspace;
+
+use gpui_kit::App;
+
+pub fn init(cx: &mut App) {
+    gpui_kit::init(cx);
+    dialog::init(cx);
+}

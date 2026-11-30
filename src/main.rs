@@ -30,7 +30,7 @@ fn main() {
     });
     application.run(|cx| {
         actions::bind_keys(cx);
-        gpui_kit::init(cx);
+        ui::init(cx);
         theme::init(cx);
         SettingsStore::init(cx);
         theme::set_appearance(SettingsStore::preferences(cx).appearance, cx);
