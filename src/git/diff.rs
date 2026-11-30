@@ -12,11 +12,12 @@ const PATCH_SETTINGS: [&str; 4] = [
     "-c",
     "diff.suppressBlankEmpty=false",
 ];
-const PATCH_OPTIONS: [&str; 4] = [
+const PATCH_OPTIONS: [&str; 5] = [
     "--no-color",
     "--no-ext-diff",
     "--src-prefix=a/",
     "--dst-prefix=b/",
+    "--submodule=short",
 ];
 
 impl Repository {
