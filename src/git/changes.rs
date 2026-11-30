@@ -99,33 +99,50 @@ impl Repository {
         snapshot: &DiscardSnapshot,
         changes: &[FileChange],
     ) -> GitResult<()> {
-        if let Some(tracked) = &snapshot.tracked {
-            let paths: Vec<&String> = changes
+        let (untracked, tracked): (Vec<&FileChange>, Vec<&FileChange>) = changes
+            .iter()
+            .partition(|change| change.kind == ChangeKind::Untracked);
+        let tracked: Vec<&str> = tracked.iter().map(|change| change.path.as_str()).collect();
+        let untracked: Vec<&str> = untracked
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect();
+        let nothing_tracked = HashSet::new();
+        let tracked_edited = snapshot.tracked.is_some() && self.edited_in_working_tree(&tracked)?;
+        let untracked_replaced = snapshot.untracked.is_some()
+            && untracked
                 .iter()
-                .filter(|change| change.kind != ChangeKind::Untracked)
-                .map(|change| &change.path)
-                .collect();
-            let edited = self
-                .git()
-                .args(["diff", "--name-only"])
-                .literal_paths(&paths)
-                .text()?;
-            if !edited.trim().is_empty() {
-                return Err(GitError::Io(
-                    "These files changed since they were discarded, undoing would overwrite them"
-                        .to_string(),
-                ));
-            }
-            self.git()
-                .args(["restore", "--worktree"])
-                .arg(format!("--source={tracked}"))
-                .literal_paths(&paths)
-                .run()?;
+                .any(|path| self.untracked_entry_at(path, &nothing_tracked).is_some());
+        if tracked_edited || untracked_replaced {
+            return Err(GitError::Io(
+                "These files changed since they were discarded, undoing would overwrite them"
+                    .to_string(),
+            ));
         }
-        if let Some(untracked) = &snapshot.untracked {
-            self.apply_snapshot(untracked, false)?;
+        if let Some(tracked_snapshot) = &snapshot.tracked {
+            self.restore_paths_from(tracked_snapshot, &tracked)?;
+        }
+        if let Some(untracked_snapshot) = &snapshot.untracked {
+            self.restore_paths_from(&format!("{untracked_snapshot}^3"), &untracked)?;
         }
         Ok(())
+    }
+
+    fn edited_in_working_tree(&self, paths: &[&str]) -> GitResult<bool> {
+        let edited = self
+            .git()
+            .args(["diff", "--name-only"])
+            .literal_paths(paths)
+            .text()?;
+        Ok(!edited.trim().is_empty())
+    }
+
+    fn restore_paths_from(&self, source: &str, paths: &[&str]) -> GitResult<()> {
+        self.git()
+            .args(["restore", "--worktree"])
+            .arg(format!("--source={source}"))
+            .literal_paths(paths)
+            .run()
     }
 
     pub fn discard_all(&self) -> GitResult<Option<String>> {
@@ -473,6 +490,65 @@ mod tests {
                 .is_err()
         );
         assert_eq!(test.read("a.txt"), "edited again\n");
+    }
+
+    #[test]
+    fn undoing_the_discard_of_a_new_file_leaves_the_other_files_alone() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a1\n", "First");
+        test.write("a.txt", "a2\n");
+        test.repository.stage(&["a.txt".to_string()]).unwrap();
+        test.write("junk.txt", "junk\n");
+        let chosen = status(&test).unstaged;
+        let snapshot = test.repository.discard(&chosen).unwrap();
+        assert!(!test.repository.root().join("junk.txt").exists());
+        test.write("a.txt", "a3\n");
+        test.repository.stage(&["a.txt".to_string()]).unwrap();
+
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+
+        assert_eq!(test.read("junk.txt"), "junk\n");
+        assert_eq!(test.read("a.txt"), "a3\n");
+        assert_eq!(test.git(&["show", ":a.txt"]), "a3\n");
+        assert!(status(&test).conflicted.is_empty());
+        assert_eq!(paths(&status(&test).staged), vec!["a.txt"]);
+        assert_eq!(paths(&status(&test).unstaged), vec!["junk.txt"]);
+    }
+
+    #[test]
+    fn refuses_to_restore_anything_over_files_created_since_the_discard() {
+        let test = repository_with_changes();
+        test.write("drafts/plan.txt", "plan\n");
+        let chosen: Vec<FileChange> = status(&test)
+            .unstaged
+            .into_iter()
+            .filter(|change| change.path != "b.txt")
+            .collect();
+        let snapshot = test.repository.discard(&chosen).unwrap();
+        test.write("drafts", "now a file\n");
+
+        assert!(
+            test.repository
+                .restore_discarded(&snapshot, &chosen)
+                .is_err()
+        );
+        assert_eq!(test.read("a.txt"), "a\n");
+        assert_eq!(test.read("drafts"), "now a file\n");
+        assert!(!test.repository.root().join("new.txt").exists());
+
+        std::fs::remove_file(test.repository.root().join("drafts")).unwrap();
+        test.write("new.txt", "written again\n");
+
+        assert!(
+            test.repository
+                .restore_discarded(&snapshot, &chosen)
+                .is_err()
+        );
+        assert_eq!(test.read("a.txt"), "a\n");
+        assert_eq!(test.read("new.txt"), "written again\n");
+        assert!(!test.repository.root().join("drafts").exists());
     }
 
     #[test]
