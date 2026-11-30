@@ -84,6 +84,7 @@ impl RepositoryStore {
             hunks: Vec::new(),
             not_text: false,
             deleting_side: None,
+            working_file: None,
         });
         self.inspection.forget_blame();
         self.diff_revision += 1;

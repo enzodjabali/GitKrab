@@ -24,7 +24,7 @@ mod tag;
 #[cfg(test)]
 pub mod test_support;
 
-pub use blame::{Blame, BlameCommit};
+pub use blame::{Blame, BlameCommit, WorkingFileStamp};
 pub use branch::ResetMode;
 pub use changes::DiscardSnapshot;
 pub use conflict::{ConflictSide, PendingOperation};
