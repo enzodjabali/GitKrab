@@ -9,6 +9,7 @@ mod file_list;
 mod file_rows;
 mod graph_canvas;
 mod graph_view;
+mod menu_entries;
 mod menus;
 mod pending_banner;
 mod rebase_dialog;
@@ -221,6 +222,13 @@ impl RepositoryView {
                     window,
                     cx,
                 );
+            }
+            StoreEvent::MessageEditRequested(commit) => {
+                SettingsStore::update_preferences(cx, |preferences| {
+                    preferences.show_details = true;
+                });
+                self.details
+                    .update(cx, |details, cx| details.edit_message(commit, window, cx));
             }
             StoreEvent::DiffOpened => {
                 let focus = self.diff.focus_handle(cx);
