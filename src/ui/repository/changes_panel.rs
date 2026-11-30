@@ -553,13 +553,15 @@ impl Render for ChangesPanel {
 
 fn commit_label(status: &WorkingStatus, amending: bool) -> (SharedString, bool) {
     let staged = status.staged.len();
-    if amending {
+    if !status.conflicted.is_empty() {
+        ("Resolve conflicts to commit".into(), false)
+    } else if amending {
         ("Amend previous commit".into(), true)
     } else if staged == 1 {
         ("Commit changes to 1 file".into(), true)
     } else if staged > 1 {
         (format!("Commit changes to {staged} files").into(), true)
-    } else if status.unstaged.len() + status.conflicted.len() > 0 {
+    } else if !status.unstaged.is_empty() {
         ("Stage all changes and commit".into(), true)
     } else {
         ("Nothing to commit".into(), false)
@@ -723,6 +725,46 @@ fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(path: &str, kind: ChangeKind) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            old_path: None,
+            kind,
+        }
+    }
+
+    #[test]
+    fn refuses_to_commit_until_the_conflicts_are_resolved() {
+        let only_conflicts = WorkingStatus {
+            conflicted: vec![change("conflict.txt", ChangeKind::Conflicted)],
+            ..WorkingStatus::default()
+        };
+        let with_merged_files = WorkingStatus {
+            staged: vec![change("merged.txt", ChangeKind::Modified)],
+            ..only_conflicts.clone()
+        };
+        for status in [&only_conflicts, &with_merged_files] {
+            for amending in [false, true] {
+                assert_eq!(
+                    commit_label(status, amending),
+                    (SharedString::from("Resolve conflicts to commit"), false)
+                );
+            }
+        }
+
+        let resolved = WorkingStatus {
+            staged: vec![
+                change("conflict.txt", ChangeKind::Modified),
+                change("merged.txt", ChangeKind::Modified),
+            ],
+            ..WorkingStatus::default()
+        };
+        assert_eq!(
+            commit_label(&resolved, false),
+            (SharedString::from("Commit changes to 2 files"), true)
+        );
+    }
 
     #[test]
     fn splits_a_message_into_summary_and_description() {
