@@ -1,0 +1,8 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Gitrsui
+Upstream-Contact: Enzo DJABALI <enzo.djabali@giepointvision.fr>
+
+Files: *
+Copyright: 2026 Enzo DJABALI
+License: proprietary
+ All rights reserved.

@@ -34,3 +34,89 @@ jobs:
         with:
           token: ${{ secrets.GITEA_TOKEN }}
           teams_webhook: ${{ secrets.TEAMS_WEBHOOK }}
+
+  linux_packages:
+    name: Linux Package (${{ matrix.architecture }})
+    needs: build_and_push
+    runs-on: ubuntu-latest
+    container:
+      image: node:22-bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            target: x86_64-unknown-linux-gnu
+          - architecture: arm64
+            target: aarch64-unknown-linux-gnu
+    env:
+      VERSION: ${{ github.ref_name }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      GITEA_API: ${{ github.server_url }}/api/v1
+      GITEA_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install the Build Tools
+        run: packaging/linux/install-build-tools.sh ${{ matrix.architecture }}
+
+      - name: Build the Binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build the Package
+        run: packaging/linux/build-deb.sh "$VERSION" ${{ matrix.architecture }} target/${{ matrix.target }}/release/gitrsui dist
+
+      - name: Upload the Package to the Release
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: python3 packaging/upload-release-assets.py dist/*.deb
+
+  windows_installer:
+    name: Windows Installer
+    needs: build_and_push
+    if: ${{ vars.WINDOWS_RUNNER != '' }}
+    runs-on: ${{ vars.WINDOWS_RUNNER || 'ubuntu-latest' }}
+    env:
+      VERSION: ${{ github.ref_name }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      GITEA_API: ${{ github.server_url }}/api/v1
+      GITEA_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Build the Installer
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-installer.ps1 -Version "%VERSION%" -Output dist
+
+      - name: Upload the Installer to the Release
+        shell: cmd
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\upload-release-assets.ps1 dist\*.exe
+
+  macos_disk_image:
+    name: macOS Disk Image
+    needs: build_and_push
+    if: ${{ vars.MACOS_RUNNER != '' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'ubuntu-latest' }}
+    env:
+      VERSION: ${{ github.ref_name }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      GITEA_API: ${{ github.server_url }}/api/v1
+      GITEA_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install the Rust Targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build the Disk Image
+        run: packaging/macos/build-dmg.sh "$VERSION" dist
+
+      - name: Upload the Disk Image to the Release
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: python3 packaging/upload-release-assets.py dist/*.dmg
