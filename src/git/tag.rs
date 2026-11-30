@@ -14,6 +14,22 @@ impl Repository {
         }
     }
 
+    pub fn annotate_tag(&self, name: &str, message: &str) -> GitResult<()> {
+        let target = self.resolve(&format!("refs/tags/{name}"))?;
+        self.git()
+            .args([
+                "tag",
+                "--annotate",
+                "--force",
+                "--cleanup=whitespace",
+                "--file",
+                "-",
+            ])
+            .args(["--", name, &target])
+            .input(message.trim())
+            .run()
+    }
+
     pub fn delete_tag(&self, name: &str) -> GitResult<()> {
         self.git().args(["tag", "--delete", "--", name]).run()
     }
@@ -70,6 +86,27 @@ mod tests {
 
         test.repository.delete_tag("1.0.0").unwrap();
         assert_eq!(self::tags(&test).len(), 1);
+    }
+
+    #[test]
+    fn annotates_a_lightweight_tag_on_the_same_commit() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.commit_file("a.txt", "b\n", "Second");
+        test.repository.create_tag("1.0.0", &first, "").unwrap();
+
+        test.repository
+            .annotate_tag("1.0.0", "First release")
+            .unwrap();
+
+        let tags = tags(&test);
+        assert!(tags[0].annotated);
+        assert_eq!(tags[0].target, first);
+        assert_eq!(
+            test.git(&["tag", "--list", "--format=%(contents:subject)", "1.0.0"])
+                .trim(),
+            "First release"
+        );
     }
 
     #[test]

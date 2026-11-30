@@ -8,12 +8,13 @@ use crate::git::{
 };
 use crate::settings::SettingsStore;
 use crate::ui::repository::dialogs::{
-    confirm, open_create_annotated_tag_dialog, open_create_branch_dialog, open_create_tag_dialog,
-    open_remote_url_dialog, open_rename_branch_dialog, open_rename_remote_dialog,
-    open_set_upstream_dialog,
+    confirm, open_annotate_tag_dialog, open_create_annotated_tag_dialog, open_create_branch_dialog,
+    open_create_tag_dialog, open_remote_url_dialog, open_rename_branch_dialog,
+    open_rename_remote_dialog, open_set_upstream_dialog,
 };
 use crate::ui::repository::menu_entries::{
     MenuAction, MenuEntry, MenuSection, branch_sections, commit_sections, remote_branch_sections,
+    tag_sections,
 };
 use crate::ui::repository::rebase_dialog::open_rebase_dialog;
 use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
@@ -227,69 +228,44 @@ fn refuse_deleting_checked_out(store: &Store, branch: &Branch, cx: &mut App) -> 
     branch.is_head
 }
 
-pub fn tag_menu(menu: PopupMenu, store: &Store, tag: &Tag, cx: &App) -> PopupMenu {
-    let remotes: Vec<String> = store
-        .read(cx)
-        .snapshot()
-        .remotes
-        .iter()
-        .map(|remote| remote.name.clone())
-        .collect();
-    let target = tag.target.clone();
-    let mut menu = menu.item(run("Checkout this commit", store, move |store, cx| {
-        store.checkout_commit(target.clone(), cx)
-    }));
-    for remote in &remotes {
-        let remote_name = remote.clone();
-        let name = tag.name.clone();
-        menu = menu.item(run(
-            format!("Push {} to {remote}", tag.name),
-            store,
-            move |store, cx| store.push_tag(remote_name.clone(), name.clone(), cx),
-        ));
-    }
-    menu = menu.separator();
-    let deleted = tag.name.clone();
-    menu = menu.item(open(
-        format!("Delete {} locally", tag.name),
-        store,
-        move |store, window, cx| {
-            let deleted = deleted.clone();
-            confirm(
-                "Delete the tag",
-                format!("Delete the local tag {deleted}?"),
-                "Delete",
-                window,
-                cx,
-                move |cx| {
-                    let deleted = deleted.clone();
-                    store.update(cx, |store, cx| store.delete_tag(deleted, cx));
-                },
-            );
+pub fn tag_menu(
+    menu: PopupMenu,
+    store: &Store,
+    tag: &Tag,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let sections = tag_sections(store.read(cx).snapshot(), tag);
+    sections_menu(menu, store, sections, window, cx)
+}
+
+fn delete_tag(store: Store, tag: String, window: &mut Window, cx: &mut App) {
+    confirm(
+        "Delete the tag",
+        format!("Delete the local tag {tag}?"),
+        "Delete",
+        window,
+        cx,
+        move |cx| {
+            let tag = tag.clone();
+            store.update(cx, |store, cx| store.delete_tag(tag, cx));
         },
-    ));
-    for remote in remotes {
-        let name = tag.name.clone();
-        let label = format!("Delete {} from {remote}", tag.name);
-        menu = menu.item(open(label, store, move |store, window, cx| {
+    );
+}
+
+fn delete_remote_tag(store: Store, remote: String, tag: String, window: &mut Window, cx: &mut App) {
+    confirm(
+        "Delete the remote tag",
+        format!("Delete {tag} from {remote}? This cannot be undone."),
+        "Delete",
+        window,
+        cx,
+        move |cx| {
             let remote = remote.clone();
-            let name = name.clone();
-            confirm(
-                "Delete the remote tag",
-                format!("Delete {name} from {remote}? This cannot be undone."),
-                "Delete",
-                window,
-                cx,
-                move |cx| {
-                    let remote = remote.clone();
-                    let name = name.clone();
-                    store.update(cx, |store, cx| store.delete_remote_tag(remote, name, cx));
-                },
-            );
-        }));
-    }
-    menu.separator()
-        .item(copy("Copy tag name", tag.name.clone()))
+            let tag = tag.clone();
+            store.update(cx, |store, cx| store.delete_remote_tag(remote, tag, cx));
+        },
+    );
 }
 
 pub fn stash_menu(menu: PopupMenu, store: &Store, stash: &Stash) -> PopupMenu {
@@ -456,6 +432,26 @@ fn entry_item(
                 delete_branch_and_remote(store, branch.clone(), remote.clone(), window, cx)
             }))
         }
+        MenuAction::PushTag { remote, tag } => menu.item(run(label, store, move |store, cx| {
+            store.push_tag(remote.clone(), tag.clone(), cx)
+        })),
+        MenuAction::DeleteTag(tag) => menu.item(open(label, store, move |store, window, cx| {
+            delete_tag(store, tag.clone(), window, cx)
+        })),
+        MenuAction::DeleteRemoteTag { remote, tag } => {
+            menu.item(open(label, store, move |store, window, cx| {
+                delete_remote_tag(store, remote.clone(), tag.clone(), window, cx)
+            }))
+        }
+        MenuAction::HideAllTags => {
+            menu.item(run(label, store, |store, cx| store.hide_all_tags(cx)))
+        }
+        MenuAction::ShowAllTags => {
+            menu.item(run(label, store, |store, cx| store.show_all_tags(cx)))
+        }
+        MenuAction::AnnotateTag(tag) => menu.item(open(label, store, move |store, window, cx| {
+            open_annotate_tag_dialog(store, tag.clone(), window, cx)
+        })),
         MenuAction::Copy(text) => menu.item(copy(label, text)),
         MenuAction::CreateTag(target) => menu.item(open(label, store, move |store, window, cx| {
             open_create_tag_dialog(store, target.clone(), window, cx)

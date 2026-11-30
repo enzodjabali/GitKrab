@@ -728,7 +728,7 @@ fn label_menu(
         RefLabelKind::Tag => {
             let tag = references.tags.iter().find(|tag| tag.name == label.name);
             match tag {
-                Some(tag) => tag_menu(menu, store, tag, cx),
+                Some(tag) => tag_menu(menu, store, tag, window, cx),
                 None => menu,
             }
         }

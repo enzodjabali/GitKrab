@@ -395,6 +395,26 @@ pub fn open_create_annotated_tag_dialog(
     );
 }
 
+pub fn open_annotate_tag_dialog(
+    store: Entity<RepositoryStore>,
+    tag: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let prompt = TextPrompt {
+        title: "Annotate the tag",
+        label: "Message",
+        value: String::new(),
+        confirm_label: "Annotate",
+    };
+    open_text_prompt(prompt, window, cx, move |message, _, cx| {
+        let tag = tag.clone();
+        let message = message.to_string();
+        store.update(cx, |store, cx| store.annotate_tag(tag, message, cx));
+        Ok(())
+    });
+}
+
 fn check_new_tag_name(
     store: &Entity<RepositoryStore>,
     name: &str,
