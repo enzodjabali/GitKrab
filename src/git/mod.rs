@@ -32,7 +32,7 @@ pub use error::{GitError, GitResult};
 pub use file_history::FileRevision;
 pub use identity::Identity;
 pub use model::*;
-pub use patch::{Hunk, HunkSide, PatchTarget};
+pub use patch::{Hunk, HunkLine, HunkSide, PatchTarget};
 pub use rebase::{RebaseAction, RebaseStep};
 pub use remote::{PullMode, RemoteState, rejected_as_non_fast_forward};
 pub use repository::Repository;
