@@ -209,18 +209,20 @@ impl Repository {
     }
 
     pub fn snapshot_changes_overwritten_by(&self, commit: &str) -> GitResult<DiscardSnapshot> {
-        let tracked = self.snapshot_into_dropped_stash(&[])?;
-        let untracked = self
-            .untracked_paths_in_the_way_of(commit)
-            .and_then(|paths| self.snapshot_untracked_files(&paths));
-        match untracked {
-            Ok(untracked) => Ok(DiscardSnapshot { tracked, untracked }),
-            Err(error) => {
-                if let Some(tracked) = &tracked {
-                    self.restore_snapshot(tracked)?;
-                }
-                Err(error)
-            }
+        let untracked = self.snapshot_untracked_files_in_the_way_of(commit)?;
+        let stash_before = self.stash_tip();
+        match self.snapshot_into_dropped_stash(&[]) {
+            Ok(tracked) => Ok(DiscardSnapshot { tracked, untracked }),
+            Err(error) if self.stash_tip() == stash_before => Err(error),
+            Err(error) => Err(
+                match self.keep_in_stash_list(&DiscardSnapshot {
+                    tracked: None,
+                    untracked,
+                }) {
+                    Ok(()) => error,
+                    Err(kept) => GitError::Io(format!("{error}\n{kept}")),
+                },
+            ),
         }
     }
 
@@ -356,19 +358,34 @@ impl Repository {
         Ok(())
     }
 
-    fn untracked_paths_in_the_way_of(&self, commit: &str) -> GitResult<Vec<String>> {
-        let index = self.git().args(["ls-files", "-z"]).text()?;
-        let tracked: HashSet<&str> = index.split('\0').collect();
-        let tree = self.git().args(["ls-tree", "-r", "-z", commit]).text()?;
+    fn untracked_paths_in_the_way_of(
+        &self,
+        head: &str,
+        commit: &str,
+        tracked: &HashSet<&str>,
+    ) -> GitResult<Vec<String>> {
+        let changed = self.git().args(["ls-files", "-z", "--modified"]).text()?;
+        let changed: HashSet<&str> = changed.split('\0').collect();
+        let head_listing = self.git().args(["ls-tree", "-r", "-z", head]).text()?;
+        let head_files: HashSet<&str> = blob_paths(&head_listing).collect();
+        let commit_listing = self.git().args(["ls-tree", "-r", "-z", commit]).text()?;
         let mut in_the_way = BTreeSet::new();
-        for entry in tree.split('\0') {
-            let Some((description, path)) = entry.split_once('\t') else {
-                continue;
-            };
-            if description.split(' ').nth(1) != Some("blob") || tracked.contains(path) {
+        for path in head_files
+            .iter()
+            .copied()
+            .chain(blob_paths(&commit_listing))
+        {
+            if tracked.contains(path) && !changed.contains(path) {
                 continue;
             }
-            if let Some(occupied) = self.untracked_entry_at(path, &tracked) {
+            let kept_by_the_tracked_snapshot = head_files.contains(path)
+                && !tracked.contains(path)
+                && std::fs::symlink_metadata(self.root().join(path))
+                    .is_ok_and(|metadata| !metadata.is_dir());
+            if kept_by_the_tracked_snapshot {
+                continue;
+            }
+            if let Some(occupied) = self.untracked_entry_at(path, tracked) {
                 in_the_way.insert(occupied);
             }
         }
@@ -379,9 +396,8 @@ impl Repository {
         if let Some(parent) = self.non_folder_parent_of(path) {
             return (!tracked.contains(parent)).then(|| parent.to_string());
         }
-        std::fs::symlink_metadata(self.root().join(path))
-            .ok()
-            .map(|_| path.to_string())
+        let metadata = std::fs::symlink_metadata(self.root().join(path)).ok()?;
+        (metadata.is_dir() || !tracked.contains(path)).then(|| path.to_string())
     }
 
     fn non_folder_parent_of<'a>(&self, path: &'a str) -> Option<&'a str> {
@@ -425,32 +441,45 @@ impl Repository {
         Ok(Some(tree?.trim().to_string()))
     }
 
-    fn snapshot_untracked_files(&self, paths: &[String]) -> GitResult<Option<String>> {
-        if paths.is_empty() {
+    fn snapshot_untracked_files_in_the_way_of(&self, commit: &str) -> GitResult<Option<String>> {
+        let head = self.head_id().ok_or_else(|| {
+            GitError::Io("The branch has no commit to keep the untracked files on".to_string())
+        })?;
+        let index = self.git().args(["ls-files", "-z"]).text()?;
+        let tracked: HashSet<&str> = index.split('\0').collect();
+        let in_the_way = self.untracked_paths_in_the_way_of(&head, commit, &tracked)?;
+        if in_the_way.is_empty() {
             return Ok(None);
         }
-        let index = self.temporary_index();
-        let tree = self.write_untracked_tree(&index.to_string_lossy(), paths);
-        let _ = std::fs::remove_file(&index);
-        match tree? {
-            Some(tree) => self.untracked_stash(&tree).map(Some),
+        let snapshot_index = self.temporary_index();
+        let trees = self.write_untracked_trees(
+            &snapshot_index.to_string_lossy(),
+            &head,
+            &in_the_way,
+            &tracked,
+        );
+        let _ = std::fs::remove_file(&snapshot_index);
+        match trees? {
+            Some((untracked_tree, work_tree)) => self
+                .untracked_stash(&head, &untracked_tree, &work_tree)
+                .map(Some),
             None => Ok(None),
         }
     }
 
-    fn write_untracked_tree(
+    fn write_untracked_trees(
         &self,
         index_file: &str,
+        head: &str,
         paths: &[String],
-    ) -> GitResult<Option<String>> {
+        tracked: &HashSet<&str>,
+    ) -> GitResult<Option<(String, String)>> {
         let in_snapshot = || self.git().env(INDEX_FILE_VARIABLE, index_file);
         let pathspecs: Vec<String> = paths.iter().map(|path| literal_pathspec(path)).collect();
         in_snapshot()
             .args(["add", "--force"])
             .pathspecs_from_input(&pathspecs)
             .run()?;
-        let index = self.git().args(["ls-files", "-z"]).text()?;
-        let tracked: HashSet<&str> = index.split('\0').collect();
         let added = in_snapshot().args(["ls-files", "-z"]).text()?;
         let (already_tracked, untracked): (Vec<&str>, Vec<&str>) = added
             .split('\0')
@@ -465,18 +494,34 @@ impl Repository {
                 .input(already_tracked.join("\0"))
                 .run()?;
         }
-        let tree = in_snapshot().arg("write-tree").text()?;
-        Ok(Some(tree.trim().to_string()))
+        let untracked_tree = in_snapshot().arg("write-tree").text()?.trim().to_string();
+        let replaced_by_folders: BTreeSet<&str> = untracked
+            .iter()
+            .flat_map(|path| path.match_indices('/').map(|(end, _)| &path[..end]))
+            .filter(|folder| tracked.contains(folder))
+            .collect();
+        if replaced_by_folders.is_empty() {
+            return Ok(Some((untracked_tree, format!("{head}^{{tree}}"))));
+        }
+        in_snapshot().args(["read-tree", head]).run()?;
+        in_snapshot()
+            .args(["update-index", "--force-remove", "-z", "--stdin"])
+            .input(Vec::from_iter(replaced_by_folders).join("\0"))
+            .run()?;
+        let work_tree = in_snapshot().arg("write-tree").text()?.trim().to_string();
+        Ok(Some((untracked_tree, work_tree)))
     }
 
-    fn untracked_stash(&self, untracked_tree: &str) -> GitResult<String> {
-        let head = self.head_id().ok_or_else(|| {
-            GitError::Io("The branch has no commit to keep the untracked files on".to_string())
-        })?;
+    fn untracked_stash(
+        &self,
+        head: &str,
+        untracked_tree: &str,
+        work_tree: &str,
+    ) -> GitResult<String> {
         let head_tree = format!("{head}^{{tree}}");
-        let index = self.snapshot_commit(&head_tree, &[&head])?;
+        let index = self.snapshot_commit(&head_tree, &[head])?;
         let untracked = self.snapshot_commit(untracked_tree, &[])?;
-        self.snapshot_commit(&head_tree, &[&head, &index, &untracked])
+        self.snapshot_commit(work_tree, &[head, &index, &untracked])
     }
 
     fn snapshot_commit(&self, tree: &str, parents: &[&str]) -> GitResult<String> {
@@ -522,6 +567,13 @@ impl Repository {
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty())
     }
+}
+
+fn blob_paths(listing: &str) -> impl Iterator<Item = &str> {
+    listing.split('\0').filter_map(|entry| {
+        let (description, path) = entry.split_once('\t')?;
+        (description.split(' ').nth(1) == Some("blob")).then_some(path)
+    })
 }
 
 fn is_within(path: &str, chosen: &[String]) -> bool {
