@@ -183,6 +183,9 @@ impl UndoableAction {
                 })
             }
             UndoableAction::DeleteTag { name, object } => {
+                if repository.tag_object(&name).ok().as_deref() != Some(object.as_str()) {
+                    return Err(repository_changed());
+                }
                 repository.delete_tag(&name)?;
                 Ok(UndoableAction::DeleteTag { name, object })
             }
@@ -504,6 +507,40 @@ mod tests {
         let replacement = test.repository.tag_object("1.0.0").unwrap();
         assert!(action.undo(&test.repository).is_err());
         assert_eq!(test.repository.tag_object("1.0.0").unwrap(), replacement);
+    }
+
+    #[test]
+    fn refuses_to_redo_a_tag_deletion_once_the_tag_moved() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_tag("1.0.0", "HEAD", "First release")
+            .unwrap();
+        let object = test.repository.tag_object("1.0.0").unwrap();
+        test.repository.delete_tag("1.0.0").unwrap();
+        let action = UndoableAction::DeleteTag {
+            name: "1.0.0".to_string(),
+            object,
+        };
+        let action = action.undo(&test.repository).unwrap();
+        test.commit_file("b.txt", "b\n", "Second");
+        test.git(&[
+            "tag",
+            "--force",
+            "--annotate",
+            "--message",
+            "New release",
+            "1.0.0",
+            "HEAD",
+        ]);
+        let moved = test.repository.tag_object("1.0.0").unwrap();
+
+        assert!(action.clone().redo(&test.repository).is_err());
+        assert_eq!(test.repository.tag_object("1.0.0").unwrap(), moved);
+
+        test.repository.delete_tag("1.0.0").unwrap();
+        assert!(action.redo(&test.repository).is_err());
+        assert!(test.repository.tag_object("1.0.0").is_err());
     }
 
     #[test]
