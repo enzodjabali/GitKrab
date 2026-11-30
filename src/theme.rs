@@ -158,7 +158,9 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
 mod tests {
     use std::collections::BTreeSet;
 
+    use gpui_kit::component::highlighter::{HighlightThemeStyle, SyntaxColors};
     use gpui_kit::component::{ThemeConfig, ThemeConfigColors, ThemeSet};
+    use serde::Serialize;
     use serde_json::Value;
 
     use super::THEME_FILE;
@@ -170,14 +172,20 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn keys_read_into<T: Default + Serialize>() -> BTreeSet<String> {
+        keys_of(&serde_json::to_value(T::default()).unwrap())
+    }
+
     fn unknown_keys(value: &Value, known: &BTreeSet<String>) -> Vec<String> {
         keys_of(value).difference(known).cloned().collect()
     }
 
     #[test]
     fn the_bundled_themes_only_hold_settings_the_toolkit_reads() {
-        let known = keys_of(&serde_json::to_value(ThemeConfig::default()).unwrap());
-        let known_colors = keys_of(&serde_json::to_value(ThemeConfigColors::default()).unwrap());
+        let known = keys_read_into::<ThemeConfig>();
+        let known_colors = keys_read_into::<ThemeConfigColors>();
+        let known_highlight = keys_read_into::<HighlightThemeStyle>();
+        let known_syntax = keys_read_into::<SyntaxColors>();
         let file: Value = serde_json::from_str(THEME_FILE).unwrap();
         let themes = file["themes"].as_array().unwrap();
 
@@ -186,6 +194,14 @@ mod tests {
             assert_eq!(unknown_keys(theme, &known), Vec::<String>::new());
             assert_eq!(
                 unknown_keys(&theme["colors"], &known_colors),
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                unknown_keys(&theme["highlight"], &known_highlight),
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                unknown_keys(&theme["highlight"]["syntax"], &known_syntax),
                 Vec::<String>::new()
             );
         }

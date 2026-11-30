@@ -72,20 +72,6 @@
         "window.border": "#131418"
       },
       "highlight": {
-        "editor.foreground": "#d5d6d9",
-        "editor.background": "#1c1e23",
-        "editor.active_line.background": "#272a31",
-        "editor.line_number": "#6b6f78",
-        "editor.active_line_number": "#d5d6d9",
-        "editor.invisible": "#73737366",
-        "conflict": "#e8c94a",
-        "created": "#58b96a",
-        "deleted": "#e5675c",
-        "hidden": "#8c8f96",
-        "hint": "#93a9ec",
-        "modified": "#de9b43",
-        "predictive": "#6b6f78",
-        "warning": "#e8c94a",
         "syntax": {
           "attribute": {
             "color": "#e0af68"
@@ -96,7 +82,7 @@
           "comment": {
             "color": "#7c828d"
           },
-          "comment.doc": {
+          "comment_doc": {
             "color": "#7c828d"
           },
           "constant": {
@@ -244,20 +230,6 @@
         "window.border": "#b9bec8"
       },
       "highlight": {
-        "editor.foreground": "#2b2f36",
-        "editor.background": "#ffffff",
-        "editor.active_line.background": "#f6f7f9",
-        "editor.line_number": "#8b919c",
-        "editor.active_line_number": "#14171c",
-        "editor.invisible": "#73737366",
-        "conflict": "#9a7b00",
-        "created": "#2f8545",
-        "deleted": "#c93c32",
-        "hidden": "#6b717c",
-        "hint": "#4a63b8",
-        "modified": "#b5741d",
-        "predictive": "#a4abb6",
-        "warning": "#9a7b00",
         "syntax": {
           "attribute": {
             "color": "#953800"
@@ -268,7 +240,7 @@
           "comment": {
             "color": "#6b7280"
           },
-          "comment.doc": {
+          "comment_doc": {
             "color": "#6b7280"
           },
           "constant": {
