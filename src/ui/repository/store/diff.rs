@@ -1,6 +1,6 @@
 use gpui_kit::{AppContext, Context};
 
-use crate::git::{ConflictSide, FileChange, GitResult, Hunk};
+use crate::git::{ConflictSide, FileChange, GitResult, Hunk, WorkingFileStamp};
 
 use super::{RepositoryStore, StoreEvent};
 
@@ -21,6 +21,16 @@ pub struct OpenedDiff {
     pub hunks: Vec<Hunk>,
     pub not_text: bool,
     pub deleting_side: Option<ConflictSide>,
+    pub(super) working_file: Option<WorkingFileStamp>,
+}
+
+#[derive(Default)]
+struct LoadedPatch {
+    patch: String,
+    hunks: Vec<Hunk>,
+    not_text: bool,
+    deleting_side: Option<ConflictSide>,
+    working_file: Option<WorkingFileStamp>,
 }
 
 impl RepositoryStore {
@@ -40,6 +50,7 @@ impl RepositoryStore {
             hunks: Vec::new(),
             not_text: false,
             deleting_side: None,
+            working_file: None,
         });
         self.reset_file_view();
         self.diff_revision += 1;
@@ -120,7 +131,7 @@ impl RepositoryStore {
             _ => None,
         };
         cx.spawn(async move |store, cx| {
-            let loaded: GitResult<(String, Vec<Hunk>, bool, Option<ConflictSide>)> = cx
+            let loaded: GitResult<LoadedPatch> = cx
                 .background_spawn(async move {
                     match (&source, &commit) {
                         (DiffSource::Commit(_), Some(commit)) => match &stash {
@@ -131,25 +142,35 @@ impl RepositoryStore {
                                 repository.commit_file_patch(commit, &change, DIFF_CONTEXT_LINES)
                             }
                         }
-                        .map(|patch| (patch, Vec::new(), false, None)),
+                        .map(|patch| LoadedPatch {
+                            patch,
+                            ..LoadedPatch::default()
+                        }),
                         (DiffSource::Conflict, _) => {
                             let deleting_side = repository.deleting_side(&change.path)?;
-                            repository
-                                .working_file(&change.path)
-                                .map(|content| match content {
-                                    Some(content) => (content, Vec::new(), false, deleting_side),
-                                    None => (String::new(), Vec::new(), true, deleting_side),
-                                })
+                            let content = repository.working_file(&change.path)?;
+                            Ok(LoadedPatch {
+                                not_text: content.is_none(),
+                                patch: content.unwrap_or_default(),
+                                deleting_side,
+                                ..LoadedPatch::default()
+                            })
                         }
                         _ => {
                             let staged = source == DiffSource::Staged;
+                            let working_file = repository.working_file_stamp(&change.path);
                             let patch = repository.working_file_patch(
                                 &change,
                                 staged,
                                 DIFF_CONTEXT_LINES,
                             )?;
                             let hunks = repository.working_hunks(&change, staged)?;
-                            Ok((patch, hunks, false, None))
+                            Ok(LoadedPatch {
+                                patch,
+                                hunks,
+                                working_file,
+                                ..LoadedPatch::default()
+                            })
                         }
                     }
                 })
@@ -161,17 +182,19 @@ impl RepositoryStore {
                     }
                     let mut blame_outdated = false;
                     match (loaded, &mut store.opened_diff) {
-                        (Ok((patch, hunks, not_text, deleting_side)), Some(opened)) => {
-                            let changed = opened.patch.as_ref() != Some(&patch)
-                                || opened.hunks != hunks
-                                || opened.not_text != not_text
-                                || opened.deleting_side != deleting_side;
+                        (Ok(loaded), Some(opened)) => {
+                            let changed = opened.patch.as_ref() != Some(&loaded.patch)
+                                || opened.hunks != loaded.hunks
+                                || opened.not_text != loaded.not_text
+                                || opened.deleting_side != loaded.deleting_side;
+                            blame_outdated = opened.patch.is_some()
+                                && (changed || opened.working_file != loaded.working_file);
+                            opened.working_file = loaded.working_file;
                             if changed {
-                                blame_outdated = opened.patch.is_some();
-                                opened.patch = Some(patch);
-                                opened.hunks = hunks;
-                                opened.not_text = not_text;
-                                opened.deleting_side = deleting_side;
+                                opened.patch = Some(loaded.patch);
+                                opened.hunks = loaded.hunks;
+                                opened.not_text = loaded.not_text;
+                                opened.deleting_side = loaded.deleting_side;
                                 store.diff_revision += 1;
                             }
                         }
