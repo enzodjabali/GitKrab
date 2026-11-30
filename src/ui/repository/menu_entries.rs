@@ -242,7 +242,7 @@ fn integration(snapshot: &Snapshot, name: &str, reference: &str, commit: &str) -
     };
     let current = current_name(snapshot);
     let mut section = Vec::new();
-    if can_fast_forward_to(snapshot, commit) {
+    if can_fast_forward_to(snapshot, reference, commit) {
         section.push(entry(
             format!("Fast-forward {current} to {name}"),
             MenuAction::FastForward(reference.to_string()),
@@ -261,9 +261,16 @@ fn integration(snapshot: &Snapshot, name: &str, reference: &str, commit: &str) -
     section
 }
 
-fn can_fast_forward_to(snapshot: &Snapshot, commit: &str) -> bool {
+fn can_fast_forward_to(snapshot: &Snapshot, reference: &str, commit: &str) -> bool {
     match snapshot.head_id.as_deref() {
-        Some(head_id) => head_id != commit && snapshot.is_ancestor(head_id, commit),
+        Some(head_id) => {
+            head_id != commit
+                && (snapshot
+                    .references_containing_head
+                    .as_ref()
+                    .is_some_and(|references| references.contains(reference))
+                    || snapshot.is_ancestor(head_id, commit))
+        }
         None => matches!(snapshot.head, Some(Head::Unborn(_))),
     }
 }
@@ -497,6 +504,30 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_ahead_of_a_current_commit_that_is_not_loaded_can_be_fast_forwarded_to() {
+        let test = TestRepository::new();
+        let old = test.commit_file("a.txt", "0\n", "Commit 0");
+        test.git(&["branch", "old"]);
+        for index in 1..=5 {
+            test.commit_file("a.txt", &format!("{index}\n"), &format!("Commit {index}"));
+        }
+        test.git(&["switch", "--quiet", "old"]);
+        let snapshot = Snapshot::load(&test.repository, 3, RefFilter::default()).unwrap();
+
+        let sections = branch_sections(&snapshot, &branch(&snapshot, "main"));
+
+        assert_eq!(snapshot.row_index(&old), None);
+        assert_eq!(
+            labels(&sections)[0],
+            vec![
+                "Fast-forward old to main",
+                "Merge main into old",
+                "Rebase old onto main",
+            ]
+        );
+    }
+
+    #[test]
     fn the_current_branch_pulls_only_while_its_upstream_exists() {
         let test = TestRepository::with_remote();
         test.commit_file("a.txt", "a\n", "First");
@@ -657,6 +688,31 @@ mod tests {
         assert_eq!(
             sections[1][0].action,
             MenuAction::FastForward("refs/tags/1.7.0".to_string())
+        );
+    }
+
+    #[test]
+    fn a_hidden_tag_ahead_of_the_current_branch_can_still_be_fast_forwarded_to() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--detach"]);
+        let release = test.commit_file("a.txt", "b\n", "Release");
+        test.repository.create_tag("2.0.0", "HEAD", "").unwrap();
+        test.git(&["switch", "--quiet", "main"]);
+        let mut filter = RefFilter::default();
+        filter.hide_all(&["refs/tags/2.0.0".to_string()]);
+        let snapshot = Snapshot::load(&test.repository, 100, filter).unwrap();
+
+        let sections = tag_sections(&snapshot, &tag(&snapshot, "2.0.0"));
+
+        assert_eq!(snapshot.row_index(&release), None);
+        assert_eq!(
+            labels(&sections)[0],
+            vec![
+                "Fast-forward main to 2.0.0",
+                "Merge 2.0.0 into main",
+                "Rebase main onto 2.0.0",
+            ]
         );
     }
 

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::error::GitResult;
 use super::model::{Branch, References, Remote, RemoteBranch, Stash, Tag};
 use super::repository::Repository;
@@ -18,6 +20,15 @@ impl Repository {
             .args([LOCAL_PREFIX, REMOTE_PREFIX, TAG_PREFIX])
             .text()?;
         Ok(parse_references(&output, &remote_names))
+    }
+
+    pub fn references_containing(&self, commit: &str) -> GitResult<HashSet<String>> {
+        let output = self
+            .git()
+            .args(["for-each-ref", "--format=%(refname)", "--contains", commit])
+            .args([LOCAL_PREFIX, REMOTE_PREFIX, TAG_PREFIX])
+            .text()?;
+        Ok(output.lines().map(str::to_string).collect())
     }
 
     pub fn remotes(&self) -> GitResult<Vec<Remote>> {
@@ -154,6 +165,7 @@ pub fn parse_stashes(output: &str) -> Vec<Stash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::test_support::TestRepository;
 
     fn line(fields: [&str; 7]) -> String {
         fields.join("\u{1f}")
@@ -274,5 +286,32 @@ mod tests {
         assert_eq!(stashes[0].parents, vec!["base", "idx"]);
         assert_eq!(stashes[1].index, 1);
         assert_eq!(stashes[1].message, "On main: custom");
+    }
+
+    #[test]
+    fn lists_the_branches_and_tags_that_contain_a_commit() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["branch", "old"]);
+        test.git(&["update-ref", "refs/remotes/origin/main", &first]);
+        let second = test.commit_file("a.txt", "b\n", "Second");
+        test.repository
+            .create_tag("1.0.0", "HEAD", "Release 1.0.0")
+            .unwrap();
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+
+        assert_eq!(
+            test.repository.references_containing(&second).unwrap(),
+            names(&["refs/heads/main", "refs/tags/1.0.0"])
+        );
+        assert_eq!(
+            test.repository.references_containing(&first).unwrap(),
+            names(&[
+                "refs/heads/main",
+                "refs/heads/old",
+                "refs/remotes/origin/main",
+                "refs/tags/1.0.0",
+            ])
+        );
     }
 }

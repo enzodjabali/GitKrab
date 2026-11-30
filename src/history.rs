@@ -159,6 +159,7 @@ impl HistoryRow {
 pub struct Snapshot {
     pub head: Option<Head>,
     pub head_id: Option<String>,
+    pub references_containing_head: Option<HashSet<String>>,
     pub references: References,
     pub remotes: Vec<Remote>,
     pub stashes: Vec<Stash>,
@@ -226,10 +227,13 @@ impl Snapshot {
             .map(|row| row.widest_lane() + 1)
             .max()
             .unwrap_or(0);
+        let references_containing_head =
+            references_containing_head(repository, &rows, head_id.as_deref(), &filter, unchanged)?;
 
         Ok(Self {
             head: Some(report.head),
             head_id,
+            references_containing_head,
             references,
             remotes,
             stashes,
@@ -330,6 +334,22 @@ fn revisions(references: &References, stashes: &[Stash], has_head: bool) -> Vec<
     revisions.extend(references.tags.iter().map(Tag::reference));
     revisions.extend(stashes.iter().map(|stash| stash.id.clone()));
     revisions
+}
+
+fn references_containing_head(
+    repository: &Repository,
+    rows: &[HistoryRow],
+    head_id: Option<&str>,
+    filter: &RefFilter,
+    unchanged: Option<&Snapshot>,
+) -> GitResult<Option<HashSet<String>>> {
+    let Some(head) = head_id.filter(|head| filter.is_active() || !has_row(rows, head)) else {
+        return Ok(None);
+    };
+    match unchanged.and_then(|snapshot| snapshot.references_containing_head.clone()) {
+        Some(references) => Ok(Some(references)),
+        None => repository.references_containing(head).map(Some),
+    }
 }
 
 pub fn build_rows(
@@ -758,6 +778,7 @@ mod tests {
         let merge = snapshot.rows[1].commit().unwrap();
         assert_eq!(merge.summary, "Merge feature");
         assert_eq!(snapshot.head_id.as_deref(), Some(merge.id.as_str()));
+        assert_eq!(snapshot.references_containing_head, None);
         assert_eq!(label_names(&snapshot.rows[1]), vec!["main"]);
         assert_eq!(snapshot.row_index(&merge.id), Some(1));
         let first = snapshot.rows.last().unwrap();
@@ -879,6 +900,34 @@ mod tests {
         assert_eq!(reload(&snapshot).head_line_tip.as_deref(), Some("known"));
         test.git(&["branch", "other"]);
         assert_eq!(reload(&snapshot).head_line_tip, Some(second));
+    }
+
+    #[test]
+    fn reuses_the_references_containing_the_checked_out_commit_until_a_reference_moves() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let mut filter = RefFilter::default();
+        filter.hide_all(&["refs/heads/hidden".to_string()]);
+        let reload = |snapshot: &Snapshot| {
+            snapshot
+                .reload(&test.repository, 100, filter.clone())
+                .unwrap()
+                .references_containing_head
+        };
+        let names = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
+        let mut snapshot = Snapshot::load(&test.repository, 100, filter.clone()).unwrap();
+        assert_eq!(
+            snapshot.references_containing_head,
+            names(&["refs/heads/main"])
+        );
+        snapshot.references_containing_head = names(&[]);
+
+        assert_eq!(reload(&snapshot), names(&[]));
+        test.git(&["branch", "hidden"]);
+        assert_eq!(
+            reload(&snapshot),
+            names(&["refs/heads/hidden", "refs/heads/main"])
+        );
     }
 
     #[test]
