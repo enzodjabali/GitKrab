@@ -35,7 +35,20 @@ pub struct FileInspection {
     view: FileView,
     history: Option<Loadable<Vec<FileRevision>>>,
     blame: Option<Loadable<Blame>>,
-    generation: usize,
+    history_generation: usize,
+    blame_generation: usize,
+}
+
+impl FileInspection {
+    fn forget_history(&mut self) {
+        self.history = None;
+        self.history_generation += 1;
+    }
+
+    fn forget_blame(&mut self) {
+        self.blame = None;
+        self.blame_generation += 1;
+    }
 }
 
 impl RepositoryStore {
@@ -72,8 +85,7 @@ impl RepositoryStore {
             not_text: false,
             deleting_side: None,
         });
-        self.inspection.blame = None;
-        self.inspection.generation += 1;
+        self.inspection.forget_blame();
         self.diff_revision += 1;
         self.load_patch(cx);
         cx.emit(StoreEvent::DiffOpened);
@@ -81,16 +93,24 @@ impl RepositoryStore {
     }
 
     pub(super) fn reset_file_view(&mut self) {
-        self.inspection = FileInspection {
-            generation: self.inspection.generation + 1,
-            ..FileInspection::default()
-        };
+        self.inspection.view = FileView::default();
+        self.inspection.forget_history();
+        self.inspection.forget_blame();
     }
 
     pub(super) fn reload_file_view(&mut self, cx: &mut Context<Self>) {
-        self.inspection.history = None;
-        self.inspection.blame = None;
-        self.inspection.generation += 1;
+        self.inspection.forget_history();
+        self.inspection.forget_blame();
+        self.load_file_view(cx);
+    }
+
+    pub(super) fn reload_file_history(&mut self, cx: &mut Context<Self>) {
+        self.inspection.forget_history();
+        self.load_file_view(cx);
+    }
+
+    pub(super) fn reload_blame(&mut self, cx: &mut Context<Self>) {
+        self.inspection.forget_blame();
         self.load_file_view(cx);
     }
 
@@ -132,7 +152,7 @@ impl RepositoryStore {
         self.inspection.history = Some(Loadable::Loading);
         let path = opened.change.path.clone();
         let repository = self.repository.clone();
-        let generation = self.inspection.generation;
+        let generation = self.inspection.history_generation;
         cx.spawn(async move |store, cx| {
             let loaded = cx
                 .background_spawn(async move {
@@ -141,7 +161,7 @@ impl RepositoryStore {
                 .await;
             store
                 .update(cx, |store, cx| {
-                    if store.inspection.generation == generation {
+                    if store.inspection.history_generation == generation {
                         store.inspection.history = Some(Loadable::from_result(loaded));
                         cx.notify();
                     }
@@ -168,14 +188,14 @@ impl RepositoryStore {
         self.inspection.blame = Some(Loadable::Loading);
         let path = opened.change.path.clone();
         let repository = self.repository.clone();
-        let generation = self.inspection.generation;
+        let generation = self.inspection.blame_generation;
         cx.spawn(async move |store, cx| {
             let loaded = cx
                 .background_spawn(async move { repository.blame(revision.as_deref(), &path) })
                 .await;
             store
                 .update(cx, |store, cx| {
-                    if store.inspection.generation == generation {
+                    if store.inspection.blame_generation == generation {
                         store.inspection.blame = Some(Loadable::from_result(loaded));
                         cx.notify();
                     }

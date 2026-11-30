@@ -56,11 +56,14 @@ impl RepositoryStore {
         }
     }
 
-    pub(super) fn follow_opened_file(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn follow_opened_file(&mut self, head_moved: bool, cx: &mut Context<Self>) {
         let Some(opened) = &self.opened_diff else {
             return;
         };
         if matches!(opened.source, DiffSource::Commit(_)) {
+            if head_moved {
+                self.reload_file_history(cx);
+            }
             return;
         }
         let status = &self.snapshot.status;
@@ -82,6 +85,9 @@ impl RepositoryStore {
                 if opened.change == change && opened.source == source =>
             {
                 self.load_patch(cx);
+                if head_moved {
+                    self.reload_file_view(cx);
+                }
             }
             (Some((change, source)), Some(opened)) => {
                 opened.change = change;
@@ -153,6 +159,7 @@ impl RepositoryStore {
                     if store.diff_revision != revision {
                         return;
                     }
+                    let mut blame_outdated = false;
                     match (loaded, &mut store.opened_diff) {
                         (Ok((patch, hunks, not_text, deleting_side)), Some(opened)) => {
                             let changed = opened.patch.as_ref() != Some(&patch)
@@ -160,6 +167,7 @@ impl RepositoryStore {
                                 || opened.not_text != not_text
                                 || opened.deleting_side != deleting_side;
                             if changed {
+                                blame_outdated = opened.patch.is_some();
                                 opened.patch = Some(patch);
                                 opened.hunks = hunks;
                                 opened.not_text = not_text;
@@ -173,6 +181,9 @@ impl RepositoryStore {
                             cx.emit(StoreEvent::Failed(error.to_string().into()));
                         }
                         _ => {}
+                    }
+                    if blame_outdated {
+                        store.reload_blame(cx);
                     }
                     cx.notify();
                 })
