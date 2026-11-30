@@ -1,6 +1,8 @@
 # Packages
 
-Pushing a version tag builds these files and attaches them to the release of the tag:
+Pushing a version tag builds the Debian and Ubuntu packages and attaches them to the release of the
+tag. The Windows installer and the macOS disk image are built only once the repository variables
+`WINDOWS_RUNNER` and `MACOS_RUNNER` hold the label of a Windows and of a macOS runner:
 
 | File | System |
 | --- | --- |
@@ -8,11 +10,9 @@ Pushing a version tag builds these files and attaches them to the release of the
 | `Gitrsui-<version>-x64-setup.exe` | Windows 10 and 11, x64 |
 | `Gitrsui-<version>.dmg` | macOS 11 and later, Apple silicon and Intel |
 
-The Linux packages are built in a Debian 12 container on `ubuntu-latest`. The Windows and macOS
-jobs run only when the repository variables `WINDOWS_RUNNER` and `MACOS_RUNNER` hold the label of
-a runner on that system. A Windows runner needs Git, Node.js, Rust for MSVC, the Windows SDK and
-Inno Setup 6.3 or later. A macOS runner needs Git, Node.js, Rust with rustup, Python 3 and the
-Xcode command line tools.
+The Linux packages are built in a Debian 12 container on `ubuntu-latest`. A Windows runner needs
+Git, Node.js, Rust for MSVC, the Windows SDK and Inno Setup 6.3 or later. A macOS runner needs Git,
+Node.js, Rust with rustup, Python 3 and the Xcode command line tools.
 
 Gitrsui needs Git on every system.
 
