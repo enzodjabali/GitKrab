@@ -642,8 +642,8 @@ fn file_menu(
             )
             .when(change.kind == ChangeKind::Untracked, |menu| {
                 menu.item(PopupMenuItem::new("Ignore").on_click(move |_, _, cx| {
-                    let pattern = format!("/{ignored}");
-                    ignore_store.update(cx, |store, cx| store.ignore(pattern, cx));
+                    let path = ignored.clone();
+                    ignore_store.update(cx, |store, cx| store.ignore(path, cx));
                 }))
             })
         }
