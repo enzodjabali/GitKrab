@@ -85,7 +85,7 @@ impl Repository {
         }
     }
 
-    pub fn checkout_remote_branch(&self, branch: &RemoteBranch) -> GitResult<()> {
+    pub fn checkout_remote_branch(&self, branch: &RemoteBranch) -> GitResult<bool> {
         let local_exists = self
             .git()
             .args(["show-ref", "--verify", "--quiet"])
@@ -93,13 +93,18 @@ impl Repository {
             .run()
             .is_ok();
         if local_exists {
-            return self.checkout(&branch.name);
+            if self.current_branch().as_deref() == Some(branch.name.as_str()) {
+                return Ok(false);
+            }
+            self.checkout(&branch.name)?;
+            return Ok(true);
         }
         self.ensure_no_pending_operation()?;
         self.git()
             .args(["checkout", "--quiet", "-b", &branch.name, "--track"])
             .arg(branch.full_name())
-            .run()
+            .run()?;
+        Ok(true)
     }
 
     pub fn create_branch(&self, name: &str, start_point: &str, checkout: bool) -> GitResult<()> {
@@ -289,6 +294,51 @@ mod tests {
 
         test.repository.checkout_detached(&first).unwrap();
         assert_eq!(head(&test), Head::Detached(first));
+    }
+
+    #[test]
+    fn checks_out_a_remote_branch_unless_its_local_branch_is_already_checked_out() {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        test.repository.create_branch("dev", "HEAD", true).unwrap();
+        let tip = test.commit_file("b.txt", "b\n", "Dev work");
+        test.repository
+            .push_branch("origin", "dev", "dev", true, false)
+            .unwrap();
+        let origin_dev = RemoteBranch {
+            remote: "origin".to_string(),
+            name: "dev".to_string(),
+            target: tip,
+        };
+        let dev_upstream = |test: &TestRepository| {
+            test.git(&[
+                "for-each-ref",
+                "--format=%(upstream:short)",
+                "refs/heads/dev",
+            ])
+            .trim()
+            .to_string()
+        };
+
+        assert!(!test.repository.checkout_remote_branch(&origin_dev).unwrap());
+        assert_eq!(head(&test), Head::Branch("dev".to_string()));
+
+        test.git(&["tag", "dev", "main"]);
+        assert!(!test.repository.checkout_remote_branch(&origin_dev).unwrap());
+        assert_eq!(head(&test), Head::Branch("dev".to_string()));
+
+        test.repository.checkout("main").unwrap();
+        assert!(test.repository.checkout_remote_branch(&origin_dev).unwrap());
+        assert_eq!(head(&test), Head::Branch("dev".to_string()));
+
+        test.repository.checkout("main").unwrap();
+        test.repository.delete_branch("dev", true).unwrap();
+        assert!(test.repository.checkout_remote_branch(&origin_dev).unwrap());
+        assert_eq!(head(&test), Head::Branch("dev".to_string()));
+        assert_eq!(dev_upstream(&test), "origin/dev");
     }
 
     #[test]

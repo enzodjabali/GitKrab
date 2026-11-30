@@ -67,12 +67,14 @@ impl RepositoryStore {
         let Some(from) = self.checkout_target() else {
             return;
         };
-        self.enqueue_recorded("Checking out", cx, move |repository| {
-            repository.checkout_remote_branch(&branch)?;
-            Ok(UndoableAction::Checkout {
+        self.enqueue_effect("Checking out", cx, move |repository| {
+            if !repository.checkout_remote_branch(&branch)? {
+                return Ok(Effect::Nothing);
+            }
+            Ok(Effect::Recorded(UndoableAction::Checkout {
                 from,
                 to: CheckoutTarget::Branch(branch.name),
-            })
+            }))
         });
     }
 
