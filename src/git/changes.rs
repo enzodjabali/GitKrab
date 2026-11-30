@@ -609,7 +609,10 @@ fn is_within(path: &str, chosen: &[String]) -> bool {
 }
 
 fn is_intent_to_add(change: &FileChange) -> bool {
-    change.kind == ChangeKind::Added
+    matches!(
+        change.kind,
+        ChangeKind::Added | ChangeKind::Renamed | ChangeKind::Copied
+    )
 }
 
 fn is_new_file(change: &FileChange) -> bool {
@@ -1006,6 +1009,29 @@ mod tests {
             .restore_discarded(&snapshot, &chosen)
             .unwrap();
         assert_eq!(test.read("drafts/today/plan.txt"), "plan\n");
+        assert_eq!(status(&test).unstaged, chosen);
+    }
+
+    #[test]
+    fn discards_a_file_marked_as_intent_to_add_that_git_pairs_with_a_deleted_file() {
+        let test = TestRepository::new();
+        test.commit_file("old.txt", "one\ntwo\nthree\n", "First");
+        std::fs::remove_file(test.repository.root().join("old.txt")).unwrap();
+        test.write("new.txt", "one\ntwo\nthree\nfour\n");
+        test.git(&["add", "--intent-to-add", "--", "new.txt"]);
+        let chosen = status(&test).unstaged;
+        assert_eq!(paths(&chosen), vec!["new.txt"]);
+        assert_eq!(chosen[0].kind, ChangeKind::Renamed);
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+
+        assert!(!test.repository.root().join("new.txt").exists());
+        assert_eq!(paths(&status(&test).unstaged), vec!["old.txt"]);
+        assert!(status(&test).staged.is_empty());
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("new.txt"), "one\ntwo\nthree\nfour\n");
         assert_eq!(status(&test).unstaged, chosen);
     }
 
