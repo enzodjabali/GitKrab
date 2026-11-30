@@ -253,6 +253,25 @@ impl DiffPanel {
 
     fn render_side_choice(&self, path: &str, cx: &Context<Self>) -> AnyElement {
         let palette = Palette::of(cx);
+        let deleting_side = self
+            .store
+            .read(cx)
+            .opened_diff()
+            .and_then(|opened| opened.deleting_side);
+        let parsed = self
+            .state
+            .read(cx)
+            .files()
+            .iter()
+            .any(|file| file.path().as_ref() == path);
+        let message = match deleting_side {
+            Some(ConflictSide::Current) => "The current version deletes this file",
+            Some(ConflictSide::Incoming) => "The incoming version deletes this file",
+            None if parsed => "No conflict markers are left in this file",
+            None => "Choose the version to keep",
+        };
+        let can_mark_resolved = parsed && deleting_side.is_none();
+        let resolved_path = path.to_string();
         let keep = |id: &'static str, label: &'static str, side: ConflictSide| {
             let store = self.store.clone();
             let path = path.to_string();
@@ -278,37 +297,44 @@ impl DiffPanel {
                     .small()
                     .text_color(palette.conflicted),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .text_color(palette.text)
-                    .child("Choose the version to keep"),
-            )
+            .child(div().flex_1().text_color(palette.text).child(message))
             .child(keep("keep-current", "Keep current", ConflictSide::Current))
             .child(keep(
                 "keep-incoming",
                 "Keep incoming",
                 ConflictSide::Incoming,
             ))
+            .when(can_mark_resolved, |bar| {
+                bar.child(
+                    Button::new("mark-resolved")
+                        .small()
+                        .primary()
+                        .label("Mark as resolved")
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            let paths = vec![resolved_path.clone()];
+                            panel.store.update(cx, |store, cx| store.stage(paths, cx));
+                        })),
+                )
+            })
             .into_any_element()
     }
 
     fn render_conflict_bar(&self, path: &str, cx: &Context<Self>) -> AnyElement {
-        if self
+        let whole_file = self
             .store
             .read(cx)
             .opened_diff()
-            .is_some_and(|opened| opened.not_text)
-        {
-            return self.render_side_choice(path, cx);
-        }
-        let palette = Palette::of(cx);
+            .is_some_and(|opened| opened.not_text || opened.deleting_side.is_some());
         let state = self.state.read(cx);
         let total = state
             .files()
             .iter()
             .find(|file| file.path().as_ref() == path)
             .map_or(0, |file| file.conflicts().len());
+        if whole_file || total == 0 {
+            return self.render_side_choice(path, cx);
+        }
+        let palette = Palette::of(cx);
         let unresolved = (0..total)
             .filter(|index| state.conflict_resolution(path, *index).is_none())
             .count();

@@ -70,6 +70,7 @@ impl RepositoryStore {
             patch: None,
             hunks: Vec::new(),
             not_text: false,
+            deleting_side: None,
         });
         self.inspection.blame = None;
         self.inspection.generation += 1;
