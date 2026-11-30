@@ -10,6 +10,7 @@ use gpui_kit::{
     prelude::FluentBuilder, px, size,
 };
 
+use crate::brand::{APP_ID, APP_NAME, window_icon};
 use crate::git::Repository;
 use crate::settings::{ProfileId, SettingsStore};
 use crate::theme::Palette;
@@ -20,9 +21,6 @@ use crate::ui::start_page::StartPage;
 use crate::ui::tab_bar::{TabBar, repository_label};
 use crate::version::VERSION;
 
-const APP_NAME: &str = "gitrsui";
-const APP_ID: &str = "gitrsui";
-
 pub fn open_main_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     let options = WindowOptions {
@@ -30,6 +28,7 @@ pub fn open_main_window(cx: &mut App) {
         window_min_size: Some(size(px(960.), px(600.))),
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some(APP_ID.to_string()),
+        icon: window_icon(),
         ..TitleBar::window_options()
     };
     if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
@@ -37,6 +36,13 @@ pub fn open_main_window(cx: &mut App) {
     }) {
         eprintln!("failed to open the main window: {error}");
         cx.quit();
+    }
+}
+
+fn window_title(active: Option<&Path>) -> SharedString {
+    match active {
+        Some(path) => format!("{} - {APP_NAME}", repository_label(path)).into(),
+        None => APP_NAME.into(),
     }
 }
 
@@ -101,10 +107,7 @@ impl Workspace {
         let identity = profile.identity();
         self.repositories.retain(|path, _| open.contains(path));
 
-        let title: SharedString = match &active {
-            Some(path) => format!("{} - {APP_NAME}", repository_label(path)).into(),
-            None => APP_NAME.into(),
-        };
+        let title = window_title(active.as_deref());
         if title != self.title {
             window.set_window_title(&title);
             self.title = title;
@@ -263,5 +266,19 @@ impl Render for Workspace {
             .child(self.render_title_bar(cx))
             .child(body)
             .child(self.render_status_bar(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_the_window_after_the_open_repository_and_the_application() {
+        assert_eq!(
+            window_title(Some(Path::new("/home/dev/repos/demo"))),
+            "demo - Gitrsui"
+        );
+        assert_eq!(window_title(None), "Gitrsui");
     }
 }

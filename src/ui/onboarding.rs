@@ -5,11 +5,13 @@ use gpui_kit::{
     div, px,
 };
 
+use crate::brand::{APP_NAME, logo};
 use crate::settings::SettingsStore;
 use crate::theme::Palette;
 use crate::ui::profile_form::{ProfileForm, ProfileSubmitted};
 
 const CARD_WIDTH: f32 = 420.;
+const LOGO_SIZE: f32 = 72.;
 
 pub struct Onboarding {
     form: Entity<ProfileForm>,
@@ -33,7 +35,7 @@ impl Onboarding {
 }
 
 impl Render for Onboarding {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         let form = self.form.clone();
         v_flex()
@@ -53,18 +55,22 @@ impl Render for Onboarding {
                     .child(
                         v_flex()
                             .gap_1()
+                            .items_center()
+                            .text_center()
+                            .child(logo(px(LOGO_SIZE), window))
                             .child(
                                 div()
+                                    .pt_2()
                                     .text_xl()
                                     .font_semibold()
                                     .text_color(palette.text_strong)
-                                    .child("Create your first profile"),
+                                    .child(format!("Welcome to {APP_NAME}")),
                             )
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(palette.text_muted)
-                                    .child("A profile keeps its own tabs and commits with its own name and email."),
+                                    .child("Create your first profile. A profile keeps its own tabs and commits with its own name and email."),
                             ),
                     )
                     .child(self.form.clone())

@@ -8,6 +8,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::brand::{APP_NAME, logo};
 use crate::settings::SettingsStore;
 use crate::theme::Palette;
 use crate::ui::repository_dialogs::{
@@ -15,12 +16,13 @@ use crate::ui::repository_dialogs::{
 };
 
 const CONTENT_WIDTH: f32 = 780.;
+const LOGO_SIZE: f32 = 48.;
 
 #[derive(IntoElement)]
 pub struct StartPage;
 
 impl RenderOnce for StartPage {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = Palette::of(cx);
         let recent = SettingsStore::active_profile(cx)
             .map(|profile| profile.recent_repositories.clone())
@@ -32,6 +34,15 @@ impl RenderOnce for StartPage {
             .py_12()
             .px_4()
             .gap_8()
+            .child(
+                h_flex().gap_3().child(logo(px(LOGO_SIZE), window)).child(
+                    div()
+                        .text_xl()
+                        .font_semibold()
+                        .text_color(palette.text_strong)
+                        .child(APP_NAME),
+                ),
+            )
             .child(
                 v_flex()
                     .gap_3()
