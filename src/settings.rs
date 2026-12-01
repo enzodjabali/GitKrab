@@ -1,3 +1,5 @@
+mod writer;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -5,6 +7,7 @@ use gpui_kit::{App, BorrowAppContext, Global};
 use serde::{Deserialize, Serialize};
 
 use crate::git::Identity;
+use writer::SettingsWriter;
 
 const SETTINGS_DIRECTORY: &str = "gitrsui";
 const SETTINGS_FILE: &str = "settings.json";
@@ -447,8 +450,7 @@ impl Settings {
 
 pub struct SettingsStore {
     settings: Settings,
-    path: PathBuf,
-    writable: bool,
+    writer: Option<SettingsWriter>,
     load_problem: Option<String>,
     save_problem: Option<String>,
 }
@@ -459,13 +461,52 @@ impl SettingsStore {
     pub fn init(cx: &mut App) {
         let path = settings_path();
         let (settings, problem) = Settings::load(&path);
+        let writable = !matches!(problem, Some(LoadProblem::Unreadable(_)));
+        let writer = writable.then(|| Self::start_writer(path, cx));
         cx.set_global(Self {
             settings,
-            path,
-            writable: !matches!(problem, Some(LoadProblem::Unreadable(_))),
+            writer,
             load_problem: problem.as_ref().map(LoadProblem::message),
             save_problem: None,
         });
+        cx.on_app_quit(|cx| {
+            Self::flush(cx);
+            async {}
+        })
+        .detach();
+    }
+
+    fn start_writer(path: PathBuf, cx: &mut App) -> SettingsWriter {
+        let (outcomes, received) = async_channel::unbounded();
+        cx.spawn(async move |cx| {
+            while let Ok(outcome) = received.recv().await {
+                cx.update(|cx| Self::show_save_outcome(outcome, cx));
+            }
+        })
+        .detach();
+        SettingsWriter::start(
+            move |settings| settings.save(&path),
+            move |outcome| {
+                outcomes.send_blocking(outcome).ok();
+            },
+        )
+    }
+
+    fn show_save_outcome(outcome: std::io::Result<()>, cx: &mut App) {
+        let problem = outcome
+            .err()
+            .map(|error| format!("The settings could not be saved: {error}"));
+        let store = cx.global_mut::<Self>();
+        if store.save_problem != problem {
+            store.save_problem = problem;
+            cx.refresh_windows();
+        }
+    }
+
+    fn flush(cx: &App) {
+        if let Some(writer) = &cx.global::<Self>().writer {
+            writer.flush();
+        }
     }
 
     pub fn problem(cx: &App) -> Option<&str> {
@@ -503,12 +544,8 @@ impl SettingsStore {
     pub fn update<R>(cx: &mut App, change: impl FnOnce(&mut Settings) -> R) -> R {
         let result = cx.update_global::<Self, R>(|store, _| {
             let result = change(&mut store.settings);
-            if store.writable {
-                store.save_problem = store
-                    .settings
-                    .save(&store.path)
-                    .err()
-                    .map(|error| format!("The settings could not be saved: {error}"));
+            if let Some(writer) = &store.writer {
+                writer.save(store.settings.clone());
             }
             result
         });
