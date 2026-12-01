@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -10,8 +10,8 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    AnyElement, App, AppContext, Context, Entity, Focusable, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
@@ -22,7 +22,7 @@ use crate::ui::dialog::destructive_footer;
 use crate::ui::repository::file_list::{file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
 use crate::ui::repository::menus::file_view_items;
-use crate::ui::repository::store::{DiffSource, RepositoryStore, StoreEvent};
+use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection, StoreEvent};
 use crate::ui::segmented::SegmentedControl;
 
 const ROW_GROUP: &str = "change-row";
@@ -50,12 +50,14 @@ pub struct ChangesPanel {
     staged_collapsed: HashSet<String>,
     unstaged: Vec<FileRow>,
     staged: Vec<FileRow>,
+    listed_revision: Option<usize>,
     unstaged_scroll: UniformListScrollHandle,
     staged_scroll: UniformListScrollHandle,
     summary: Entity<InputState>,
     description: Entity<TextareaState>,
     amended_head: Option<String>,
     draft: Option<(String, String)>,
+    loading_head_message: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -70,7 +72,7 @@ impl ChangesPanel {
         let subscriptions = vec![
             cx.observe_in(&store, window, |panel, _, window, cx| {
                 panel.leave_amending_when_head_moves(window, cx);
-                panel.rebuild(cx);
+                panel.follow_store(cx);
             }),
             cx.subscribe_in(&store, window, Self::on_store_event),
             cx.subscribe_in(&summary, window, Self::on_summary_event),
@@ -83,16 +85,29 @@ impl ChangesPanel {
             staged_collapsed: HashSet::new(),
             unstaged: Vec::new(),
             staged: Vec::new(),
+            listed_revision: None,
             unstaged_scroll: UniformListScrollHandle::new(),
             staged_scroll: UniformListScrollHandle::new(),
             summary,
             description,
             amended_head: None,
             draft: None,
+            loading_head_message: None,
             _subscriptions: subscriptions,
         };
-        panel.rebuild(cx);
+        panel.follow_store(cx);
         panel
+    }
+
+    fn follow_store(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let revision = store.snapshot_revisions().status;
+        let shown = *store.selection() == Selection::WorkingTree;
+        if shown && self.listed_revision != Some(revision) {
+            self.listed_revision = Some(revision);
+            self.rebuild(cx);
+        }
+        cx.notify();
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -111,10 +126,28 @@ impl ChangesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, StoreEvent::Committed) {
-            self.amended_head = None;
-            self.draft = None;
-            self.set_message("", "", window, cx);
+        match event {
+            StoreEvent::Committed => {
+                self.amended_head = None;
+                self.draft = None;
+                self.loading_head_message = None;
+                self.set_message("", "", window, cx);
+            }
+            StoreEvent::SummaryChanged => {
+                let summary = self.store.read(cx).commit_summary().to_string();
+                if self.summary.read(cx).value() != summary {
+                    self.summary
+                        .update(cx, |input, cx| input.set_value(summary, window, cx));
+                    cx.notify();
+                }
+            }
+            StoreEvent::CommitRequested => {
+                let staged = self.staged_count(cx);
+                if commits_on_enter(staged, self.amending()) {
+                    self.commit(cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -132,7 +165,12 @@ impl ChangesPanel {
             InputEvent::PressEnter { .. } => {
                 self.description.focus_handle(cx).focus(window, cx);
             }
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                let summary = self.summary.read(cx).value().to_string();
+                self.store
+                    .update(cx, |store, cx| store.set_commit_summary(summary, cx));
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -164,6 +202,9 @@ impl ChangesPanel {
     ) {
         let summary = summary.to_string();
         let description = description.to_string();
+        self.store.update(cx, |store, cx| {
+            store.set_commit_summary(summary.clone(), cx)
+        });
         self.summary
             .update(cx, |input, cx| input.set_value(summary, window, cx));
         self.description
@@ -180,28 +221,57 @@ impl ChangesPanel {
             return;
         }
         if amending {
-            let Some(head) = self.store.read(cx).snapshot().head_id.clone() else {
+            let store = self.store.read(cx);
+            let Some(head) = store.snapshot().head_id.clone() else {
                 return;
             };
+            let loaded = store
+                .find_commit(&head)
+                .map(|commit| loaded_message(&commit.summary, &commit.body));
             self.amended_head = Some(head);
             self.draft = Some((
                 self.summary.read(cx).value().to_string(),
                 self.description.read(cx).value().to_string(),
             ));
-            let message = self
-                .store
-                .read(cx)
-                .repository()
-                .head_message()
-                .unwrap_or_default();
-            let (summary, description) = split_message(&message);
-            self.set_message(summary, description, window, cx);
+            match loaded {
+                Some((summary, description)) => {
+                    self.set_message(&summary, &description, window, cx);
+                }
+                None => self.load_head_message(window, cx),
+            }
         } else {
             self.amended_head = None;
+            self.loading_head_message = None;
             if let Some((summary, description)) = self.draft.take() {
                 self.set_message(&summary, &description, window, cx);
             }
         }
+    }
+
+    fn load_head_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.store.read(cx).repository().clone();
+        self.loading_head_message = Some(cx.spawn_in(window, async move |panel, cx| {
+            let message = cx
+                .background_spawn(async move { repository.head_message() })
+                .await
+                .unwrap_or_default();
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    panel.loading_head_message = None;
+                    if panel.shows_draft(cx) {
+                        let (summary, description) = split_message(&message);
+                        panel.set_message(summary, description, window, cx);
+                    }
+                })
+                .ok();
+        }));
+    }
+
+    fn shows_draft(&self, cx: &App) -> bool {
+        self.draft.as_ref().is_some_and(|(summary, description)| {
+            self.summary.read(cx).value() == *summary
+                && self.description.read(cx).value() == *description
+        })
     }
 
     fn leave_amending_when_head_moves(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -244,14 +314,14 @@ impl ChangesPanel {
     fn can_commit(&self, cx: &Context<Self>) -> bool {
         let store = self.store.read(cx);
         let (_, possible) = commit_label(&store.snapshot().status, self.amending());
-        possible && store.activity().is_none() && !self.summary.read(cx).value().trim().is_empty()
+        possible && store.activity().is_none() && !store.commit_summary().trim().is_empty()
     }
 
     fn commit(&mut self, cx: &mut Context<Self>) {
         if !self.can_commit(cx) {
             return;
         }
-        let summary = self.summary.read(cx).value().trim().to_string();
+        let summary = self.store.read(cx).commit_summary().trim().to_string();
         let description = self.description.read(cx).value().trim().to_string();
         let message = if description.is_empty() {
             summary
@@ -439,9 +509,13 @@ impl ChangesPanel {
                         Button::new(button)
                             .small()
                             .outline()
-                            .map(|button| match area {
-                                Area::Unstaged => button.success(),
-                                Area::Staged => button.danger(),
+                            .custom(match area {
+                                Area::Unstaged => {
+                                    tinted_button(palette.stage, palette.stage_text, cx)
+                                }
+                                Area::Staged => {
+                                    tinted_button(palette.unstage, palette.unstage_text, cx)
+                                }
                             })
                             .label(button)
                             .clickable_when(count > 0)
@@ -568,6 +642,14 @@ fn commit_label(status: &WorkingStatus, amending: bool) -> (SharedString, bool) 
     } else {
         ("Nothing to commit".into(), false)
     }
+}
+
+fn commits_on_enter(staged: usize, amending: bool) -> bool {
+    staged > 0 || amending
+}
+
+fn loaded_message(summary: &str, body: &str) -> (String, String) {
+    (summary.trim().to_string(), body.trim().to_string())
 }
 
 fn split_message(message: &str) -> (&str, &str) {
@@ -721,9 +803,85 @@ fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: 
     });
 }
 
+fn tinted_button(color: Hsla, text: Hsla, cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(color)
+        .foreground(text)
+        .hover(color.opacity(0.3))
+        .active(color.opacity(0.4))
+}
+
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
+
     use super::*;
+    use crate::git::test_support::TestRepository;
+    use crate::settings::{Settings, SettingsStore};
+    use crate::{theme, ui};
+
+    fn open_panel(
+        test: &TestRepository,
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Entity<RepositoryStore>,
+        Entity<ChangesPanel>,
+    ) {
+        cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            let store = cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx));
+            let shown = store.clone();
+            let (handle, panel) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| ChangesPanel::new(shown, window, cx))
+                })
+                .unwrap();
+            (handle, store, panel)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_summary_field_and_the_commit_summary_follow_each_other(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let (handle, store, panel) = open_panel(&test, cx);
+        let field = cx.read(|cx| panel.read(cx).summary.clone());
+        let summary =
+            |cx: &mut TestAppContext| cx.read(|cx| store.read(cx).commit_summary().to_string());
+
+        cx.update_window(handle, |_, window, cx| {
+            field.update(cx, |field, cx| {
+                field.set_value("Fix the parser", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(summary(cx), "Fix the parser");
+
+        store.update(cx, |store, cx| {
+            store.set_commit_summary("Reword the parser".to_string(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value().to_string()),
+            "Reword the parser"
+        );
+
+        store.update(cx, |_, cx| cx.emit(StoreEvent::Committed));
+        cx.run_until_parked();
+        assert_eq!(summary(cx), "");
+        assert_eq!(cx.read(|cx| field.read(cx).value().to_string()), "");
+    }
+
+    #[test]
+    fn enter_in_the_working_tree_field_never_stages_everything_by_itself() {
+        assert!(commits_on_enter(2, false));
+        assert!(commits_on_enter(0, true));
+        assert!(!commits_on_enter(0, false));
+    }
 
     fn change(path: &str, kind: ChangeKind) -> FileChange {
         FileChange {
@@ -763,6 +921,27 @@ mod tests {
             commit_label(&resolved, false),
             (SharedString::from("Commit changes to 2 files"), true)
         );
+    }
+
+    #[test]
+    fn fills_the_loaded_message_like_the_message_read_from_git() {
+        let test = TestRepository::new();
+        for message in [
+            "Summary",
+            "Summary\n\nFirst line\nSecond line",
+            "  Summary  \n\n\n  Indented body\n\nLast paragraph\n",
+        ] {
+            test.commit_file("a.txt", message, message);
+            let head = test.repository.head_id().unwrap();
+            let commits = test.repository.log(&[head], 1).unwrap();
+            let read = test.repository.head_message().unwrap();
+            let (summary, description) = split_message(&read);
+
+            assert_eq!(
+                loaded_message(&commits[0].summary, &commits[0].body),
+                (summary.to_string(), description.to_string())
+            );
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+mod writer;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -5,6 +7,7 @@ use gpui_kit::{App, BorrowAppContext, Global};
 use serde::{Deserialize, Serialize};
 
 use crate::git::Identity;
+use writer::SettingsWriter;
 
 const SETTINGS_DIRECTORY: &str = "gitrsui";
 const SETTINGS_FILE: &str = "settings.json";
@@ -36,6 +39,10 @@ pub struct Preferences {
     pub auto_fetch_minutes: u32,
     pub show_sidebar: bool,
     pub show_details: bool,
+    pub sidebar_width: Option<u32>,
+    pub details_width: Option<u32>,
+    pub labels_column_width: Option<u32>,
+    pub graph_column_width: Option<u32>,
 }
 
 impl Default for Preferences {
@@ -45,6 +52,10 @@ impl Default for Preferences {
             auto_fetch_minutes: 5,
             show_sidebar: true,
             show_details: true,
+            sidebar_width: None,
+            details_width: None,
+            labels_column_width: None,
+            graph_column_width: None,
         }
     }
 }
@@ -447,8 +458,7 @@ impl Settings {
 
 pub struct SettingsStore {
     settings: Settings,
-    path: PathBuf,
-    writable: bool,
+    writer: Option<SettingsWriter>,
     load_problem: Option<String>,
     save_problem: Option<String>,
 }
@@ -459,11 +469,60 @@ impl SettingsStore {
     pub fn init(cx: &mut App) {
         let path = settings_path();
         let (settings, problem) = Settings::load(&path);
+        let writable = !matches!(problem, Some(LoadProblem::Unreadable(_)));
+        let writer = writable.then(|| Self::start_writer(path, cx));
         cx.set_global(Self {
             settings,
-            path,
-            writable: !matches!(problem, Some(LoadProblem::Unreadable(_))),
+            writer,
             load_problem: problem.as_ref().map(LoadProblem::message),
+            save_problem: None,
+        });
+        cx.on_app_quit(|cx| {
+            Self::flush(cx);
+            async {}
+        })
+        .detach();
+    }
+
+    fn start_writer(path: PathBuf, cx: &mut App) -> SettingsWriter {
+        let (outcomes, received) = async_channel::unbounded();
+        cx.spawn(async move |cx| {
+            while let Ok(outcome) = received.recv().await {
+                cx.update(|cx| Self::show_save_outcome(outcome, cx));
+            }
+        })
+        .detach();
+        SettingsWriter::start(
+            move |settings| settings.save(&path),
+            move |outcome| {
+                outcomes.send_blocking(outcome).ok();
+            },
+        )
+    }
+
+    fn show_save_outcome(outcome: std::io::Result<()>, cx: &mut App) {
+        let problem = outcome
+            .err()
+            .map(|error| format!("The settings could not be saved: {error}"));
+        let store = cx.global_mut::<Self>();
+        if store.save_problem != problem {
+            store.save_problem = problem;
+            cx.refresh_windows();
+        }
+    }
+
+    fn flush(cx: &App) {
+        if let Some(writer) = &cx.global::<Self>().writer {
+            writer.flush();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn keep_in_memory(settings: Settings, cx: &mut App) {
+        cx.set_global(Self {
+            settings,
+            writer: None,
+            load_problem: None,
             save_problem: None,
         });
     }
@@ -503,12 +562,8 @@ impl SettingsStore {
     pub fn update<R>(cx: &mut App, change: impl FnOnce(&mut Settings) -> R) -> R {
         let result = cx.update_global::<Self, R>(|store, _| {
             let result = change(&mut store.settings);
-            if store.writable {
-                store.save_problem = store
-                    .settings
-                    .save(&store.path)
-                    .err()
-                    .map(|error| format!("The settings could not be saved: {error}"));
+            if let Some(writer) = &store.writer {
+                writer.save(store.settings.clone());
             }
             result
         });
@@ -764,6 +819,39 @@ mod tests {
 
         assert_eq!(settings.preferences, Preferences::default());
         assert_eq!(settings.preferences.auto_fetch_minutes, 5);
+    }
+
+    #[test]
+    fn keeps_the_side_panel_widths_across_restarts() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"preferences":{"appearance":"dark","show_sidebar":true}}"#)
+                .unwrap();
+        assert_eq!(settings.preferences.sidebar_width, None);
+        assert_eq!(settings.preferences.details_width, None);
+
+        let mut settings = settings;
+        settings.preferences.sidebar_width = Some(214);
+        settings.preferences.details_width = Some(402);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.preferences.sidebar_width, Some(214));
+        assert_eq!(loaded.preferences.details_width, Some(402));
+    }
+
+    #[test]
+    fn keeps_the_graph_column_widths_across_restarts() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"preferences":{"sidebar_width":250}}"#).unwrap();
+        assert_eq!(settings.preferences.labels_column_width, None);
+        assert_eq!(settings.preferences.graph_column_width, None);
+
+        settings.preferences.labels_column_width = Some(164);
+        settings.preferences.graph_column_width = Some(520);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.preferences.labels_column_width, Some(164));
+        assert_eq!(loaded.preferences.graph_column_width, Some(520));
+        assert_eq!(loaded.preferences.sidebar_width, Some(250));
     }
 
     #[test]

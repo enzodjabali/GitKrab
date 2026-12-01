@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -12,17 +13,22 @@ use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
-    Styled, Subscription, Window, canvas, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, RenderImage,
+    SharedString, Styled, Subscription, Window, canvas, div, px,
 };
 
 use crate::git::{ConflictSide, Hunk, HunkLine, HunkSide, short_id};
+use crate::pdf::Document;
 use crate::theme::{Palette, code_font_size};
 use crate::ui::clickable::Clickable;
 use crate::ui::repository::blame_view::BlameView;
 use crate::ui::repository::file_history::FileHistoryList;
 use crate::ui::repository::file_list::{change_color, change_icon};
-use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
+use crate::ui::repository::file_preview::{notice, render_file_preview, side_caption};
+use crate::ui::repository::pdf_view::PdfView;
+use crate::ui::repository::store::{
+    DiffSource, FilePreview, FileView, PreviewContent, PreviewSide, RepositoryStore,
+};
 use crate::ui::segmented::SegmentedControl;
 
 const HUNK_CONTEXT_LINES: usize = 3;
@@ -35,9 +41,16 @@ enum DiffLayout {
     Split,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentSide {
+    Before,
+    After,
+}
+
 enum DiffContent {
     Loading,
     Ready,
+    Preview,
     Message(SharedString),
 }
 
@@ -148,6 +161,12 @@ pub struct DiffPanel {
     blame: Entity<BlameView>,
     layout: DiffLayout,
     content: DiffContent,
+    preview: Option<Arc<FilePreview>>,
+    prefers_text: bool,
+    document_side: DocumentSide,
+    document: Option<(Arc<Document>, Entity<PdfView>)>,
+    painted_images: Vec<Arc<RenderImage>>,
+    file: Option<(String, DiffSource)>,
     shown: Option<(String, DiffSource)>,
     hunks: Rc<[Hunk]>,
     viewport: Rc<RefCell<DiffViewport>>,
@@ -170,6 +189,11 @@ impl DiffPanel {
                     cx.notify();
                 }
             }),
+            cx.on_release(|panel: &mut Self, cx| {
+                for image in panel.painted_images.drain(..) {
+                    cx.drop_image(image, None);
+                }
+            }),
         ];
         let mut panel = Self {
             history: cx.new(|cx| FileHistoryList::new(store.clone(), cx)),
@@ -178,6 +202,12 @@ impl DiffPanel {
             state,
             layout: DiffLayout::Split,
             content: DiffContent::Loading,
+            preview: None,
+            prefers_text: false,
+            document_side: DocumentSide::After,
+            document: None,
+            painted_images: Vec::new(),
+            file: None,
             shown: None,
             hunks: Rc::from([]),
             viewport: Rc::default(),
@@ -198,15 +228,10 @@ impl DiffPanel {
         self.shown_revision = revision;
         let opened = store.opened_diff();
         let not_text = opened.is_some_and(|opened| opened.not_text);
-        let patch = opened.and_then(|opened| opened.patch.clone());
-        let conflicted_path = opened
-            .filter(|opened| opened.source == DiffSource::Conflict)
-            .map(|opened| opened.change.path.clone());
-        let parsed = patch.map(|patch| match &conflicted_path {
-            Some(path) => DiffFile::parse_conflicts(path.clone(), &patch).map(|file| vec![file]),
-            None => DiffFile::parse(&patch),
-        });
-        let is_conflict = conflicted_path.is_some();
+        let parsed =
+            opened.and_then(|opened| opened.parsed.as_ref().map(|parsed| parsed.files.clone()));
+        let is_conflict = opened.is_some_and(|opened| opened.source == DiffSource::Conflict);
+        let preview = opened.and_then(|opened| opened.preview.clone());
         let (files, content) = match parsed {
             Some(_) if not_text => (
                 Vec::new(),
@@ -217,7 +242,12 @@ impl DiffPanel {
             None => (Vec::new(), DiffContent::Loading),
             Some(Ok(files)) if files.iter().any(DiffFile::is_binary) => (
                 Vec::new(),
-                DiffContent::Message("This file is binary, its content is not shown".into()),
+                match preview {
+                    Some(_) => DiffContent::Preview,
+                    None => {
+                        DiffContent::Message("This file is binary, its content is not shown".into())
+                    }
+                },
             ),
             Some(Ok(files)) if is_conflict || files.iter().any(DiffFile::has_changes) => {
                 (files, DiffContent::Ready)
@@ -233,9 +263,13 @@ impl DiffPanel {
                 ),
             ),
         };
-        let shown = opened
-            .filter(|_| matches!(content, DiffContent::Ready))
-            .map(|opened| (opened.change.path.clone(), opened.source.clone()));
+        let file = opened.map(|opened| (opened.change.path.clone(), opened.source.clone()));
+        if file != self.file {
+            self.prefers_text = false;
+            self.document_side = DocumentSide::After;
+            self.file = file.clone();
+        }
+        let shown = file.filter(|_| matches!(content, DiffContent::Ready));
         let hunks: Rc<[Hunk]> =
             opened.map_or_else(|| Rc::from([]), |opened| opened.hunks.clone().into());
         let kept_line = if shown.is_some() && shown == self.shown {
@@ -252,6 +286,15 @@ impl DiffPanel {
         self.shown = shown;
         self.hunks = hunks;
         self.content = content;
+        let kept: Vec<Arc<RenderImage>> = preview
+            .iter()
+            .flat_map(|preview| preview.images().cloned())
+            .collect();
+        for image in self.take_images_not_in(&kept) {
+            cx.drop_image(image, None);
+        }
+        self.preview = preview;
+        self.show_document(cx);
         self.state
             .update(cx, |state, cx| state.set_files(files, cx));
         self.apply_layout(is_conflict, cx);
@@ -664,13 +707,48 @@ impl DiffPanel {
         )
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let palette = Palette::of(cx);
-        let layout = self.layout;
-        let choose = |target: DiffLayout| {
-            cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| panel.set_layout(target, cx))
+    fn shows_preview(&self) -> bool {
+        match self.content {
+            DiffContent::Preview => true,
+            DiffContent::Ready => self.preview.is_some() && !self.prefers_text,
+            DiffContent::Loading | DiffContent::Message(_) => false,
+        }
+    }
+
+    fn render_preview_switch(&self, cx: &Context<Self>) -> Option<SegmentedControl> {
+        if self.preview.is_none() || !matches!(self.content, DiffContent::Ready) {
+            return None;
+        }
+        let choose = |as_text: bool| {
+            cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| {
+                panel.prefers_text = as_text;
+                panel.refresh_after_layout = true;
+                cx.notify();
+            })
         };
-        h_flex()
+        Some(
+            SegmentedControl::new()
+                .segment(
+                    "preview-layout",
+                    IconName::Eye,
+                    "Preview",
+                    !self.prefers_text,
+                    choose(false),
+                )
+                .segment(
+                    "text-layout",
+                    IconName::FileCode,
+                    "Text",
+                    self.prefers_text,
+                    choose(true),
+                ),
+        )
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let palette = Palette::of(cx);
+        let preview_switch = self.render_preview_switch(cx);
+        let bar = h_flex()
             .h(px(36.))
             .flex_shrink_0()
             .px_3()
@@ -678,55 +756,195 @@ impl DiffPanel {
             .justify_end()
             .bg(palette.canvas)
             .border_b_1()
-            .border_color(palette.separator)
+            .border_color(palette.separator);
+        if self.shows_preview() {
+            let document_switch = self.render_document_switch(cx);
+            if preview_switch.is_none() && document_switch.is_none() {
+                return None;
+            }
+            return Some(
+                bar.children(document_switch)
+                    .children(preview_switch)
+                    .into_any_element(),
+            );
+        }
+        let layout = self.layout;
+        let choose = |target: DiffLayout| {
+            cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| panel.set_layout(target, cx))
+        };
+        Some(
+            bar.children(preview_switch)
+                .child(
+                    Button::new("previous-change")
+                        .cursor_pointer()
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowUp)
+                        .tooltip("Previous change")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel
+                                .state
+                                .update(cx, |state, cx| state.previous_change(cx));
+                        })),
+                )
+                .child(
+                    Button::new("next-change")
+                        .cursor_pointer()
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowDown)
+                        .tooltip("Next change")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.state.update(cx, |state, cx| state.next_change(cx));
+                        })),
+                )
+                .child(
+                    SegmentedControl::new()
+                        .segment(
+                            "hunk-layout",
+                            IconName::Rows3,
+                            "Hunks",
+                            layout == DiffLayout::Hunks,
+                            choose(DiffLayout::Hunks),
+                        )
+                        .segment(
+                            "inline-layout",
+                            IconName::TextAlignJustify,
+                            "Inline",
+                            layout == DiffLayout::Inline,
+                            choose(DiffLayout::Inline),
+                        )
+                        .segment(
+                            "split-layout",
+                            IconName::Columns2,
+                            "Split",
+                            layout == DiffLayout::Split,
+                            choose(DiffLayout::Split),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_preview(&self, cx: &Context<Self>) -> AnyElement {
+        let palette = Palette::of(cx);
+        let name = self
+            .store
+            .read(cx)
+            .opened_diff()
+            .map(|opened| opened.change.file_name().to_string())
+            .unwrap_or_default();
+        match &self.preview {
+            Some(preview) if preview.shows_documents() => self.render_document(preview, &palette),
+            Some(preview) => render_file_preview(preview, &name, &self.store, &palette),
+            None => div().into_any_element(),
+        }
+    }
+
+    fn chosen_side<'a>(&self, preview: &'a FilePreview) -> Option<&'a PreviewSide> {
+        match self.document_side {
+            DocumentSide::Before => preview.before.as_ref().or(preview.after.as_ref()),
+            DocumentSide::After => preview.after.as_ref().or(preview.before.as_ref()),
+        }
+    }
+
+    fn show_document(&mut self, cx: &mut Context<Self>) {
+        let wanted = self
+            .preview
+            .as_ref()
+            .filter(|preview| preview.shows_documents())
+            .and_then(|preview| self.chosen_side(preview))
+            .and_then(|side| match &side.content {
+                PreviewContent::Document(document) => Some(document.clone()),
+                _ => None,
+            });
+        match wanted {
+            Some(document)
+                if self
+                    .document
+                    .as_ref()
+                    .is_some_and(|(shown, _)| Arc::ptr_eq(shown, &document)) => {}
+            Some(document) => {
+                let view = cx.new(|cx| PdfView::new(document.clone(), cx));
+                self.document = Some((document, view));
+            }
+            None => self.document = None,
+        }
+    }
+
+    fn render_document_switch(&self, cx: &Context<Self>) -> Option<SegmentedControl> {
+        let preview = self.preview.as_ref()?;
+        if !preview.shows_documents() || preview.before.is_none() || preview.after.is_none() {
+            return None;
+        }
+        let choose = |side: DocumentSide| {
+            cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| {
+                panel.document_side = side;
+                panel.show_document(cx);
+                cx.notify();
+            })
+        };
+        Some(
+            SegmentedControl::new()
+                .segment_named(
+                    "Before".to_string(),
+                    self.document_side == DocumentSide::Before,
+                    choose(DocumentSide::Before),
+                )
+                .segment_named(
+                    "After".to_string(),
+                    self.document_side == DocumentSide::After,
+                    choose(DocumentSide::After),
+                ),
+        )
+    }
+
+    fn render_document(&self, preview: &FilePreview, palette: &Palette) -> AnyElement {
+        let Some(side) = self.chosen_side(preview) else {
+            return div().into_any_element();
+        };
+        let body = match (&side.content, &self.document) {
+            (PreviewContent::Document(_), Some((_, view))) => view.clone().into_any_element(),
+            (content, _) => h_flex()
+                .size_full()
+                .justify_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child(notice(content).unwrap_or_else(|| side.description.clone().into()))
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .child(div().flex_1().min_h_0().child(body))
             .child(
-                Button::new("previous-change")
-                    .cursor_pointer()
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowUp)
-                    .tooltip("Previous change")
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel
-                            .state
-                            .update(cx, |state, cx| state.previous_change(cx));
-                    })),
+                div()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(palette.separator)
+                    .child(side_caption("open-document", side, &self.store, palette)),
             )
-            .child(
-                Button::new("next-change")
-                    .cursor_pointer()
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowDown)
-                    .tooltip("Next change")
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel.state.update(cx, |state, cx| state.next_change(cx));
-                    })),
-            )
-            .child(
-                SegmentedControl::new()
-                    .segment(
-                        "hunk-layout",
-                        IconName::Rows3,
-                        "Hunks",
-                        layout == DiffLayout::Hunks,
-                        choose(DiffLayout::Hunks),
-                    )
-                    .segment(
-                        "inline-layout",
-                        IconName::TextAlignJustify,
-                        "Inline",
-                        layout == DiffLayout::Inline,
-                        choose(DiffLayout::Inline),
-                    )
-                    .segment(
-                        "split-layout",
-                        IconName::Columns2,
-                        "Split",
-                        layout == DiffLayout::Split,
-                        choose(DiffLayout::Split),
-                    ),
-            )
+            .into_any_element()
+    }
+
+    fn take_images_not_in(&mut self, kept: &[Arc<RenderImage>]) -> Vec<Arc<RenderImage>> {
+        let (painted, hidden) = std::mem::take(&mut self.painted_images)
+            .into_iter()
+            .partition(|image| kept.iter().any(|kept| kept.id == image.id));
+        self.painted_images = painted;
+        hidden
+    }
+
+    fn release_hidden_images(&mut self, window: &mut Window) {
+        let shown: Vec<Arc<RenderImage>> = self
+            .preview
+            .iter()
+            .filter(|_| self.shows_preview())
+            .flat_map(|preview| preview.images().cloned())
+            .collect();
+        for image in self.take_images_not_in(&shown) {
+            window.drop_image(image).ok();
+        }
+        self.painted_images = shown;
     }
 }
 
@@ -741,6 +959,7 @@ impl Render for DiffPanel {
         if std::mem::take(&mut self.refresh_after_layout) {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
+        self.release_hidden_images(window);
         {
             let mut viewport = self.viewport.borrow_mut();
             viewport.first_hunk = None;
@@ -749,7 +968,8 @@ impl Render for DiffPanel {
         let palette = Palette::of(cx);
         let focus_handle = self.state.focus_handle(cx);
         let body = match &self.content {
-            DiffContent::Ready => self.render_diff(cx),
+            _ if self.shows_preview() => self.render_preview(cx),
+            DiffContent::Ready | DiffContent::Preview => self.render_diff(cx),
             DiffContent::Loading => h_flex()
                 .size_full()
                 .justify_center()
@@ -770,9 +990,9 @@ impl Render for DiffPanel {
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(match self.conflicted_path(cx) {
-                Some(path) => self.render_conflict_bar(&path, cx).into_any_element(),
-                None => self.render_toolbar(cx).into_any_element(),
+            .children(match self.conflicted_path(cx) {
+                Some(path) => Some(self.render_conflict_bar(&path, cx)),
+                None => self.render_toolbar(cx),
             })
             .child(
                 div()
