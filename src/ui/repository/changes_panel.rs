@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -10,7 +10,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, Entity, Focusable, Hsla, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
@@ -484,9 +484,13 @@ impl ChangesPanel {
                         Button::new(button)
                             .small()
                             .outline()
-                            .map(|button| match area {
-                                Area::Unstaged => button.success(),
-                                Area::Staged => button.danger(),
+                            .custom(match area {
+                                Area::Unstaged => {
+                                    tinted_button(palette.stage, palette.stage_text, cx)
+                                }
+                                Area::Staged => {
+                                    tinted_button(palette.unstage, palette.unstage_text, cx)
+                                }
                             })
                             .label(button)
                             .clickable_when(count > 0)
@@ -768,6 +772,14 @@ fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: 
                 true
             })
     });
+}
+
+fn tinted_button(color: Hsla, text: Hsla, cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(color)
+        .foreground(text)
+        .hover(color.opacity(0.3))
+        .active(color.opacity(0.4))
 }
 
 #[cfg(test)]
