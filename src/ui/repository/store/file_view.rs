@@ -104,7 +104,7 @@ impl RepositoryStore {
         self.opened_diff = Some(OpenedDiff {
             change: revision.change.clone(),
             source: DiffSource::Commit(revision.commit.id.clone()),
-            patch: None,
+            parsed: None,
             hunks: Vec::new(),
             not_text: false,
             deleting_side: None,
@@ -243,7 +243,7 @@ mod tests {
                 kind: ChangeKind::Modified,
             },
             source: DiffSource::Commit(commit.to_string()),
-            patch: None,
+            parsed: None,
             hunks: Vec::new(),
             not_text: false,
             deleting_side: None,

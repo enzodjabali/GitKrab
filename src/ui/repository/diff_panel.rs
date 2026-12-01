@@ -198,15 +198,9 @@ impl DiffPanel {
         self.shown_revision = revision;
         let opened = store.opened_diff();
         let not_text = opened.is_some_and(|opened| opened.not_text);
-        let patch = opened.and_then(|opened| opened.patch.clone());
-        let conflicted_path = opened
-            .filter(|opened| opened.source == DiffSource::Conflict)
-            .map(|opened| opened.change.path.clone());
-        let parsed = patch.map(|patch| match &conflicted_path {
-            Some(path) => DiffFile::parse_conflicts(path.clone(), &patch).map(|file| vec![file]),
-            None => DiffFile::parse(&patch),
-        });
-        let is_conflict = conflicted_path.is_some();
+        let parsed =
+            opened.and_then(|opened| opened.parsed.as_ref().map(|parsed| parsed.files.clone()));
+        let is_conflict = opened.is_some_and(|opened| opened.source == DiffSource::Conflict);
         let (files, content) = match parsed {
             Some(_) if not_text => (
                 Vec::new(),

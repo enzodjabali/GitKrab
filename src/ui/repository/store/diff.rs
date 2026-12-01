@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use gpui_kit::component::diff::{DiffFile, DiffParseError};
 use gpui_kit::{AppContext, Context};
 
 use crate::git::{ConflictSide, FileChange, GitResult, Hunk, WorkingFileStamp};
@@ -17,11 +20,48 @@ pub enum DiffSource {
 pub struct OpenedDiff {
     pub change: FileChange,
     pub source: DiffSource,
-    pub patch: Option<String>,
+    pub parsed: Option<ParsedPatch>,
     pub hunks: Vec<Hunk>,
     pub not_text: bool,
     pub deleting_side: Option<ConflictSide>,
     pub(super) working_file: Option<WorkingFileStamp>,
+}
+
+#[derive(Clone)]
+pub struct ParsedPatch {
+    text: Arc<str>,
+    conflicted_path: Option<String>,
+    pub files: Result<Vec<DiffFile>, DiffParseError>,
+}
+
+impl ParsedPatch {
+    fn parse(text: String, conflicted_path: Option<String>) -> Self {
+        let files = match &conflicted_path {
+            Some(path) => DiffFile::parse_conflicts(path.clone(), &text).map(|file| vec![file]),
+            None => DiffFile::parse(&text),
+        };
+        Self {
+            text: text.into(),
+            conflicted_path,
+            files,
+        }
+    }
+
+    fn reads(&self, text: &str, conflicted_path: Option<&str>) -> bool {
+        self.conflicted_path.as_deref() == conflicted_path && *self.text == *text
+    }
+}
+
+fn parse_if_changed(
+    previous: Option<&ParsedPatch>,
+    text: String,
+    conflicted_path: Option<String>,
+) -> Option<ParsedPatch> {
+    if previous.is_some_and(|previous| previous.reads(&text, conflicted_path.as_deref())) {
+        None
+    } else {
+        Some(ParsedPatch::parse(text, conflicted_path))
+    }
 }
 
 #[derive(Default)]
@@ -46,7 +86,7 @@ impl RepositoryStore {
         self.opened_diff = Some(OpenedDiff {
             change,
             source,
-            patch: None,
+            parsed: None,
             hunks: Vec::new(),
             not_text: false,
             deleting_side: None,
@@ -130,10 +170,12 @@ impl RepositoryStore {
             DiffSource::Commit(id) => self.find_stash(id).cloned(),
             _ => None,
         };
+        let previous = opened.parsed.clone();
+        let conflicted_path = (source == DiffSource::Conflict).then(|| change.path.clone());
         cx.spawn(async move |store, cx| {
-            let loaded: GitResult<LoadedPatch> = cx
+            let loaded: GitResult<(LoadedPatch, Option<ParsedPatch>)> = cx
                 .background_spawn(async move {
-                    match (&source, &commit) {
+                    let mut loaded = match (&source, &commit) {
                         (DiffSource::Commit(_), Some(commit)) => match &stash {
                             Some(stash) => {
                                 repository.stash_file_patch(stash, &change, DIFF_CONTEXT_LINES)
@@ -172,7 +214,10 @@ impl RepositoryStore {
                                 ..LoadedPatch::default()
                             })
                         }
-                    }
+                    }?;
+                    let text = std::mem::take(&mut loaded.patch);
+                    let parsed = parse_if_changed(previous.as_ref(), text, conflicted_path);
+                    Ok((loaded, parsed))
                 })
                 .await;
             store
@@ -182,16 +227,18 @@ impl RepositoryStore {
                     }
                     let mut blame_outdated = false;
                     match (loaded, &mut store.opened_diff) {
-                        (Ok(loaded), Some(opened)) => {
-                            let changed = opened.patch.as_ref() != Some(&loaded.patch)
+                        (Ok((loaded, parsed)), Some(opened)) => {
+                            let changed = parsed.is_some()
                                 || opened.hunks != loaded.hunks
                                 || opened.not_text != loaded.not_text
                                 || opened.deleting_side != loaded.deleting_side;
-                            blame_outdated = opened.patch.is_some()
+                            blame_outdated = opened.parsed.is_some()
                                 && (changed || opened.working_file != loaded.working_file);
                             opened.working_file = loaded.working_file;
                             if changed {
-                                opened.patch = Some(loaded.patch);
+                                if let Some(parsed) = parsed {
+                                    opened.parsed = Some(parsed);
+                                }
                                 opened.hunks = loaded.hunks;
                                 opened.not_text = loaded.not_text;
                                 opened.deleting_side = loaded.deleting_side;
@@ -213,5 +260,50 @@ impl RepositoryStore {
                 .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATCH: &str = "diff --git a/file.txt b/file.txt\nindex 111..222 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n";
+    const CONFLICTED: &str = "one\n<<<<<<< HEAD\ntwo\n=======\n2\n>>>>>>> topic\nthree\n";
+
+    fn changed_lines(parsed: &ParsedPatch) -> Option<(usize, usize)> {
+        let files = parsed.files.as_ref().ok()?;
+        let file = files.first()?;
+        Some((file.additions(), file.deletions()))
+    }
+
+    #[test]
+    fn parses_a_patch_only_when_its_text_changes() {
+        let first = parse_if_changed(None, PATCH.to_string(), None).expect("a first patch");
+        assert_eq!(changed_lines(&first), Some((1, 1)));
+
+        assert!(parse_if_changed(Some(&first), PATCH.to_string(), None).is_none());
+
+        let edited = parse_if_changed(Some(&first), PATCH.replace("+2", "+3"), None)
+            .expect("an edited patch");
+        assert_eq!(changed_lines(&edited), Some((1, 1)));
+        assert!(edited.reads(&PATCH.replace("+2", "+3"), None));
+    }
+
+    #[test]
+    fn parses_the_same_text_again_when_it_switches_to_conflict_markers() {
+        let patch = parse_if_changed(None, CONFLICTED.to_string(), None).expect("a patch");
+        let path = Some("file.txt".to_string());
+
+        let conflict = parse_if_changed(Some(&patch), CONFLICTED.to_string(), path.clone())
+            .expect("the same text read for its conflicts");
+        let conflicts = conflict.files.as_ref().map(|files| {
+            files
+                .iter()
+                .map(|file| file.conflicts().len())
+                .sum::<usize>()
+        });
+
+        assert_eq!(conflicts, Ok(1));
+        assert!(parse_if_changed(Some(&conflict), CONFLICTED.to_string(), path).is_none());
     }
 }
