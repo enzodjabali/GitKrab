@@ -12,8 +12,8 @@ use super::repository::Repository;
 use super::status::parse_status;
 
 const WHOLE_WORK_TREE: &str = ":/";
-const DISCARD_STASH_MESSAGE: &str = "Gitrsui discarded changes";
-const KEPT_STASH_MESSAGE: &str = "Changes Gitrsui could not put back";
+const DISCARD_STASH_MESSAGE: &str = "GitKrab discarded changes";
+const KEPT_STASH_MESSAGE: &str = "Changes GitKrab could not put back";
 const INDEX_FILE_VARIABLE: &str = "GIT_INDEX_FILE";
 const SUBMODULE_MODE: &str = "160000 ";
 const ADD_OR_REMOVE: [&str; 2] = ["--add", "--remove"];
@@ -482,7 +482,7 @@ impl Repository {
 
     fn temporary_index(&self) -> PathBuf {
         self.git_directory().join(format!(
-            "gitrsui-snapshot-{}-{}.index",
+            "gitkrab-snapshot-{}-{}.index",
             std::process::id(),
             NEXT_SNAPSHOT_INDEX.fetch_add(1, Ordering::Relaxed)
         ))

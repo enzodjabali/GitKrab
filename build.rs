@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ICON: &str = "assets/brand/gitrsui.ico";
-const PRODUCT_NAME: &str = "Gitrsui";
+const ICON: &str = "assets/brand/gitkrab.ico";
+const PRODUCT_NAME: &str = "GitKrab";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -16,13 +16,13 @@ fn main() {
         return;
     }
     if target_env != "msvc" {
-        println!("cargo:warning=gitrsui.exe gets its icon only when built with the MSVC toolchain");
+        println!("cargo:warning=gitkrab.exe gets its icon only when built with the MSVC toolchain");
         return;
     }
     match resource_compiler() {
         Some(compiler) => embed_windows_resources(&compiler),
         None => println!(
-            "cargo:warning=rc.exe from the Windows SDK was not found, gitrsui.exe is built without its icon"
+            "cargo:warning=rc.exe from the Windows SDK was not found, gitkrab.exe is built without its icon"
         ),
     }
 }
@@ -30,8 +30,8 @@ fn main() {
 fn embed_windows_resources(compiler: &Path) {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
-    let script = out.join("gitrsui.rc");
-    let compiled = out.join("gitrsui.res");
+    let script = out.join("gitkrab.rc");
+    let compiled = out.join("gitkrab.res");
     let icon = manifest.join(ICON.split('/').collect::<PathBuf>());
     fs::write(&script, resource_script(&icon, &version()))
         .expect("the resource script is written to OUT_DIR");
@@ -94,8 +94,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "{PRODUCT_NAME}"
       VALUE "FileVersion", "{version}"
-      VALUE "InternalName", "gitrsui"
-      VALUE "OriginalFilename", "gitrsui.exe"
+      VALUE "InternalName", "gitkrab"
+      VALUE "OriginalFilename", "gitkrab.exe"
       VALUE "ProductName", "{PRODUCT_NAME}"
       VALUE "ProductVersion", "{version}"
     END

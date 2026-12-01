@@ -3,9 +3,9 @@ use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Window, rgb};
 
 use crate::settings::Appearance;
 
-const THEME_FILE: &str = include_str!("../assets/themes/gitrsui.json");
-const DARK_THEME: &str = "Gitrsui Dark";
-const LIGHT_THEME: &str = "Gitrsui Light";
+const THEME_FILE: &str = include_str!("../assets/themes/gitkrab.json");
+const DARK_THEME: &str = "GitKrab Dark";
+const LIGHT_THEME: &str = "GitKrab Light";
 const MONO_REFERENCE_REM: f32 = 16.;
 const LANE_COLORS: [u32; 10] = [
     0x15a0bf, 0x0669f7, 0x8e00c2, 0xc517b6, 0xd90171, 0xcd0101, 0xf25d2e, 0xf2ca33, 0x7bd938,

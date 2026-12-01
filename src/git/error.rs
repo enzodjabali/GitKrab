@@ -64,7 +64,7 @@ mod tests {
     #[test]
     fn explains_authentication_failures() {
         assert_eq!(
-            failure("error: unable to read askpass response from '/usr/bin/gitrsui'"),
+            failure("error: unable to read askpass response from '/usr/bin/gitkrab'"),
             "The authentication was cancelled"
         );
         assert_eq!(

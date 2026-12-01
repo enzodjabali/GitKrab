@@ -4,8 +4,8 @@ use std::sync::Arc;
 use gpui_kit::assets::AllAssets;
 use gpui_kit::{AssetSource, Img, Pixels, Result, SharedString, Styled, Window, img};
 
-pub const APP_NAME: &str = "Gitrsui";
-pub const APP_ID: &str = "gitrsui";
+pub const APP_NAME: &str = "GitKrab";
+pub const APP_ID: &str = "gitkrab";
 
 struct Logo {
     pixels: f32,
@@ -16,18 +16,18 @@ struct Logo {
 const LOGOS: [Logo; 3] = [
     Logo {
         pixels: 64.,
-        path: "brand/gitrsui-64.png",
-        png: include_bytes!("../assets/brand/gitrsui-64.png"),
+        path: "brand/gitkrab-64.png",
+        png: include_bytes!("../assets/brand/gitkrab-64.png"),
     },
     Logo {
         pixels: 128.,
-        path: "brand/gitrsui-128.png",
-        png: include_bytes!("../assets/brand/gitrsui-128.png"),
+        path: "brand/gitkrab-128.png",
+        png: include_bytes!("../assets/brand/gitkrab-128.png"),
     },
     Logo {
         pixels: 256.,
-        path: "brand/gitrsui-256.png",
-        png: include_bytes!("../assets/brand/gitrsui-256.png"),
+        path: "brand/gitkrab-256.png",
+        png: include_bytes!("../assets/brand/gitkrab-256.png"),
     },
 ];
 const WINDOW_ICON: &Logo = &LOGOS[1];
@@ -91,16 +91,16 @@ mod tests {
         assert!(Assets.load(&IconName::Search.path()).unwrap().is_some());
         let listed = Assets.list("brand/").unwrap();
         assert_eq!(listed.len(), LOGOS.len());
-        assert!(listed.iter().any(|path| path == "brand/gitrsui-256.png"));
+        assert!(listed.iter().any(|path| path == "brand/gitkrab-256.png"));
     }
 
     #[test]
     fn picks_the_smallest_logo_that_stays_sharp() {
-        assert_eq!(logo_covering(48.), "brand/gitrsui-64.png");
-        assert_eq!(logo_covering(64.), "brand/gitrsui-64.png");
-        assert_eq!(logo_covering(96.), "brand/gitrsui-128.png");
-        assert_eq!(logo_covering(192.), "brand/gitrsui-256.png");
-        assert_eq!(logo_covering(600.), "brand/gitrsui-256.png");
+        assert_eq!(logo_covering(48.), "brand/gitkrab-64.png");
+        assert_eq!(logo_covering(64.), "brand/gitkrab-64.png");
+        assert_eq!(logo_covering(96.), "brand/gitkrab-128.png");
+        assert_eq!(logo_covering(192.), "brand/gitkrab-256.png");
+        assert_eq!(logo_covering(600.), "brand/gitkrab-256.png");
     }
 
     #[test]

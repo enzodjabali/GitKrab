@@ -10,7 +10,7 @@ use crate::ui::repository_dialogs::{browse_for_repository, open_clone_dialog, op
 use crate::ui::workspace::{Workspace, open_main_window};
 
 actions!(
-    gitrsui,
+    gitkrab,
     [
         NewTab,
         CloseTab,
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn menus_spell_the_application_name_with_a_capital() {
         let names: Vec<String> = menus().iter().flat_map(names).collect();
-        assert!(names.iter().any(|name| name == "About Gitrsui"));
-        assert!(names.iter().all(|name| !name.contains("gitrsui")));
+        assert!(names.iter().any(|name| name == "About GitKrab"));
+        assert!(names.iter().all(|name| !name.contains("gitkrab")));
     }
 }

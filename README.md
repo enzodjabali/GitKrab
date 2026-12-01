@@ -1,6 +1,6 @@
-<img src="assets/brand/gitrsui-256.png" alt="Gitrsui logo" width="128">
+<img src="assets/brand/gitkrab-256.png" alt="GitKrab logo" width="128">
 
-# Gitrsui
+# GitKrab
 
 A Git client built with Rust and GPUI.
 
@@ -10,6 +10,6 @@ docker compose up --build
 ```
 
 ## Install
-Each [release](https://github.com/enzodjabali/gitrsui/releases) offers packages for Debian and Ubuntu on amd64 and arm64, a Windows installer and a macOS disk image.
-On Debian and Ubuntu, download the `.deb` for your architecture, then run `sudo apt install ./gitrsui_<version>_<architecture>.deb`.
+Each [release](https://github.com/enzodjabali/GitKrab/releases) offers packages for Debian and Ubuntu on amd64 and arm64, a Windows installer and a macOS disk image.
+On Debian and Ubuntu, download the `.deb` for your architecture, then run `sudo apt install ./gitkrab_<version>_<architecture>.deb`.
 [packaging/README.md](packaging/README.md) explains how the packages are built.

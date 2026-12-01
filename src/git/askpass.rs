@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::time::SystemTime;
 
-const ADDRESS_VARIABLE: &str = "GITRSUI_ASKPASS_ADDRESS";
-const TOKEN_VARIABLE: &str = "GITRSUI_ASKPASS_TOKEN";
+const ADDRESS_VARIABLE: &str = "GITKRAB_ASKPASS_ADDRESS";
+const TOKEN_VARIABLE: &str = "GITKRAB_ASKPASS_TOKEN";
 const LOOPBACK: &str = "127.0.0.1:0";
 const ANSWERED: char = '+';
 const HELPER_SUCCESS: i32 = 0;

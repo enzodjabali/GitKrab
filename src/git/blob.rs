@@ -314,7 +314,7 @@ mod tests {
 
     fn scratch_folder(name: &str) -> PathBuf {
         let folder =
-            std::env::temp_dir().join(format!("gitrsui-{name}-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("gitkrab-{name}-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
@@ -391,7 +391,7 @@ mod tests {
         let first = test.commit_file("docs/report.pdf", "%PDF-1 first", "Add the report");
         test.commit_file("docs/report.pdf", "%PDF-1 second", "Change the report");
         let folder =
-            std::env::temp_dir().join(format!("gitrsui-export-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("gitkrab-export-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
 
         let old = FileVersion::in_commit(&first, "docs/report.pdf");

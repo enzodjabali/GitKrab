@@ -541,7 +541,7 @@ mod tests {
 
     #[test]
     fn reads_an_image_file_into_a_small_square_png() {
-        let directory = std::env::temp_dir().join(format!("gitrsui-avatar-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("gitkrab-avatar-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let picture = directory.join("picture.jpg");
         framed(400, 300, 50, false)
