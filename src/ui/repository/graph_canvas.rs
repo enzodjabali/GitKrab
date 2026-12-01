@@ -1,6 +1,6 @@
 use gpui_kit::{
     BorderStyle, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, SharedString, Window, fill,
-    point, px, quad, size,
+    linear_color_stop, linear_gradient, point, px, quad, size,
 };
 
 use crate::graph::GraphRow;
@@ -8,18 +8,25 @@ use crate::theme::{Palette, mix};
 use crate::ui::avatar::paint_identicon;
 
 pub const ROW_HEIGHT: f32 = 28.;
-pub const LANE_WIDTH: f32 = 22.;
-pub const GRAPH_PADDING: f32 = 6.;
 pub const BAND_INSET: f32 = 3.;
+const LANE_WIDTH: f32 = 22.;
+const GRAPH_PADDING: f32 = 6.;
 const NODE_DIAMETER: f32 = 22.;
 const MERGE_DIAMETER: f32 = 12.;
 const RING_WIDTH: f32 = 2.;
 const LINE_WIDTH: f32 = 2.;
+const CONNECTOR_WIDTH: f32 = 1.;
+const CONNECTOR_OPACITY: f32 = 0.45;
 const CORNER_RADIUS: f32 = 8.;
 const TINT_AMOUNT: f32 = 0.1;
 const SELECTED_TINT_AMOUNT: f32 = 0.5;
-const MAX_VISIBLE_LANES: usize = 12;
-const MIN_VISIBLE_LANES: usize = 4;
+const DOT_LENGTH: f32 = 2.;
+const DOT_GAP: f32 = 2.;
+const OVERFLOW_WIDTH: f32 = 30.;
+const OVERFLOW_SHADE_WIDTH: f32 = 8.;
+const OVERFLOW_SHADE_OPACITY: f32 = 0.8;
+const PINNED_DIMMING: f32 = 0.45;
+const SCROLL_THUMB_MIN_WIDTH: f32 = 24.;
 
 #[derive(Clone)]
 pub enum NodeKind {
@@ -29,36 +36,150 @@ pub enum NodeKind {
     Stash,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Segment {
+    Incoming,
+    Passing,
+    Outgoing,
+}
+
 #[derive(Clone, Copy)]
+pub struct Connector {
+    pub left: Pixels,
+    pub strong: bool,
+}
+
+pub fn lanes_width(lane_count: usize) -> Pixels {
+    px(GRAPH_PADDING * 2. + lane_count as f32 * LANE_WIDTH)
+}
+
+fn lane_center(lane: usize) -> Pixels {
+    px(GRAPH_PADDING + LANE_WIDTH / 2. + lane as f32 * LANE_WIDTH)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GraphColumn {
     pub width: Pixels,
-    lane_spacing: f32,
+    lane_count: usize,
+    first_lane: usize,
 }
 
 impl GraphColumn {
-    pub fn new(lane_count: usize, available_width: Pixels) -> Self {
-        let lanes = lane_count.max(1);
-        let width = available_width.clamp(
-            Self::width_for(lanes.min(MIN_VISIBLE_LANES)),
-            Self::width_for(lanes.min(MAX_VISIBLE_LANES)),
-        );
-        let lane_spacing = if lanes > 1 {
-            (width.as_f32() - GRAPH_PADDING * 2. - LANE_WIDTH) / (lanes - 1) as f32
-        } else {
-            LANE_WIDTH
+    pub fn new(width: Pixels, lane_count: usize, first_lane: usize) -> Self {
+        let column = Self {
+            width,
+            lane_count,
+            first_lane: 0,
         };
         Self {
-            width,
-            lane_spacing,
+            first_lane: first_lane.min(column.last_first_lane()),
+            ..column
         }
     }
 
-    fn width_for(lanes: usize) -> Pixels {
-        px(GRAPH_PADDING * 2. + lanes as f32 * LANE_WIDTH)
+    pub fn narrowest() -> Pixels {
+        lanes_width(1) + px(OVERFLOW_WIDTH * 2.)
     }
 
-    fn lane_center(&self, lane: usize) -> Pixels {
-        px(GRAPH_PADDING + LANE_WIDTH / 2. + lane as f32 * self.lane_spacing)
+    pub fn width_showing(lanes: usize, lane_count: usize) -> Pixels {
+        if lane_count > lanes {
+            lanes_width(lanes) + px(OVERFLOW_WIDTH)
+        } else {
+            lanes_width(lane_count)
+        }
+    }
+
+    pub fn is_clipped(&self) -> bool {
+        lanes_width(self.lane_count) > self.width
+    }
+
+    pub fn first_lane(&self) -> usize {
+        self.first_lane
+    }
+
+    pub fn last_first_lane(&self) -> usize {
+        if !self.is_clipped() {
+            return 0;
+        }
+        self.lane_count.saturating_sub(self.fitting(true, false))
+    }
+
+    pub fn scrolled(&self, position: f32, distance: Pixels) -> f32 {
+        (position + distance.as_f32() / LANE_WIDTH).clamp(0., self.last_first_lane() as f32)
+    }
+
+    pub fn scrollbar_thumb(&self) -> (Pixels, Pixels) {
+        let shown = self.width.as_f32() / lanes_width(self.lane_count).as_f32();
+        let width = (self.width * shown.min(1.))
+            .max(px(SCROLL_THUMB_MIN_WIDTH))
+            .min(self.width);
+        let last = self.last_first_lane();
+        if last == 0 {
+            return (px(0.), width);
+        }
+        let left = (self.width - width) * (self.first_lane as f32 / last as f32);
+        (left, width)
+    }
+
+    pub fn position_at_thumb(&self, thumb_left: Pixels) -> f32 {
+        let (_, width) = self.scrollbar_thumb();
+        let track = (self.width - width).as_f32();
+        if track <= 0. {
+            return 0.;
+        }
+        (thumb_left.as_f32() / track).clamp(0., 1.) * self.last_first_lane() as f32
+    }
+
+    fn fitting(&self, left_strip: bool, right_strip: bool) -> usize {
+        let left = if left_strip { OVERFLOW_WIDTH } else { 0. };
+        let right = if right_strip {
+            OVERFLOW_WIDTH + GRAPH_PADDING
+        } else {
+            GRAPH_PADDING * 2.
+        };
+        ((self.width.as_f32() - left - right) / LANE_WIDTH)
+            .floor()
+            .max(0.) as usize
+    }
+
+    fn shown(&self) -> (usize, bool) {
+        let left_strip = self.first_lane > 0;
+        let remaining = self.lane_count.saturating_sub(self.first_lane);
+        if self.fitting(left_strip, false) >= remaining {
+            (remaining, false)
+        } else {
+            (self.fitting(left_strip, true), true)
+        }
+    }
+
+    fn lanes_left(&self) -> Pixels {
+        if self.first_lane > 0 {
+            px(OVERFLOW_WIDTH)
+        } else {
+            px(0.)
+        }
+    }
+
+    fn lanes_right(&self) -> Pixels {
+        match self.shown() {
+            (count, true) => self.lanes_left() + px(GRAPH_PADDING + count as f32 * LANE_WIDTH),
+            (_, false) => self.width,
+        }
+    }
+
+    fn lane_x(&self, lane: usize) -> Pixels {
+        self.lanes_left() + lane_center(lane) - px(self.first_lane as f32 * LANE_WIDTH)
+    }
+
+    fn node_x(&self, lane: usize) -> (Pixels, bool) {
+        let (count, _) = self.shown();
+        if lane < self.first_lane {
+            (px(OVERFLOW_WIDTH / 2.), true)
+        } else if lane >= self.first_lane + count {
+            (self.width - px(OVERFLOW_WIDTH / 2.), true)
+        } else {
+            (self.lane_x(lane), false)
+        }
     }
 }
 
@@ -66,24 +187,43 @@ pub struct RowPainter {
     pub graph: GraphRow,
     pub node: NodeKind,
     pub palette: Palette,
-    pub column: GraphColumn,
     pub graph_left: Pixels,
-    pub connector_left: Option<Pixels>,
+    pub column: GraphColumn,
+    pub connector: Option<Connector>,
+    pub dotted: Option<(usize, Segment)>,
     pub selected: bool,
 }
 
 impl RowPainter {
     pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let graph_left = bounds.left() + self.graph_left;
+        let lanes = Bounds::from_corners(
+            point(graph_left + self.column.lanes_left(), bounds.top()),
+            point(graph_left + self.column.lanes_right(), bounds.bottom()),
+        );
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             self.paint_band(bounds, window);
             self.paint_connector(bounds, window);
-            self.paint_lanes(bounds, window);
+            window.with_content_mask(Some(ContentMask { bounds: lanes }), |window| {
+                self.paint_lanes(bounds, window);
+            });
+            if self.column.is_clipped() {
+                self.paint_overflow(bounds, lanes, window);
+            }
             self.paint_node(bounds, window);
         });
     }
 
     fn lane_x(&self, bounds: Bounds<Pixels>, lane: usize) -> Pixels {
-        bounds.left() + self.graph_left + self.column.lane_center(lane)
+        bounds.left() + self.graph_left + self.column.lane_x(lane)
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.column.node_x(self.graph.lane).1
+    }
+
+    fn is_dotted(&self, lane: usize, segment: Segment) -> bool {
+        self.dotted == Some((lane, segment))
     }
 
     fn middle(&self, bounds: Bounds<Pixels>) -> Pixels {
@@ -91,7 +231,8 @@ impl RowPainter {
     }
 
     fn node_position(&self, bounds: Bounds<Pixels>) -> Point<Pixels> {
-        point(self.lane_x(bounds, self.graph.lane), self.middle(bounds))
+        let (x, _) = self.column.node_x(self.graph.lane);
+        point(bounds.left() + self.graph_left + x, self.middle(bounds))
     }
 
     fn paint_band(&self, bounds: Bounds<Pixels>, window: &mut Window) {
@@ -114,15 +255,70 @@ impl RowPainter {
     }
 
     fn paint_connector(&self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let Some(left) = self.connector_left else {
+        let Some(connector) = self.connector else {
             return;
         };
         let node = self.node_position(bounds);
-        let start = point(bounds.left() + left, node.y);
-        stroke(window, self.palette.lane(self.graph.lane), |path| {
-            path.move_to(start);
-            path.line_to(node);
-        });
+        let start = point(bounds.left() + connector.left, node.y);
+        let color = self.palette.lane(self.graph.lane);
+        let (width, color) = if connector.strong {
+            (LINE_WIDTH, color)
+        } else {
+            (CONNECTOR_WIDTH, color.opacity(CONNECTOR_OPACITY))
+        };
+        let mut path = PathBuilder::stroke(px(width));
+        path.move_to(start);
+        path.line_to(node);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
+
+    fn paint_overflow(&self, bounds: Bounds<Pixels>, lanes: Bounds<Pixels>, window: &mut Window) {
+        let shade = self.palette.separator.opacity(OVERFLOW_SHADE_OPACITY);
+        let clear = shade.opacity(0.);
+        let shade_width = px(OVERFLOW_SHADE_WIDTH);
+        if self.column.first_lane() > 0 {
+            let edge = Bounds::from_corners(
+                lanes.origin,
+                point(lanes.left() + shade_width, lanes.bottom()),
+            );
+            let gradient = linear_gradient(
+                90.,
+                linear_color_stop(shade, 0.),
+                linear_color_stop(clear, 1.),
+            );
+            window.paint_quad(fill(edge, gradient));
+        }
+        if lanes.right() < bounds.right() {
+            let edge = Bounds::from_corners(
+                point(lanes.right() - shade_width, lanes.top()),
+                lanes.bottom_right(),
+            );
+            let gradient = linear_gradient(
+                90.,
+                linear_color_stop(clear, 0.),
+                linear_color_stop(shade, 1.),
+            );
+            window.paint_quad(fill(edge, gradient));
+        }
+        if !self.is_pinned() {
+            return;
+        }
+        let node = self.node_position(bounds);
+        let edge = if node.x < lanes.left() {
+            lanes.left()
+        } else {
+            lanes.right()
+        };
+        let joined = self.graph.incoming.iter().chain(&self.graph.outgoing);
+        for lane in joined.filter(|lane| !self.column.node_x(**lane).1) {
+            let color = self.palette.lane(*lane).opacity(1. - PINNED_DIMMING);
+            stroke(window, color, false, |path| {
+                path.move_to(point(edge, node.y));
+                path.line_to(node);
+            });
+        }
     }
 
     fn paint_lanes(&self, bounds: Bounds<Pixels>, window: &mut Window) {
@@ -133,7 +329,8 @@ impl RowPainter {
 
         for lane in &self.graph.passing {
             let x = self.lane_x(bounds, *lane);
-            stroke(window, self.palette.lane(*lane), |path| {
+            let dotted = self.is_dotted(*lane, Segment::Passing);
+            stroke(window, self.palette.lane(*lane), dotted, |path| {
                 path.move_to(point(x, top));
                 path.line_to(point(x, bottom));
             });
@@ -141,10 +338,11 @@ impl RowPainter {
 
         for lane in &self.graph.incoming {
             let x = self.lane_x(bounds, *lane);
-            stroke(window, self.palette.lane(*lane), |path| {
+            let dotted = self.is_dotted(*lane, Segment::Incoming);
+            stroke(window, self.palette.lane(*lane), dotted, |path| {
                 path.move_to(point(x, top));
                 if *lane == self.graph.lane {
-                    path.line_to(node);
+                    path.line_to(point(x, node.y));
                 } else {
                     let radius = corner(x);
                     let toward_node = if x > node.x { -radius } else { radius };
@@ -157,11 +355,13 @@ impl RowPainter {
 
         for lane in &self.graph.outgoing {
             let x = self.lane_x(bounds, *lane);
-            stroke(window, self.palette.lane(*lane), |path| {
-                path.move_to(node);
+            let dotted = self.is_dotted(*lane, Segment::Outgoing);
+            stroke(window, self.palette.lane(*lane), dotted, |path| {
                 if *lane == self.graph.lane {
+                    path.move_to(point(x, node.y));
                     path.line_to(point(x, bottom));
                 } else {
+                    path.move_to(node);
                     let radius = corner(x);
                     let toward_node = if x > node.x { -radius } else { radius };
                     path.line_to(point(x + toward_node, node.y));
@@ -175,6 +375,20 @@ impl RowPainter {
     fn paint_node(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let center = self.node_position(bounds);
         let color = self.palette.lane(self.graph.lane);
+        self.paint_node_at(center, color, window);
+        if self.is_pinned() {
+            let diameter = match self.node {
+                NodeKind::Merge => MERGE_DIAMETER,
+                _ => NODE_DIAMETER,
+            };
+            let dimming = self.palette.canvas.opacity(PINNED_DIMMING);
+            window.paint_quad(
+                fill(circle_bounds(center, diameter), dimming).corner_radii(px(diameter / 2.)),
+            );
+        }
+    }
+
+    fn paint_node_at(&self, center: Point<Pixels>, color: Hsla, window: &mut Window) {
         match &self.node {
             NodeKind::Author(seed) => {
                 let ring = circle_bounds(center, NODE_DIAMETER);
@@ -187,12 +401,26 @@ impl RowPainter {
                 window.paint_quad(fill(dot, color).corner_radii(px(MERGE_DIAMETER / 2.)));
             }
             NodeKind::WorkingTree => {
-                self.paint_dashed_node(center, NODE_DIAMETER / 2., color, window);
+                self.paint_dotted_node(center, color, window);
             }
             NodeKind::Stash => {
                 self.paint_dashed_node(center, 4., color, window);
             }
         }
+    }
+
+    fn paint_dotted_node(&self, center: Point<Pixels>, color: Hsla, window: &mut Window) {
+        let disc = circle_bounds(center, NODE_DIAMETER);
+        window.paint_quad(fill(disc, self.palette.canvas).corner_radii(px(NODE_DIAMETER / 2.)));
+        let radius = px((NODE_DIAMETER - RING_WIDTH) / 2.);
+        let radii = point(radius, radius);
+        let top = point(center.x, center.y - radius);
+        let bottom = point(center.x, center.y + radius);
+        stroke(window, color, true, |path| {
+            path.move_to(top);
+            path.arc_to(radii, px(0.), false, true, bottom);
+            path.arc_to(radii, px(0.), false, true, top);
+        });
     }
 
     fn paint_dashed_node(
@@ -222,8 +450,11 @@ fn circle_bounds(center: Point<Pixels>, diameter: f32) -> Bounds<Pixels> {
     )
 }
 
-fn stroke(window: &mut Window, color: Hsla, draw: impl FnOnce(&mut PathBuilder)) {
+fn stroke(window: &mut Window, color: Hsla, dotted: bool, draw: impl FnOnce(&mut PathBuilder)) {
     let mut path = PathBuilder::stroke(px(LINE_WIDTH));
+    if dotted {
+        path = path.dash_array(&[px(DOT_LENGTH), px(DOT_GAP)]);
+    }
     draw(&mut path);
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
@@ -235,39 +466,134 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_graph_with_few_lanes_keeps_the_full_lane_width() {
-        let column = GraphColumn::new(3, Pixels::MAX);
-
-        assert_eq!(column.width, px(GRAPH_PADDING * 2. + 3. * LANE_WIDTH));
-        assert_eq!(
-            column.lane_center(2) - column.lane_center(1),
-            px(LANE_WIDTH)
-        );
+    fn lanes_keep_one_spacing_whatever_their_number() {
+        for lane in 0..60 {
+            assert_eq!(lane_center(lane + 1) - lane_center(lane), px(LANE_WIDTH));
+        }
+        assert_eq!(lanes_width(3), px(GRAPH_PADDING * 2. + 3. * LANE_WIDTH));
     }
 
     #[test]
-    fn every_lane_of_a_wide_graph_shows_its_whole_node_inside_the_column() {
-        let widest = GraphColumn::new(MAX_VISIBLE_LANES, Pixels::MAX).width;
+    fn a_column_as_wide_as_its_lanes_shows_every_node_in_its_own_lane() {
         for lane_count in 1..=60 {
-            for available_width in [Pixels::MAX, px(150.), px(0.)] {
-                let column = GraphColumn::new(lane_count, available_width);
-                let last = column.lane_center(lane_count - 1);
+            let column = GraphColumn::new(lanes_width(lane_count), lane_count, 5);
 
-                assert!(column.width <= widest);
-                assert!(column.lane_center(0) - px(NODE_DIAMETER / 2.) >= px(0.));
-                assert!(last + px(NODE_DIAMETER / 2.) <= column.width);
-                if lane_count > 1 {
-                    assert!(column.lane_center(1) > column.lane_center(0));
-                }
+            assert!(!column.is_clipped());
+            assert_eq!(column.first_lane(), 0);
+            assert!(lane_center(0) - px(NODE_DIAMETER / 2.) >= px(0.));
+            for lane in 0..lane_count {
+                assert_eq!(column.node_x(lane), (lane_center(lane), false));
             }
         }
     }
 
     #[test]
-    fn a_narrow_column_squeezes_its_lanes_into_the_width_it_gets() {
-        let column = GraphColumn::new(8, px(120.));
+    fn nodes_of_lanes_cut_off_by_a_narrow_column_are_pinned_to_its_edge() {
+        let column = GraphColumn::new(px(150.), 30, 0);
+        let pinned_x = px(150. - OVERFLOW_WIDTH / 2.);
 
-        assert_eq!(column.width, px(120.));
-        assert!(column.lane_center(7) + px(NODE_DIAMETER / 2.) <= column.width);
+        assert!(column.is_clipped());
+        assert_eq!(column.node_x(0), (lane_center(0), false));
+        assert_eq!(column.node_x(4), (lane_center(4), false));
+        assert_eq!(column.node_x(5), (pinned_x, true));
+        assert_eq!(column.node_x(29), (pinned_x, true));
+        assert!(lane_center(4) + px(NODE_DIAMETER / 2.) <= column.lanes_right());
+        assert!(lane_center(5) - px(LINE_WIDTH) > column.lanes_right());
+        assert!(column.lanes_right() <= px(150. - OVERFLOW_WIDTH));
+    }
+
+    #[test]
+    fn a_column_sized_to_show_some_lanes_shows_exactly_those_lanes_whole() {
+        for shown in 1..=12 {
+            let column = GraphColumn::new(GraphColumn::width_showing(shown, 30), 30, 0);
+
+            assert!(column.is_clipped());
+            assert!(!column.node_x(shown - 1).1);
+            assert!(column.node_x(shown).1);
+        }
+        let all = GraphColumn::new(GraphColumn::width_showing(12, 7), 7, 0);
+        assert!(!all.is_clipped());
+        assert_eq!(all.width, lanes_width(7));
+    }
+
+    #[test]
+    fn the_narrowest_column_still_shows_one_lane_wherever_it_is_scrolled() {
+        for first_lane in [0, 10, 39] {
+            let column = GraphColumn::new(GraphColumn::narrowest(), 40, first_lane);
+            let (x, pinned) = column.node_x(column.first_lane());
+
+            assert!(column.is_clipped());
+            assert!(!pinned);
+            assert!(x - px(NODE_DIAMETER / 2.) >= column.lanes_left());
+            assert!(x + px(NODE_DIAMETER / 2.) <= column.lanes_right());
+        }
+    }
+
+    #[test]
+    fn scrolling_shows_later_lanes_and_pins_the_earlier_ones_to_the_left_edge() {
+        let column = GraphColumn::new(px(150.), 30, 4);
+        let (x, pinned) = column.node_x(4);
+
+        assert_eq!(column.node_x(3), (px(OVERFLOW_WIDTH / 2.), true));
+        assert_eq!(column.node_x(0), (px(OVERFLOW_WIDTH / 2.), true));
+        assert!(!pinned);
+        assert_eq!(x, px(OVERFLOW_WIDTH) + lane_center(0));
+        assert!(column.node_x(29).1);
+        assert_eq!(column.node_x(29).0, px(150. - OVERFLOW_WIDTH / 2.));
+    }
+
+    #[test]
+    fn scrolled_to_the_end_the_last_lanes_show_whole_without_a_right_strip() {
+        let column = GraphColumn::new(px(150.), 30, usize::MAX);
+        let last = column.last_first_lane();
+
+        assert_eq!(column.first_lane(), last);
+        assert!(!column.node_x(29).1);
+        assert!(column.node_x(last - 1).1);
+        assert_eq!(column.lanes_right(), column.width);
+        assert!(column.node_x(29).0 + px(NODE_DIAMETER / 2.) <= column.width);
+        assert!(GraphColumn::new(px(150.), 30, last - 1).node_x(29).1);
+    }
+
+    #[test]
+    fn scrolling_moves_by_whole_lanes_and_stays_within_the_graph() {
+        let column = GraphColumn::new(px(150.), 30, 0);
+        let last = column.last_first_lane() as f32;
+
+        assert_eq!(column.scrolled(2., px(LANE_WIDTH)), 3.);
+        assert_eq!(column.scrolled(2., px(LANE_WIDTH / 2.)), 2.5);
+        assert_eq!(column.scrolled(1., px(-1000.)), 0.);
+        assert_eq!(column.scrolled(1., px(100_000.)), last);
+        let wide = GraphColumn::new(lanes_width(30), 30, 0);
+        assert_eq!(wide.last_first_lane(), 0);
+        assert_eq!(wide.scrolled(0., px(500.)), 0.);
+    }
+
+    #[test]
+    fn the_scrollbar_thumb_follows_the_first_lane_and_dragging_it_comes_back_to_it() {
+        let start = GraphColumn::new(px(200.), 40, 0);
+        let (left, width) = start.scrollbar_thumb();
+        assert_eq!(left, px(0.));
+        assert!(width < start.width && width >= px(SCROLL_THUMB_MIN_WIDTH));
+
+        let end = GraphColumn::new(px(200.), 40, usize::MAX);
+        let (left, width) = end.scrollbar_thumb();
+        assert_eq!(left + width, end.width);
+
+        for first_lane in 0..=start.last_first_lane() {
+            let column = GraphColumn::new(px(200.), 40, first_lane);
+            let (left, _) = column.scrollbar_thumb();
+            assert_eq!(column.position_at_thumb(left).round() as usize, first_lane);
+        }
+        assert_eq!(start.position_at_thumb(px(-50.)), 0.);
+        assert_eq!(
+            start.position_at_thumb(px(5000.)),
+            start.last_first_lane() as f32
+        );
+    }
+
+    #[test]
+    fn the_dot_pattern_repeats_exactly_once_per_row_so_dotted_lines_join_up() {
+        assert_eq!(ROW_HEIGHT % (DOT_LENGTH + DOT_GAP), 0.);
     }
 }

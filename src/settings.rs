@@ -41,6 +41,8 @@ pub struct Preferences {
     pub show_details: bool,
     pub sidebar_width: Option<u32>,
     pub details_width: Option<u32>,
+    pub labels_column_width: Option<u32>,
+    pub graph_column_width: Option<u32>,
 }
 
 impl Default for Preferences {
@@ -52,6 +54,8 @@ impl Default for Preferences {
             show_details: true,
             sidebar_width: None,
             details_width: None,
+            labels_column_width: None,
+            graph_column_width: None,
         }
     }
 }
@@ -832,6 +836,22 @@ mod tests {
         let loaded: Settings = serde_json::from_str(&saved).unwrap();
         assert_eq!(loaded.preferences.sidebar_width, Some(214));
         assert_eq!(loaded.preferences.details_width, Some(402));
+    }
+
+    #[test]
+    fn keeps_the_graph_column_widths_across_restarts() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"preferences":{"sidebar_width":250}}"#).unwrap();
+        assert_eq!(settings.preferences.labels_column_width, None);
+        assert_eq!(settings.preferences.graph_column_width, None);
+
+        settings.preferences.labels_column_width = Some(164);
+        settings.preferences.graph_column_width = Some(520);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.preferences.labels_column_width, Some(164));
+        assert_eq!(loaded.preferences.graph_column_width, Some(520));
+        assert_eq!(loaded.preferences.sidebar_width, Some(250));
     }
 
     #[test]

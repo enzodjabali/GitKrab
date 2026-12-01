@@ -39,6 +39,8 @@ pub enum StoreEvent {
     Succeeded(SharedString),
     Revealed,
     Committed,
+    CommitRequested,
+    SummaryChanged,
     DiffOpened,
     MessageEditRequested(String),
     UpstreamNeeded(String),
@@ -96,6 +98,7 @@ pub struct RepositoryStore {
     ref_filter: RefFilter,
     undo_stack: Vec<UndoableAction>,
     redo_stack: Vec<UndoableAction>,
+    commit_summary: String,
 }
 
 impl EventEmitter<StoreEvent> for RepositoryStore {}
@@ -124,9 +127,25 @@ impl RepositoryStore {
             ref_filter: RefFilter::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            commit_summary: String::new(),
         };
         store.refresh(cx);
         store
+    }
+
+    pub fn commit_summary(&self) -> &str {
+        &self.commit_summary
+    }
+
+    pub fn set_commit_summary(&mut self, summary: String, cx: &mut Context<Self>) {
+        if self.commit_summary != summary {
+            self.commit_summary = summary;
+            cx.emit(StoreEvent::SummaryChanged);
+        }
+    }
+
+    pub fn request_commit(&mut self, cx: &mut Context<Self>) {
+        cx.emit(StoreEvent::CommitRequested);
     }
 
     pub fn repository(&self) -> &Repository {
