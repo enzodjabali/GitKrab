@@ -11,23 +11,29 @@ use crate::file_kind::{FileKind, format_size};
 use crate::git::FileVersion;
 use crate::theme::Palette;
 use crate::ui::repository::store::{
-    FilePreview, PreviewContent, PreviewImage, PreviewSide, RepositoryStore,
+    FilePreview, PreviewContent, PreviewImage, PreviewSide, RepositoryStore, VersionSide,
 };
 
 const CHECKER_CELL: f32 = 10.;
 const CARD_ICON_SIZE: f32 = 48.;
 const OPEN_LABEL: &str = "Open with the default application";
+pub const SAVE_LABEL: &str = "Save a copy...";
+const SAVE_PREVIOUS_LABEL: &str = "Save the previous version...";
+
+pub type VersionAction<'a> =
+    &'a dyn Fn(VersionSide, &PreviewSide, &'static str) -> Option<AnyElement>;
 
 pub fn render_file_preview(
     preview: &FilePreview,
     name: &str,
     store: &Entity<RepositoryStore>,
     palette: &Palette,
+    action: VersionAction,
 ) -> AnyElement {
     if preview.shows_images() {
-        render_image_columns(preview, store, palette)
+        render_image_columns(preview, store, palette, action)
     } else {
-        render_file_card(preview, name, store, palette)
+        render_file_card(preview, name, store, palette, action)
     }
 }
 
@@ -35,10 +41,12 @@ fn render_image_columns(
     preview: &FilePreview,
     store: &Entity<RepositoryStore>,
     palette: &Palette,
+    action: VersionAction,
 ) -> AnyElement {
     let compared = preview.before.is_some() && preview.after.is_some();
-    let column = |id: &'static str, label: &'static str, side: &PreviewSide| {
-        image_column(id, compared.then_some(label), side, store, palette)
+    let column = |id: &'static str, label: &'static str, version: VersionSide, side| {
+        let action = action(version, side, SAVE_LABEL);
+        image_column(id, compared.then_some(label), side, action, store, palette)
     };
     h_flex()
         .size_full()
@@ -46,7 +54,7 @@ fn render_image_columns(
             preview
                 .before
                 .as_ref()
-                .map(|side| column("open-before", "Before", side)),
+                .map(|side| column("open-before", "Before", VersionSide::Before, side)),
         )
         .when(compared, |row| {
             row.child(div().w(px(1.)).h_full().bg(palette.separator))
@@ -55,7 +63,7 @@ fn render_image_columns(
             preview
                 .after
                 .as_ref()
-                .map(|side| column("open-after", "After", side)),
+                .map(|side| column("open-after", "After", VersionSide::After, side)),
         )
         .into_any_element()
 }
@@ -64,6 +72,7 @@ fn image_column(
     id: &'static str,
     label: Option<&'static str>,
     side: &PreviewSide,
+    action: Option<AnyElement>,
     store: &Entity<RepositoryStore>,
     palette: &Palette,
 ) -> AnyElement {
@@ -87,13 +96,14 @@ fn image_column(
             column.child(div().text_sm().text_color(palette.text_strong).child(label))
         })
         .child(div().flex_1().min_h_0().w_full().child(body))
-        .child(side_caption(id, side, store, palette))
+        .child(side_caption(id, side, action, store, palette))
         .into_any_element()
 }
 
 pub fn side_caption(
     id: &'static str,
     side: &PreviewSide,
+    action: Option<AnyElement>,
     store: &Entity<RepositoryStore>,
     palette: &Palette,
 ) -> AnyElement {
@@ -109,6 +119,7 @@ pub fn side_caption(
                 .child(side_details(side)),
         )
         .child(open_button(id, OPEN_LABEL, side.version.clone(), store))
+        .children(action)
         .into_any_element()
 }
 
@@ -205,9 +216,12 @@ fn render_file_card(
     name: &str,
     store: &Entity<RepositoryStore>,
     palette: &Palette,
+    action: VersionAction,
 ) -> AnyElement {
-    let Some(shown) = preview.after.as_ref().or(preview.before.as_ref()) else {
-        return div().into_any_element();
+    let (shown_side, shown) = match (&preview.after, &preview.before) {
+        (Some(after), _) => (VersionSide::After, after),
+        (None, Some(before)) => (VersionSide::Before, before),
+        (None, None) => return div().into_any_element(),
     };
     let previous = preview.before.as_ref().filter(|_| preview.after.is_some());
     let sizes = match previous {
@@ -250,15 +264,19 @@ fn render_file_card(
                 .pt_3()
                 .gap_2()
                 .child(open_button("open-file", OPEN_LABEL, shown.version.clone(), store).primary())
-                .children(previous.map(|previous| {
-                    open_button(
-                        "open-previous",
-                        "Open the previous version",
-                        previous.version.clone(),
-                        store,
-                    )
-                })),
+                .children(action(shown_side, shown, SAVE_LABEL)),
         )
+        .children(previous.map(|previous| {
+            h_flex()
+                .gap_2()
+                .child(open_button(
+                    "open-previous",
+                    "Open the previous version",
+                    previous.version.clone(),
+                    store,
+                ))
+                .children(action(VersionSide::Before, previous, SAVE_PREVIOUS_LABEL))
+        }))
         .into_any_element()
 }
 
