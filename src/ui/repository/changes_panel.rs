@@ -21,7 +21,7 @@ use crate::ui::clickable::Clickable;
 use crate::ui::dialog::destructive_footer;
 use crate::ui::repository::file_list::{file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
-use crate::ui::repository::menus::file_view_items;
+use crate::ui::repository::menus::{file_view_items, folder_items};
 use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection, StoreEvent};
 use crate::ui::segmented::SegmentedControl;
 
@@ -365,6 +365,8 @@ impl ChangesPanel {
                         let toggled = path.clone();
                         let paths = vec![path.trim_end_matches('/').to_string()];
                         let store = self.store.clone();
+                        let menu_store = self.store.clone();
+                        let menu_path = path.clone();
                         folder_row(id, label, *depth, *expanded, &palette)
                             .group(ROW_GROUP)
                             .child(row_action(button_id, action_label, move |_, cx| {
@@ -377,6 +379,9 @@ impl ChangesPanel {
                             .on_click(cx.listener(move |panel, _, _, cx| {
                                 panel.toggle_folder(area, &toggled, cx)
                             }))
+                            .context_menu(move |menu, _, _| {
+                                folder_items(menu, &menu_store, &menu_path)
+                            })
                             .into_any_element()
                     }
                     FileRow::File {

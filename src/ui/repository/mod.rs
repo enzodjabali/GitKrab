@@ -6,6 +6,7 @@ mod dialogs;
 mod diff_panel;
 mod file_history;
 mod file_list;
+mod file_manager;
 mod file_preview;
 mod file_rows;
 mod graph_canvas;
@@ -23,7 +24,7 @@ mod store;
 mod toolbar;
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt, h_resizable, resizable_panel, v_flex};
@@ -50,6 +51,7 @@ pub use toolbar::TOOLBAR_HEIGHT;
 use toolbar::render_toolbar;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
+const RETURN_FETCH_AGE: Duration = Duration::from_secs(30);
 const SETTLE_DELAY: Duration = Duration::from_millis(120);
 const REFRESH_SPACING: Duration = Duration::from_millis(500);
 const LOADING_RECHECK: Duration = Duration::from_millis(100);
@@ -88,6 +90,7 @@ impl RepositoryView {
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
                     view.store.update(cx, |store, cx| store.refresh(cx));
+                    view.fetch_unless_fetched_recently(cx);
                 }
             }),
         ];
@@ -113,6 +116,17 @@ impl RepositoryView {
         }
         self.store
             .update(cx, |store, cx| store.refresh_when_idle(cx));
+        self.fetch_unless_fetched_recently(cx);
+    }
+
+    fn fetch_unless_fetched_recently(&self, cx: &mut Context<Self>) {
+        let auto_fetch = SettingsStore::preferences(cx).auto_fetch_minutes > 0;
+        let shown = is_shown(self.store.read(cx).repository().location(), cx);
+        if auto_fetch && shown {
+            self.store.update(cx, |store, cx| {
+                store.fetch_unless_fetched_within(RETURN_FETCH_AGE, cx);
+            });
+        }
     }
 
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
@@ -133,7 +147,6 @@ impl RepositoryView {
         let location = store.read(cx).repository().location().to_path_buf();
         let store = store.downgrade();
         cx.spawn_in(window, async move |view, cx| {
-            let mut last_fetch = Instant::now();
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 let Ok((shown, is_visible, fetch_interval)) = cx.update(|window, cx| {
@@ -147,15 +160,10 @@ impl RepositoryView {
                 if !shown && view.update(cx, |view, _| view.watching = None).is_err() {
                     break;
                 }
-                let fetch_is_due =
-                    !fetch_interval.is_zero() && last_fetch.elapsed() >= fetch_interval;
-                if fetch_is_due {
-                    last_fetch = Instant::now();
-                }
                 let updated = store.update(cx, |store, cx| {
-                    if fetch_is_due {
-                        store.fetch_in_background(cx);
-                    } else if is_visible {
+                    let fetched = !fetch_interval.is_zero()
+                        && store.fetch_unless_fetched_within(fetch_interval, cx);
+                    if !fetched && is_visible {
                         store.refresh_when_idle(cx);
                     }
                 });
@@ -211,6 +219,12 @@ impl RepositoryView {
             }
             StoreEvent::Succeeded(message) => {
                 window.push_notification(Notification::success(message.clone()), cx);
+            }
+            StoreEvent::Informed(message) => {
+                window.push_notification(Notification::info(message.clone()), cx);
+            }
+            StoreEvent::Warned(message) => {
+                window.push_notification(Notification::warning(message.clone()), cx);
             }
             StoreEvent::UpstreamNeeded(branch) => {
                 open_upstream_dialog(self.store.clone(), branch.clone(), window, cx);

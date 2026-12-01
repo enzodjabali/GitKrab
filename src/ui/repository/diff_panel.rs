@@ -1,50 +1,51 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::diff::{
-    Diff, DiffAnnotation, DiffConflictResolution, DiffEvent, DiffFile, DiffLinePosition, DiffMode,
-    DiffSide, DiffState,
+    Diff, DiffAnnotation, DiffConflictResolution, DiffEvent, DiffFile, DiffLinePosition,
+    DiffLineRange, DiffMode, DiffSide, DiffState,
 };
+use gpui_kit::component::input::SelectAll;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, RenderImage,
-    SharedString, Styled, Subscription, Window, canvas, div, px,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, RenderImage, SharedString, Styled, Subscription, Task, Window, canvas, div, px,
 };
 
-use crate::git::{ConflictSide, Hunk, HunkLine, HunkSide, short_id};
+use crate::git::{ConflictSide, FileVersion, Hunk, HunkLine, HunkSide, short_id};
 use crate::pdf::Document;
 use crate::theme::{Palette, code_font_size};
 use crate::ui::clickable::Clickable;
+use crate::ui::folder_browser::pick_save_path;
 use crate::ui::repository::blame_view::BlameView;
 use crate::ui::repository::file_history::FileHistoryList;
 use crate::ui::repository::file_list::{change_color, change_icon};
-use crate::ui::repository::file_preview::{notice, render_file_preview, side_caption};
+use crate::ui::repository::file_preview::{SAVE_LABEL, notice, render_file_preview, side_caption};
 use crate::ui::repository::pdf_view::PdfView;
 use crate::ui::repository::store::{
-    DiffSource, FilePreview, FileView, PreviewContent, PreviewSide, RepositoryStore,
+    CLIPBOARD_HOLDS_IMAGES, ClipboardForm, DiffSource, FilePreview, FileView, PreviewContent,
+    PreviewSide, RepositoryStore, VersionSide,
 };
 use crate::ui::segmented::SegmentedControl;
 
 const HUNK_CONTEXT_LINES: usize = 3;
 const DIFF_ROW_HEIGHT_PER_FONT_SIZE: f32 = 1.6;
+const SIDE_HEADER_HEIGHT: f32 = 28.;
+const COPIED_FEEDBACK: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiffLayout {
     Hunks,
     Inline,
     Split,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DocumentSide {
-    Before,
-    After,
 }
 
 enum DiffContent {
@@ -60,6 +61,7 @@ struct DiffViewport {
     row_height: Pixels,
     hunks: Rc<[Hunk]>,
     first_hunk: Option<(usize, Pixels)>,
+    bounds: Bounds<Pixels>,
 }
 
 impl DiffViewport {
@@ -147,6 +149,17 @@ fn shown_line(side: HunkSide, line: usize, hunks: &[Hunk]) -> Option<usize> {
         .or_else(|| spans.last().map(|span| *span.end()))
 }
 
+fn side_under(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<DiffSide> {
+    if !bounds.contains(&position) {
+        return None;
+    }
+    Some(if position.x < bounds.left() + bounds.size.width / 2. {
+        DiffSide::Original
+    } else {
+        DiffSide::Modified
+    })
+}
+
 fn diff_side(side: HunkSide) -> DiffSide {
     match side {
         HunkSide::Original => DiffSide::Original,
@@ -163,8 +176,11 @@ pub struct DiffPanel {
     content: DiffContent,
     preview: Option<Arc<FilePreview>>,
     prefers_text: bool,
-    document_side: DocumentSide,
+    document_side: VersionSide,
     document: Option<(Arc<Document>, Entity<PdfView>)>,
+    copied: Option<VersionSide>,
+    copied_reset: Task<()>,
+    clicked_side: Option<DiffSide>,
     painted_images: Vec<Arc<RenderImage>>,
     file: Option<(String, DiffSource)>,
     shown: Option<(String, DiffSource)>,
@@ -204,8 +220,11 @@ impl DiffPanel {
             content: DiffContent::Loading,
             preview: None,
             prefers_text: false,
-            document_side: DocumentSide::After,
+            document_side: VersionSide::After,
             document: None,
+            copied: None,
+            copied_reset: Task::ready(()),
+            clicked_side: None,
             painted_images: Vec::new(),
             file: None,
             shown: None,
@@ -266,7 +285,10 @@ impl DiffPanel {
         let file = opened.map(|opened| (opened.change.path.clone(), opened.source.clone()));
         if file != self.file {
             self.prefers_text = false;
-            self.document_side = DocumentSide::After;
+            self.document_side = VersionSide::After;
+            self.copied = None;
+            self.copied_reset = Task::ready(());
+            self.clicked_side = None;
             self.file = file.clone();
         }
         let shown = file.filter(|_| matches!(content, DiffContent::Ready));
@@ -409,6 +431,7 @@ impl DiffPanel {
             move |bounds, window, cx| {
                 let mut viewport = viewport.borrow_mut();
                 viewport.top = bounds.top();
+                viewport.bounds = bounds;
                 viewport.row_height = code_font_size(window, cx) * DIFF_ROW_HEIGHT_PER_FONT_SIZE;
             },
             |_, _, _, _| {},
@@ -417,6 +440,41 @@ impl DiffPanel {
         .top_0()
         .left_0()
         .size_full()
+    }
+
+    fn selects_one_side(&self, cx: &Context<Self>) -> bool {
+        self.layout == DiffLayout::Split && self.shows_text_versions(cx)
+    }
+
+    fn note_clicked_side(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.selects_one_side(cx) {
+            let bounds = self.viewport.borrow().bounds;
+            self.clicked_side = side_under(bounds, event.position).or(self.clicked_side);
+        }
+    }
+
+    fn select_clicked_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selects_one_side(cx) || !self.state.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let Some(side) = self.clicked_side else {
+            return;
+        };
+        let Some(path) = self
+            .state
+            .read(cx)
+            .files()
+            .first()
+            .map(|file| file.path().clone())
+        else {
+            return;
+        };
+        cx.stop_propagation();
+        TextSelection::clear(window, cx);
+        self.state.update(cx, |state, cx| {
+            state.set_selected_lines(None, cx);
+            state.set_selected_lines(Some(DiffLineRange::new(path, side, 1, usize::MAX)), cx);
+        });
     }
 
     fn conflicted_path(&self, cx: &Context<Self>) -> Option<String> {
@@ -772,8 +830,16 @@ impl DiffPanel {
         let choose = |target: DiffLayout| {
             cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| panel.set_layout(target, cx))
         };
+        let copies = (layout != DiffLayout::Split && self.shows_text_versions(cx)).then(|| {
+            h_flex()
+                .flex_1()
+                .gap_1()
+                .children(self.text_copy_button(VersionSide::Before, "Copy before", cx))
+                .children(self.text_copy_button(VersionSide::After, "Copy after", cx))
+        });
         Some(
-            bar.children(preview_switch)
+            bar.children(copies)
+                .children(preview_switch)
                 .child(
                     Button::new("previous-change")
                         .cursor_pointer()
@@ -835,17 +901,197 @@ impl DiffPanel {
             .map(|opened| opened.change.file_name().to_string())
             .unwrap_or_default();
         match &self.preview {
-            Some(preview) if preview.shows_documents() => self.render_document(preview, &palette),
-            Some(preview) => render_file_preview(preview, &name, &self.store, &palette),
+            Some(preview) if preview.shows_documents() => {
+                self.render_document(preview, &palette, cx)
+            }
+            Some(preview) => render_file_preview(
+                preview,
+                &name,
+                &self.store,
+                &palette,
+                &|side, shown, save_label| self.version_action(side, shown, save_label, cx),
+            ),
             None => div().into_any_element(),
         }
     }
 
-    fn chosen_side<'a>(&self, preview: &'a FilePreview) -> Option<&'a PreviewSide> {
+    fn chosen_side<'a>(&self, preview: &'a FilePreview) -> Option<(VersionSide, &'a PreviewSide)> {
+        let before = preview
+            .before
+            .as_ref()
+            .map(|side| (VersionSide::Before, side));
+        let after = preview
+            .after
+            .as_ref()
+            .map(|side| (VersionSide::After, side));
         match self.document_side {
-            DocumentSide::Before => preview.before.as_ref().or(preview.after.as_ref()),
-            DocumentSide::After => preview.after.as_ref().or(preview.before.as_ref()),
+            VersionSide::Before => before.or(after),
+            VersionSide::After => after.or(before),
         }
+    }
+
+    fn compared_version(&self, side: VersionSide, cx: &App) -> Option<FileVersion> {
+        self.store
+            .read(cx)
+            .opened_diff()?
+            .versions
+            .as_ref()?
+            .get(side)
+            .cloned()
+    }
+
+    fn copy_version(&mut self, side: VersionSide, form: ClipboardForm, cx: &mut Context<Self>) {
+        let Some(version) = self.compared_version(side, cx) else {
+            return;
+        };
+        self.copied = None;
+        let copied = self
+            .store
+            .update(cx, |store, cx| store.copy_file_version(version, form, cx));
+        self.copied_reset = cx.spawn(async move |panel, cx| {
+            if !copied.await {
+                return;
+            }
+            panel
+                .update(cx, |panel, cx| {
+                    panel.copied = Some(side);
+                    cx.notify();
+                })
+                .ok();
+            cx.background_executor().timer(COPIED_FEEDBACK).await;
+            panel
+                .update(cx, |panel, cx| {
+                    panel.copied = None;
+                    cx.notify();
+                })
+                .ok();
+        });
+    }
+
+    fn save_version(&mut self, side: VersionSide, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(version) = self.compared_version(side, cx) else {
+            return;
+        };
+        let store = self.store.clone();
+        let name = version.file_name().to_string();
+        pick_save_path(name, window, cx, move |target, _, cx| {
+            let version = version.clone();
+            store.update(cx, |store, cx| store.save_file_version(version, target, cx));
+        });
+    }
+
+    fn copy_button(
+        &self,
+        side: VersionSide,
+        form: ClipboardForm,
+        label: &'static str,
+        cx: &Context<Self>,
+    ) -> Button {
+        let copied = self.copied == Some(side);
+        let (id, tooltip) = match side {
+            VersionSide::Before => ("copy-before", "Copy the version before the change"),
+            VersionSide::After => ("copy-after", "Copy the version after the change"),
+        };
+        Button::new(id)
+            .cursor_pointer()
+            .small()
+            .icon(if copied {
+                IconName::Check
+            } else {
+                IconName::Copy
+            })
+            .label(if copied { "Copied" } else { label })
+            .tooltip(tooltip)
+            .on_click(cx.listener(move |panel, _, _, cx| panel.copy_version(side, form, cx)))
+    }
+
+    fn save_button(&self, side: VersionSide, label: &'static str, cx: &Context<Self>) -> Button {
+        let id = match side {
+            VersionSide::Before => "save-before",
+            VersionSide::After => "save-after",
+        };
+        Button::new(id)
+            .cursor_pointer()
+            .small()
+            .icon(IconName::Download)
+            .label(label)
+            .on_click(cx.listener(move |panel, _, window, cx| panel.save_version(side, window, cx)))
+    }
+
+    fn version_action(
+        &self,
+        side: VersionSide,
+        shown: &PreviewSide,
+        save_label: &'static str,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        self.compared_version(side, cx)?;
+        match shown.content {
+            PreviewContent::Unreadable(_) => None,
+            PreviewContent::Image(_) if CLIPBOARD_HOLDS_IMAGES => Some(
+                self.copy_button(side, ClipboardForm::Image, "Copy", cx)
+                    .into_any_element(),
+            ),
+            _ => Some(self.save_button(side, save_label, cx).into_any_element()),
+        }
+    }
+
+    fn shows_text_versions(&self, cx: &Context<Self>) -> bool {
+        matches!(self.content, DiffContent::Ready)
+            && !self.shows_preview()
+            && self.conflicted_path(cx).is_none()
+    }
+
+    fn text_copy_button(
+        &self,
+        side: VersionSide,
+        label: &'static str,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        self.compared_version(side, cx)?;
+        Some(
+            self.copy_button(side, ClipboardForm::Text, label, cx)
+                .ghost(),
+        )
+    }
+
+    fn render_side_headers(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.layout != DiffLayout::Split || !self.shows_text_versions(cx) {
+            return None;
+        }
+        let palette = Palette::of(cx);
+        let header = |side: VersionSide, label: &'static str| {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pl_3()
+                .pr_1()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(label),
+                )
+                .children(
+                    self.text_copy_button(side, "Copy", cx)
+                        .map(|button| button.xsmall()),
+                )
+        };
+        Some(
+            h_flex()
+                .h(px(SIDE_HEADER_HEIGHT))
+                .flex_shrink_0()
+                .bg(palette.canvas)
+                .border_b_1()
+                .border_color(palette.separator)
+                .child(header(VersionSide::Before, "Before"))
+                .child(div().w(px(1.)).h_full().bg(palette.separator))
+                .child(header(VersionSide::After, "After"))
+                .into_any_element(),
+        )
     }
 
     fn show_document(&mut self, cx: &mut Context<Self>) {
@@ -854,7 +1100,7 @@ impl DiffPanel {
             .as_ref()
             .filter(|preview| preview.shows_documents())
             .and_then(|preview| self.chosen_side(preview))
-            .and_then(|side| match &side.content {
+            .and_then(|(_, side)| match &side.content {
                 PreviewContent::Document(document) => Some(document.clone()),
                 _ => None,
             });
@@ -877,7 +1123,7 @@ impl DiffPanel {
         if !preview.shows_documents() || preview.before.is_none() || preview.after.is_none() {
             return None;
         }
-        let choose = |side: DocumentSide| {
+        let choose = |side: VersionSide| {
             cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| {
                 panel.document_side = side;
                 panel.show_document(cx);
@@ -888,21 +1134,27 @@ impl DiffPanel {
             SegmentedControl::new()
                 .segment_named(
                     "Before".to_string(),
-                    self.document_side == DocumentSide::Before,
-                    choose(DocumentSide::Before),
+                    self.document_side == VersionSide::Before,
+                    choose(VersionSide::Before),
                 )
                 .segment_named(
                     "After".to_string(),
-                    self.document_side == DocumentSide::After,
-                    choose(DocumentSide::After),
+                    self.document_side == VersionSide::After,
+                    choose(VersionSide::After),
                 ),
         )
     }
 
-    fn render_document(&self, preview: &FilePreview, palette: &Palette) -> AnyElement {
-        let Some(side) = self.chosen_side(preview) else {
+    fn render_document(
+        &self,
+        preview: &FilePreview,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some((version, side)) = self.chosen_side(preview) else {
             return div().into_any_element();
         };
+        let action = self.version_action(version, side, SAVE_LABEL, cx);
         let body = match (&side.content, &self.document) {
             (PreviewContent::Document(_), Some((_, view))) => view.clone().into_any_element(),
             (content, _) => h_flex()
@@ -921,7 +1173,13 @@ impl DiffPanel {
                     .py_3()
                     .border_t_1()
                     .border_color(palette.separator)
-                    .child(side_caption("open-document", side, &self.store, palette)),
+                    .child(side_caption(
+                        "open-document",
+                        side,
+                        action,
+                        &self.store,
+                        palette,
+                    )),
             )
             .into_any_element()
     }
@@ -994,11 +1252,18 @@ impl Render for DiffPanel {
                 Some(path) => Some(self.render_conflict_bar(&path, cx)),
                 None => self.render_toolbar(cx),
             })
+            .children(self.render_side_headers(cx))
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .overflow_hidden()
+                    .capture_any_mouse_down(
+                        cx.listener(|panel, event, _, cx| panel.note_clicked_side(event, cx)),
+                    )
+                    .capture_action(cx.listener(|panel, _: &SelectAll, window, cx| {
+                        panel.select_clicked_side(window, cx)
+                    }))
                     .child(body)
                     .child(self.track_viewport()),
             );
@@ -1108,7 +1373,24 @@ mod tests {
             row_height: px(20.),
             hunks: hunks.into(),
             first_hunk: None,
+            bounds: Bounds::default(),
         }
+    }
+
+    #[test]
+    fn finds_the_side_under_the_pointer_in_the_split_layout() {
+        let bounds = Bounds {
+            origin: gpui_kit::point(px(250.), px(240.)),
+            size: gpui_kit::size(px(970.), px(700.)),
+        };
+        let at = |x: f32, y: f32| side_under(bounds, gpui_kit::point(px(x), px(y)));
+
+        assert_eq!(at(260., 300.), Some(DiffSide::Original));
+        assert_eq!(at(734., 900.), Some(DiffSide::Original));
+        assert_eq!(at(736., 300.), Some(DiffSide::Modified));
+        assert_eq!(at(1210., 939.), Some(DiffSide::Modified));
+        assert_eq!(at(240., 300.), None);
+        assert_eq!(at(500., 200.), None);
     }
 
     fn viewport_with_hunk(hunk: &Hunk, rows_above_hunk: f32) -> DiffViewport {

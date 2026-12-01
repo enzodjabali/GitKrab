@@ -26,8 +26,8 @@ mod tag;
 pub mod test_support;
 
 pub use blame::{Blame, BlameCommit, WorkingFileStamp};
-pub use blob::{FileVersion, VersionBytes};
-pub use branch::ResetMode;
+pub use blob::{FileVersion, SaveTarget, VersionBytes};
+pub use branch::{RemoteBranchCheckout, ResetMode};
 pub use changes::DiscardSnapshot;
 pub use conflict::{ConflictSide, PendingOperation};
 pub use error::{GitError, GitResult};

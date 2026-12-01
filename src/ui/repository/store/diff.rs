@@ -27,6 +27,7 @@ pub struct OpenedDiff {
     pub not_text: bool,
     pub deleting_side: Option<ConflictSide>,
     pub preview: Option<Arc<FilePreview>>,
+    pub versions: Option<PreviewVersions>,
     pub(super) working_file: Option<WorkingFileStamp>,
 }
 
@@ -40,6 +41,7 @@ impl OpenedDiff {
             not_text: false,
             deleting_side: None,
             preview: None,
+            versions: None,
             working_file: None,
         }
     }
@@ -214,6 +216,9 @@ impl RepositoryStore {
         let svg_renderer = cx.svg_renderer();
         let previous = opened.parsed.clone();
         let conflicted_path = (source == DiffSource::Conflict).then(|| change.path.clone());
+        if let Some(opened) = &mut self.opened_diff {
+            opened.versions = versions.clone();
+        }
         cx.spawn(async move |store, cx| {
             let loaded: GitResult<(LoadedPatch, Option<ParsedPatch>, PreviewUpdate)> = cx
                 .background_spawn(async move {

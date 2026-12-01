@@ -20,7 +20,8 @@ use gpui_kit::{
     anchored, canvas, deferred, div, point, px, uniform_list,
 };
 
-use crate::git::{ChangeKind, WorkingStatus};
+use crate::avatars::{AuthorOrigin, AvatarStore, Forge};
+use crate::git::{ChangeKind, Commit, WorkingStatus};
 use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
 use crate::settings::{Preferences, SettingsStore};
@@ -28,7 +29,8 @@ use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
 use crate::ui::clickable::Clickable;
 use crate::ui::repository::graph_canvas::{
-    BAND_INSET, Connector, GraphColumn, NodeKind, ROW_HEIGHT, RowPainter, Segment, lanes_width,
+    BAND_INSET, Connector, GraphColumn, NODE_AVATAR_DIAMETER, NODE_DIAMETER, NodeKind, ROW_HEIGHT,
+    RowPainter, Segment, lanes_width,
 };
 use crate::ui::repository::label_list::{
     LabelList, LabelRow, Pending, remotes_tooltip, trailing_icons,
@@ -54,6 +56,7 @@ const LABEL_HEIGHT: f32 = ROW_HEIGHT - BAND_INSET * 2.;
 const TIME_WIDTH: f32 = 110.;
 const DATE_HEIGHT: f32 = 18.;
 const DATE_RIGHT: f32 = 12.;
+const LIST_TOP_INSET: f32 = DATE_HEIGHT / 2. + 1.;
 const SCROLLBAR_HEIGHT: f32 = 10.;
 const SCROLLBAR_THUMB_HEIGHT: f32 = 6.;
 const SCROLLBAR_IDLE_AMOUNT: f32 = 0.45;
@@ -540,6 +543,7 @@ impl GraphView {
         let listed = self.label_list.shown().map(|shown| shown.index);
         let list_room = window.viewport_size().height - px(WINDOW_MARGIN * 2.);
         let summary_focused = self.summary_input.focus_handle(cx).is_focused(window);
+        let forge = Forge::of_remotes(&snapshot.remotes);
         range
             .filter_map(|index| {
                 let row = snapshot.rows.get(index)?;
@@ -549,6 +553,15 @@ impl GraphView {
                     search.is_active() && !row.id().is_some_and(|id| search.contains(id));
                 content.list_room = (listed == Some(index)).then_some(list_room);
                 content.dotted = working_line.and_then(|line| line.segment(index));
+                if let (NodeKind::Author(email, image), Some(commit)) =
+                    (&mut content.node, row.id())
+                {
+                    let origin = AuthorOrigin {
+                        forge: forge.as_ref(),
+                        commit,
+                    };
+                    *image = AvatarStore::for_author(email, Some(origin), NODE_AVATAR_DIAMETER, cx);
+                }
                 let summary_field = matches!(row, HistoryRow::WorkingTree)
                     .then(|| self.render_summary_field(index, summary_focused, &palette, cx));
                 Some(self.render_row(row, content, summary_field, layout, &palette, cx))
@@ -569,6 +582,14 @@ impl GraphView {
         let selected = content.selected;
         let listed = content.list_room.is_some();
         let lane_color = palette.lane(content.graph.lane);
+        let author = match row {
+            HistoryRow::Commit { commit, .. } | HistoryRow::Stash { commit, .. } => {
+                let (node_x, _) = layout.column.node_x(content.graph.lane);
+                let left = layout.labels_width + node_x - px(NODE_DIAMETER / 2.);
+                Some((left, SharedString::from(author_tooltip(commit))))
+            }
+            HistoryRow::WorkingTree => None,
+        };
         let graph_width = layout.column.width;
         let labels =
             self.render_labels(row, &content, layout.labels_width, lane_color, palette, cx);
@@ -577,7 +598,7 @@ impl GraphView {
             strong: content.labels.iter().any(|label| label.is_current),
         });
         let date = (layout.shows_time && content.starts_period)
-            .then(|| render_date(content.period.clone(), index == 0, palette));
+            .then(|| render_date(content.period.clone(), palette));
         let painter = RowPainter {
             graph: content.graph,
             node: content.node,
@@ -626,6 +647,16 @@ impl GraphView {
                 .h_full()
                 .w(layout.labels_width + graph_width),
             )
+            .children(author.map(|(left, tooltip)| {
+                div()
+                    .id(("author", index))
+                    .absolute()
+                    .top(px((ROW_HEIGHT - NODE_DIAMETER) / 2.))
+                    .left(left)
+                    .size(px(NODE_DIAMETER))
+                    .rounded_full()
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            }))
             .child(labels)
             .child(div().w(graph_width).h_full().flex_shrink_0())
             .child(
@@ -855,6 +886,7 @@ impl Render for GraphView {
                     .child(
                         uniform_list("commit-rows", count, cx.processor(Self::render_rows))
                             .track_scroll(&self.scroll_handle)
+                            .pt(px(LIST_TOP_INSET))
                             .size_full(),
                     )
                     .vertical_scrollbar(&self.scroll_handle)
@@ -1461,7 +1493,7 @@ impl RowContent {
                 let node = if commit.is_merge() {
                     NodeKind::Merge
                 } else {
-                    NodeKind::Author(commit.author_email.clone().into())
+                    NodeKind::Author(commit.author_email.clone().into(), None)
                 };
                 (node, labels.clone(), commit.summary.clone().into(), None)
             }
@@ -1592,19 +1624,27 @@ fn render_more_labels(
         .child(format!("+{count}"))
 }
 
-fn render_date(
-    period: SharedString,
-    first_row: bool,
-    palette: &Palette,
-) -> impl IntoElement + use<> {
-    let top = if first_row {
-        (ROW_HEIGHT - DATE_HEIGHT) / 2.
+fn author_tooltip(commit: &Commit) -> String {
+    let author = format!("{} <{}>", commit.author_name, commit.author_email);
+    if commit.committer_name == commit.author_name && commit.committer_email == commit.author_email
+    {
+        author
     } else {
-        (1. - DATE_HEIGHT) / 2.
-    };
+        format!(
+            "{author}\nCommitted by {} <{}>",
+            commit.committer_name, commit.committer_email
+        )
+    }
+}
+
+fn date_top() -> f32 {
+    (1. - DATE_HEIGHT) / 2.
+}
+
+fn render_date(period: SharedString, palette: &Palette) -> impl IntoElement + use<> {
     h_flex()
         .absolute()
-        .top(px(top))
+        .top(px(date_top()))
         .right(px(DATE_RIGHT))
         .h(px(DATE_HEIGHT))
         .px_1p5()
@@ -1798,6 +1838,40 @@ mod tests {
         assert_eq!(narrow.column.width, px(120.));
         assert!(narrow.column.is_clipped());
         assert!(!wide.column.is_clipped());
+    }
+
+    #[test]
+    fn the_avatar_names_the_author_and_a_different_committer() {
+        let mut commit = Commit {
+            author_name: "Ada Lovelace".to_string(),
+            author_email: "ada@example.com".to_string(),
+            committer_name: "Ada Lovelace".to_string(),
+            committer_email: "ada@example.com".to_string(),
+            id: "a".repeat(40),
+            parents: Vec::new(),
+            author_time: 0,
+            commit_time: 0,
+            summary: String::new(),
+            body: String::new(),
+        };
+        assert_eq!(author_tooltip(&commit), "Ada Lovelace <ada@example.com>");
+
+        commit.committer_name = "Bob".to_string();
+        commit.committer_email = "bob@example.com".to_string();
+        assert_eq!(
+            author_tooltip(&commit),
+            "Ada Lovelace <ada@example.com>\nCommitted by Bob <bob@example.com>"
+        );
+    }
+
+    #[test]
+    fn date_labels_of_neighbouring_rows_keep_apart_and_the_first_one_stays_whole() {
+        let top = |index: usize| LIST_TOP_INSET + index as f32 * ROW_HEIGHT + date_top();
+
+        assert!(top(0) >= 0.);
+        for index in 0..3 {
+            assert!(top(index) + DATE_HEIGHT + 8. <= top(index + 1));
+        }
     }
 
     #[test]

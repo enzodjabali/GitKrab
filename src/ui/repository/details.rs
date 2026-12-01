@@ -15,6 +15,7 @@ use gpui_kit::{
     Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
+use crate::avatars::Forge;
 use crate::git::{ChangeKind, Commit, FileChange, short_id};
 use crate::theme::Palette;
 use crate::time::local_date_time;
@@ -22,7 +23,7 @@ use crate::ui::avatar::Avatar;
 use crate::ui::clickable::Clickable;
 use crate::ui::repository::file_list::{change_color, change_icon, file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
-use crate::ui::repository::menus::file_view_items;
+use crate::ui::repository::menus::{file_view_items, folder_items};
 use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection};
 use crate::ui::segmented::SegmentedControl;
 
@@ -281,6 +282,8 @@ impl DetailsPanel {
                         depth,
                         expanded,
                     } => {
+                        let menu_store = self.store.clone();
+                        let menu_path = path.clone();
                         let path = path.clone();
                         folder_row(
                             ("details-folder", index),
@@ -292,6 +295,7 @@ impl DetailsPanel {
                         .on_click(
                             cx.listener(move |panel, _, _, cx| panel.toggle_folder(&path, cx)),
                         )
+                        .context_menu(move |menu, _, _| folder_items(menu, &menu_store, &menu_path))
                         .into_any_element()
                     }
                     FileRow::File {
@@ -337,6 +341,7 @@ impl DetailsPanel {
         let id = commit.id.clone();
         let parents = commit.parents.clone();
         let store = self.store.clone();
+        let forge = Forge::of_remotes(&self.store.read(cx).snapshot().remotes);
         v_flex()
             .flex_shrink_0()
             .child(
@@ -370,7 +375,11 @@ impl DetailsPanel {
                     .py_2()
                     .gap_3()
                     .items_start()
-                    .child(Avatar::new(commit.author_email.clone()).diameter(px(36.)))
+                    .child(
+                        Avatar::new(commit.author_email.clone())
+                            .commit(forge, commit.id.clone())
+                            .diameter(px(36.)),
+                    )
                     .child(
                         v_flex()
                             .flex_1()

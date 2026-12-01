@@ -13,15 +13,30 @@ const SETTINGS_DIRECTORY: &str = "gitrsui";
 const SETTINGS_FILE: &str = "settings.json";
 const CONFIG_DIRECTORY_VARIABLE: &str = "GITRSUI_CONFIG_DIR";
 const RECENT_REPOSITORIES_LIMIT: usize = 12;
+const SETTINGS_VERSION: u32 = 1;
+const PREVIOUS_AUTO_FETCH_MINUTES: u32 = 5;
 
 pub type ProfileId = u64;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub version: u32,
     pub profiles: Vec<Profile>,
     pub active_profile: Option<ProfileId>,
     pub preferences: Preferences,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            profiles: Vec::new(),
+            active_profile: None,
+            preferences: Preferences::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,19 +58,21 @@ pub struct Preferences {
     pub details_width: Option<u32>,
     pub labels_column_width: Option<u32>,
     pub graph_column_width: Option<u32>,
+    pub show_remote_avatars: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: Appearance::default(),
-            auto_fetch_minutes: 5,
+            auto_fetch_minutes: 1,
             show_sidebar: true,
             show_details: true,
             sidebar_width: None,
             details_width: None,
             labels_column_width: None,
             graph_column_width: None,
+            show_remote_avatars: true,
         }
     }
 }
@@ -70,6 +87,7 @@ pub struct Profile {
     pub tabs: Vec<TabEntry>,
     pub active_repository: Option<PathBuf>,
     pub recent_repositories: Vec<PathBuf>,
+    pub avatar: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -388,10 +406,20 @@ impl Settings {
             }
             Err(error) => return (Self::default(), Some(set_aside(path, error.to_string()))),
         };
-        match serde_json::from_str(&content) {
-            Ok(settings) => (settings, None),
+        match serde_json::from_str::<Self>(&content) {
+            Ok(settings) => (settings.upgraded(), None),
             Err(error) => (Self::default(), Some(set_aside(path, error.to_string()))),
         }
+    }
+
+    fn upgraded(mut self) -> Self {
+        if self.version < SETTINGS_VERSION
+            && self.preferences.auto_fetch_minutes == PREVIOUS_AUTO_FETCH_MINUTES
+        {
+            self.preferences.auto_fetch_minutes = Preferences::default().auto_fetch_minutes;
+        }
+        self.version = SETTINGS_VERSION;
+        self
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -446,6 +474,14 @@ impl Settings {
             profile.git_name = draft.git_name.trim().to_string();
             profile.git_email = draft.git_email.trim().to_string();
         }
+    }
+
+    pub fn set_profile_avatar(&mut self, id: ProfileId, avatar: Option<String>) -> Option<String> {
+        let profile = self.profile_mut(id)?;
+        if profile.avatar == avatar {
+            return None;
+        }
+        std::mem::replace(&mut profile.avatar, avatar)
     }
 
     pub fn remove_profile(&mut self, id: ProfileId) {
@@ -597,12 +633,15 @@ fn set_aside(path: &Path, reason: String) -> LoadProblem {
     LoadProblem::Unreadable(reason)
 }
 
-fn settings_path() -> PathBuf {
-    let directory = std::env::var_os(CONFIG_DIRECTORY_VARIABLE)
+pub fn config_directory() -> PathBuf {
+    std::env::var_os(CONFIG_DIRECTORY_VARIABLE)
         .map(PathBuf::from)
         .or_else(|| dirs::config_dir().map(|directory| directory.join(SETTINGS_DIRECTORY)))
-        .unwrap_or_else(|| PathBuf::from("."));
-    directory.join(SETTINGS_FILE)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn settings_path() -> PathBuf {
+    config_directory().join(SETTINGS_FILE)
 }
 
 #[cfg(test)]
@@ -818,7 +857,62 @@ mod tests {
             serde_json::from_str(r#"{"profiles":[],"active_profile":null}"#).unwrap();
 
         assert_eq!(settings.preferences, Preferences::default());
-        assert_eq!(settings.preferences.auto_fetch_minutes, 5);
+        assert_eq!(settings.preferences.auto_fetch_minutes, 1);
+    }
+
+    fn upgraded(content: &str) -> Settings {
+        serde_json::from_str::<Settings>(content)
+            .unwrap()
+            .upgraded()
+    }
+
+    #[test]
+    fn settings_saved_with_the_previous_default_fetch_every_minute() {
+        let settings = upgraded(r#"{"preferences":{"auto_fetch_minutes":5}}"#);
+
+        assert_eq!(settings.preferences.auto_fetch_minutes, 1);
+        assert_eq!(settings.version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn settings_saved_before_the_upgrade_keep_any_other_fetch_interval() {
+        for minutes in [0, 1, 15, 30] {
+            let settings = upgraded(&format!(
+                r#"{{"preferences":{{"auto_fetch_minutes":{minutes}}}}}"#
+            ));
+            assert_eq!(settings.preferences.auto_fetch_minutes, minutes);
+        }
+    }
+
+    #[test]
+    fn settings_saved_after_the_upgrade_keep_five_minutes_when_chosen() {
+        let mut settings = Settings::default();
+        settings.preferences.auto_fetch_minutes = 5;
+        let saved = serde_json::to_string(&settings).unwrap();
+
+        assert!(saved.contains(r#""version":1"#));
+        assert_eq!(upgraded(&saved).preferences.auto_fetch_minutes, 5);
+    }
+
+    #[test]
+    fn upgrades_the_fetch_interval_once_when_loading_older_settings() {
+        let directory =
+            std::env::temp_dir().join(format!("gitrsui-upgraded-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::fs::write(&path, r#"{"preferences":{"auto_fetch_minutes":5}}"#).unwrap();
+
+        let (mut settings, problem) = Settings::load(&path);
+        assert_eq!(problem, None);
+        assert_eq!(settings.preferences.auto_fetch_minutes, 1);
+
+        settings.preferences.auto_fetch_minutes = 5;
+        settings.save(&path).unwrap();
+        let (reloaded, _) = Settings::load(&path);
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(reloaded.preferences.auto_fetch_minutes, 5);
     }
 
     #[test]
@@ -852,6 +946,47 @@ mod tests {
         assert_eq!(loaded.preferences.labels_column_width, Some(164));
         assert_eq!(loaded.preferences.graph_column_width, Some(520));
         assert_eq!(loaded.preferences.sidebar_width, Some(250));
+    }
+
+    #[test]
+    fn shows_remote_avatars_unless_turned_off() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"preferences":{"appearance":"light"}}"#).unwrap();
+        assert!(settings.preferences.show_remote_avatars);
+
+        let mut settings = settings;
+        settings.preferences.show_remote_avatars = false;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(!loaded.preferences.show_remote_avatars);
+    }
+
+    #[test]
+    fn keeps_a_profile_avatar_and_hands_back_the_one_it_replaces() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"profiles":[{"id":1,"name":"Work"}]}"#).unwrap();
+        assert_eq!(settings.profiles[0].avatar, None);
+
+        assert_eq!(
+            settings.set_profile_avatar(1, Some("a.png".to_string())),
+            None
+        );
+        assert_eq!(
+            settings.set_profile_avatar(1, Some("a.png".to_string())),
+            None
+        );
+        assert_eq!(
+            settings.set_profile_avatar(1, Some("b.png".to_string())),
+            Some("a.png".to_string())
+        );
+        assert_eq!(settings.set_profile_avatar(2, None), None);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.profiles[0].avatar.as_deref(), Some("b.png"));
+        assert_eq!(
+            settings.set_profile_avatar(1, None),
+            Some("b.png".to_string())
+        );
     }
 
     #[test]

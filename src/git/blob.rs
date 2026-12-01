@@ -21,6 +21,12 @@ pub struct FileVersion {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveTarget {
+    File(PathBuf),
+    Folder(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VersionBytes {
     pub size: u64,
     pub bytes: Option<Vec<u8>>,
@@ -105,6 +111,48 @@ impl Repository {
         std::fs::rename(&partial, &target)?;
         Ok(target)
     }
+
+    pub fn save_version(&self, version: &FileVersion, target: SaveTarget) -> GitResult<PathBuf> {
+        let target = match target {
+            SaveTarget::File(path) => path,
+            SaveTarget::Folder(folder) => unused_path(&folder, version.file_name()),
+        };
+        let Some(name) = version.object_name() else {
+            std::fs::copy(self.root().join(&version.path), &target)?;
+            return Ok(target);
+        };
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let partial = target.with_file_name(format!("{PARTIAL_PREFIX}{file_name}"));
+        let written = self
+            .git()
+            .args(["cat-file", "blob"])
+            .arg(&name)
+            .write_output(File::create(&partial)?);
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&partial);
+            return Err(error);
+        }
+        std::fs::rename(&partial, &target)?;
+        Ok(target)
+    }
+}
+
+fn unused_path(folder: &Path, name: &str) -> PathBuf {
+    let wanted = folder.join(name);
+    if !wanted.exists() {
+        return wanted;
+    }
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    (2..)
+        .map(|number| folder.join(format!("{stem} ({number}){extension}")))
+        .find(|candidate| !candidate.exists())
+        .unwrap_or(wanted)
 }
 
 fn read_file(path: &Path, limit: u64) -> GitResult<VersionBytes> {
@@ -245,6 +293,79 @@ mod tests {
             content(&test, &FileVersion::in_working_tree("exact.bin")).len(),
             LIMIT as usize
         );
+    }
+
+    fn scratch_folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("gitrsui-{name}-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn saves_a_stored_or_working_version_where_asked() {
+        let test = TestRepository::new();
+        let first = test.commit_file("dist/package.zip", "PK first\0", "Add the package");
+        test.commit_file("dist/package.zip", "PK second\0", "Rebuild the package");
+        test.write("dist/package.zip", "PK working\0");
+        let folder = scratch_folder("save");
+        let old = FileVersion::in_commit(&first, "dist/package.zip");
+        let working = FileVersion::in_working_tree("dist/package.zip");
+        let save = |version: &FileVersion, target| test.repository.save_version(version, target);
+
+        let chosen = save(&old, SaveTarget::File(folder.join("old.zip"))).unwrap();
+        let first_copy = save(&working, SaveTarget::Folder(folder.clone())).unwrap();
+        let second_copy = save(&old, SaveTarget::Folder(folder.clone())).unwrap();
+
+        assert_eq!(chosen, folder.join("old.zip"));
+        assert_eq!(first_copy, folder.join("package.zip"));
+        assert_eq!(second_copy, folder.join("package (2).zip"));
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"PK first\0");
+        assert_eq!(std::fs::read(&first_copy).unwrap(), b"PK working\0");
+        assert_eq!(std::fs::read(&second_copy).unwrap(), b"PK first\0");
+        let mut names: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["old.zip", "package (2).zip", "package.zip"]);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn leaves_nothing_behind_when_a_version_cannot_be_saved() {
+        let test = TestRepository::new();
+        test.commit_file("readme.md", "Hello\n", "Add the readme");
+        let folder = scratch_folder("save-missing");
+
+        let saved = test.repository.save_version(
+            &FileVersion::in_commit("HEAD", "missing.md"),
+            SaveTarget::Folder(folder.clone()),
+        );
+
+        assert!(saved.is_err());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn numbers_a_copy_instead_of_replacing_a_file() {
+        let folder = scratch_folder("unused");
+        std::fs::write(folder.join("logo.png"), b"taken").unwrap();
+        std::fs::write(folder.join("logo (2).png"), b"taken").unwrap();
+        std::fs::write(folder.join(".gitignore"), b"taken").unwrap();
+
+        assert_eq!(unused_path(&folder, "notes.txt"), folder.join("notes.txt"));
+        assert_eq!(
+            unused_path(&folder, "logo.png"),
+            folder.join("logo (3).png")
+        );
+        assert_eq!(
+            unused_path(&folder, ".gitignore"),
+            folder.join(".gitignore (2)")
+        );
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

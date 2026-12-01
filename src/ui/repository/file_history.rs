@@ -11,10 +11,12 @@ use gpui_kit::{
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
+use crate::avatars::Forge;
 use crate::git::{FileRevision, short_id};
 use crate::theme::Palette;
 use crate::time::{now, relative_time};
 use crate::ui::avatar::Avatar;
+use crate::ui::repository::menus::show_in_file_manager;
 use crate::ui::repository::store::{DiffSource, Loadable, RepositoryStore};
 
 pub const FILE_HISTORY_WIDTH: f32 = 320.;
@@ -52,11 +54,19 @@ impl FileHistoryList {
             _ => None,
         };
         let current_time = now();
+        let forge = Forge::of_remotes(&store.snapshot().remotes);
         range
             .filter_map(|index| {
                 let revision = revisions.get(index)?;
                 let selected = shown == Some(revision.commit.id.as_str());
-                Some(self.render_row(index, revision, selected, current_time, &palette, cx))
+                Some(self.render_row(
+                    index,
+                    revision,
+                    selected,
+                    (current_time, forge.as_ref()),
+                    &palette,
+                    cx,
+                ))
             })
             .collect()
     }
@@ -66,7 +76,7 @@ impl FileHistoryList {
         index: usize,
         revision: &FileRevision,
         selected: bool,
-        current_time: i64,
+        (current_time, forge): (i64, Option<&Forge>),
         palette: &Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -74,6 +84,7 @@ impl FileHistoryList {
         let hover = palette.hover;
         let store = self.store.clone();
         let id = commit.id.clone();
+        let path = revision.change.path.clone();
         h_flex()
             .id(("file-revision", index))
             .h(px(ROW_HEIGHT))
@@ -83,7 +94,11 @@ impl FileHistoryList {
             .cursor_pointer()
             .when(selected, |row| row.bg(palette.selection))
             .when(!selected, |row| row.hover(move |row| row.bg(hover)))
-            .child(Avatar::new(commit.author_email.clone()).diameter(px(26.)))
+            .child(
+                Avatar::new(commit.author_email.clone())
+                    .commit(forge.cloned(), commit.id.clone())
+                    .diameter(px(26.)),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -119,6 +134,7 @@ impl FileHistoryList {
                     .update(cx, |store, cx| store.open_file_revision(index, cx));
             }))
             .context_menu(move |menu, _, _| {
+                let shown = show_in_file_manager(&store, path.clone());
                 let store = store.clone();
                 let revealed = id.clone();
                 let copied = id.clone();
@@ -128,6 +144,7 @@ impl FileHistoryList {
                         store.update(cx, |store, cx| store.reveal_commit(id, cx));
                     }),
                 )
+                .item(shown)
                 .item(
                     PopupMenuItem::new("Copy the commit id").on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
