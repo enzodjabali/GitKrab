@@ -53,9 +53,8 @@ const SEARCH_MIN_WIDTH: f32 = 100.;
 const SEARCH_DELAY: Duration = Duration::from_millis(150);
 const UNMATCHED_OPACITY: f32 = 0.35;
 const LABEL_LIST_MAX_WIDTH: f32 = 400.;
-const LABEL_LIST_PADDING: f32 = 4.;
-const LABEL_LIST_INSET: f32 = LABEL_LIST_PADDING + 1.;
-const LABEL_LIST_GAP: f32 = 4.;
+const LABEL_LIST_INSET: f32 = 1.;
+const LABEL_LIST_GAP: f32 = 1.;
 const LABEL_LIST_PRIORITY: usize = 1;
 const WINDOW_MARGIN: f32 = 8.;
 
@@ -574,7 +573,7 @@ impl GraphView {
                 .min_w_0()
                 .gap_1()
                 .child(render_label(index, first, lane_color, palette, &self.store))
-                .when(others > 0, |labels| {
+                .when(others > 0 && content.list_room.is_none(), |labels| {
                     labels.child(render_more_labels(others, lane_color, palette))
                 })
                 .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
@@ -604,12 +603,10 @@ impl GraphView {
         let inset = px(LABEL_LIST_INSET);
         let list = v_flex()
             .id("label-list")
-            .items_start()
-            .p(px(LABEL_LIST_PADDING))
             .gap(px(LABEL_LIST_GAP))
-            .rounded_md()
+            .rounded_sm()
             .border_1()
-            .border_color(palette.raised)
+            .border_color(lane_color)
             .bg(palette.canvas)
             .shadow_md()
             .map(|list| {
@@ -653,6 +650,7 @@ impl GraphView {
             lane_color,
             palette,
             &self.store,
+            true,
         )
         .max_w(px(LABEL_LIST_MAX_WIDTH))
         .on_click(cx.listener(move |view, _, window, cx| view.select_row(index, window, cx)))
@@ -863,8 +861,8 @@ fn render_label(
     palette: &Palette,
     store: &Entity<RepositoryStore>,
 ) -> impl IntoElement + use<> {
-    let chip =
-        label_chip(("label", index), label, lane_color, palette, store).max_w(px(LABEL_MAX_WIDTH));
+    let chip = label_chip(("label", index), label, lane_color, palette, store, false)
+        .max_w(px(LABEL_MAX_WIDTH));
     if label.kind == RefLabelKind::DetachedHead {
         return chip.into_any_element();
     }
@@ -882,6 +880,7 @@ fn label_chip(
     lane_color: Hsla,
     palette: &Palette,
     store: &Entity<RepositoryStore>,
+    wide: bool,
 ) -> Stateful<Div> {
     let amount = if label.is_current { 0.5 } else { 0.25 };
     let text_color = if label.is_current {
@@ -913,7 +912,12 @@ fn label_chip(
         .when(label.is_current, |chip| {
             chip.child(Icon::new(IconName::Check).xsmall())
         })
-        .child(div().truncate().child(label.name.clone()))
+        .child(
+            div()
+                .when(wide, |name| name.flex_1())
+                .truncate()
+                .child(label.name.clone()),
+        )
         .children(
             trailing_icons(label)
                 .into_iter()
