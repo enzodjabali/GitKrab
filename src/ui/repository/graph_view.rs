@@ -736,8 +736,13 @@ impl GraphView {
                 .min_w_0()
                 .gap_1()
                 .child(render_label(index, first, lane_color, palette, &self.store))
-                .when(others > 0 && content.list_room.is_none(), |labels| {
-                    labels.child(render_more_labels(others, lane_color, palette))
+                .when(others > 0, |labels| {
+                    labels.child(
+                        div()
+                            .flex_shrink_0()
+                            .when(content.list_room.is_some(), |counter| counter.invisible())
+                            .child(render_more_labels(others, lane_color, palette)),
+                    )
                 })
                 .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                     view.point_labels(pointed.clone(), *hovered, cx)
