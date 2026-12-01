@@ -11,7 +11,7 @@ architecture=$2
 binary=$3
 output=$4
 root=$(cd "$(dirname "$0")/../.." && pwd)
-maintainer="Enzo DJABALI <enzo.djabali@giepointvision.fr>"
+maintainer="edj-labs"
 previous_package=gitrsui
 icon_sizes="16 24 32 48 64 128 256 512"
 

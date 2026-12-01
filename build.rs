@@ -5,6 +5,7 @@ use std::process::Command;
 
 const ICON: &str = "assets/brand/gitkrab.ico";
 const PRODUCT_NAME: &str = "GitKrab";
+const PUBLISHER: &str = "edj-labs";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -92,9 +93,11 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
+      VALUE "CompanyName", "{PUBLISHER}"
       VALUE "FileDescription", "{PRODUCT_NAME}"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "gitkrab"
+      VALUE "LegalCopyright", "Copyright (C) 2026 {PUBLISHER}"
       VALUE "OriginalFilename", "gitkrab.exe"
       VALUE "ProductName", "{PRODUCT_NAME}"
       VALUE "ProductVersion", "{version}"
