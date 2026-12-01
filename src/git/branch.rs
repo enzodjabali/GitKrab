@@ -135,7 +135,7 @@ impl Repository {
         })
     }
 
-    fn divergence(&self, local: &str, remote: &str) -> GitResult<(usize, usize)> {
+    pub fn divergence(&self, local: &str, remote: &str) -> GitResult<(usize, usize)> {
         let output = self
             .git()
             .args(["rev-list", "--left-right", "--count"])

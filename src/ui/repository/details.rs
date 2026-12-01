@@ -599,13 +599,7 @@ fn summary_group(kind: ChangeKind) -> ChangeKind {
 }
 
 fn action_button(id: &'static str, label: &'static str, colors: ActionColors, cx: &App) -> Button {
-    Button::new(id)
-        .flex_1()
-        .outline()
-        .custom(colors.button(cx))
-        .bg(colors.fill)
-        .border_color(colors.border)
-        .label(label)
+    colors.paint(Button::new(id).flex_1(), cx).label(label)
 }
 
 fn remaining_summary_length(summary: &str) -> i64 {

@@ -16,6 +16,7 @@ mod menu_entries;
 mod menus;
 mod pdf_view;
 mod pending_banner;
+mod push_banner;
 mod rebase_dialog;
 mod reference_drop;
 mod sidebar;
@@ -40,10 +41,11 @@ use crate::watcher::RepositoryWatcher;
 use changes_panel::ChangesPanel;
 pub use commands::RepositoryCommand;
 use details::DetailsPanel;
-use dialogs::{open_force_push_dialog, open_upstream_dialog};
+use dialogs::open_upstream_dialog;
 use diff_panel::DiffPanel;
 use graph_view::GraphView;
 use pending_banner::render_pending_banner;
+use push_banner::render_push_banner;
 use sidebar::Sidebar;
 pub use store::forget_opened_files;
 use store::{RepositoryStore, Selection, StoreEvent};
@@ -229,18 +231,6 @@ impl RepositoryView {
             StoreEvent::UpstreamNeeded(branch) => {
                 open_upstream_dialog(self.store.clone(), branch.clone(), window, cx);
             }
-            StoreEvent::PushRejected {
-                target,
-                set_upstream,
-            } => {
-                open_force_push_dialog(
-                    self.store.clone(),
-                    target.clone(),
-                    *set_upstream,
-                    window,
-                    cx,
-                );
-            }
             StoreEvent::MessageEditRequested(commit) => {
                 SettingsStore::update_preferences(cx, |preferences| {
                     preferences.show_details = true;
@@ -328,6 +318,7 @@ impl Render for RepositoryView {
             .size_full()
             .child(render_toolbar(&self.store, cx))
             .children(render_pending_banner(&self.store, cx))
+            .children(render_push_banner(&self.store, cx))
             .child(div().flex_1().overflow_hidden().child(panels))
     }
 }

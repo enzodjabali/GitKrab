@@ -107,31 +107,6 @@ pub fn open_create_branch_dialog(
     });
 }
 
-pub fn open_force_push_dialog(
-    store: Entity<RepositoryStore>,
-    target: PushTarget,
-    set_upstream: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        let store = store.clone();
-        let target = target.clone();
-        alert
-            .title("The push was rejected")
-            .description(format!(
-                "{}/{} has commits that {} does not have. Pull first, or force the push and replace them.",
-                target.remote, target.remote_branch, target.branch
-            ))
-            .footer(destructive_footer("Force push"))
-            .on_ok(move |_, _, cx| {
-                let target = target.clone();
-                store.update(cx, |store, cx| store.push_to(target, set_upstream, true, cx));
-                true
-            })
-    });
-}
-
 pub fn open_upstream_dialog(
     store: Entity<RepositoryStore>,
     branch: String,
