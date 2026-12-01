@@ -7,6 +7,7 @@ mod git;
 mod graph;
 mod graphics;
 mod history;
+mod pdf;
 mod settings;
 mod theme;
 mod time;

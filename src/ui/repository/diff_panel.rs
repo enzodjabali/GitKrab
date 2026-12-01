@@ -18,13 +18,17 @@ use gpui_kit::{
 };
 
 use crate::git::{ConflictSide, Hunk, HunkLine, HunkSide, short_id};
+use crate::pdf::Document;
 use crate::theme::{Palette, code_font_size};
 use crate::ui::clickable::Clickable;
 use crate::ui::repository::blame_view::BlameView;
 use crate::ui::repository::file_history::FileHistoryList;
 use crate::ui::repository::file_list::{change_color, change_icon};
-use crate::ui::repository::file_preview::render_file_preview;
-use crate::ui::repository::store::{DiffSource, FilePreview, FileView, RepositoryStore};
+use crate::ui::repository::file_preview::{notice, render_file_preview, side_caption};
+use crate::ui::repository::pdf_view::PdfView;
+use crate::ui::repository::store::{
+    DiffSource, FilePreview, FileView, PreviewContent, PreviewSide, RepositoryStore,
+};
 use crate::ui::segmented::SegmentedControl;
 
 const HUNK_CONTEXT_LINES: usize = 3;
@@ -35,6 +39,12 @@ enum DiffLayout {
     Hunks,
     Inline,
     Split,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentSide {
+    Before,
+    After,
 }
 
 enum DiffContent {
@@ -153,6 +163,8 @@ pub struct DiffPanel {
     content: DiffContent,
     preview: Option<Arc<FilePreview>>,
     prefers_text: bool,
+    document_side: DocumentSide,
+    document: Option<(Arc<Document>, Entity<PdfView>)>,
     painted_images: Vec<Arc<RenderImage>>,
     file: Option<(String, DiffSource)>,
     shown: Option<(String, DiffSource)>,
@@ -192,6 +204,8 @@ impl DiffPanel {
             content: DiffContent::Loading,
             preview: None,
             prefers_text: false,
+            document_side: DocumentSide::After,
+            document: None,
             painted_images: Vec::new(),
             file: None,
             shown: None,
@@ -252,6 +266,7 @@ impl DiffPanel {
         let file = opened.map(|opened| (opened.change.path.clone(), opened.source.clone()));
         if file != self.file {
             self.prefers_text = false;
+            self.document_side = DocumentSide::After;
             self.file = file.clone();
         }
         let shown = file.filter(|_| matches!(content, DiffContent::Ready));
@@ -279,6 +294,7 @@ impl DiffPanel {
             cx.drop_image(image, None);
         }
         self.preview = preview;
+        self.show_document(cx);
         self.state
             .update(cx, |state, cx| state.set_files(files, cx));
         self.apply_layout(is_conflict, cx);
@@ -742,7 +758,15 @@ impl DiffPanel {
             .border_b_1()
             .border_color(palette.separator);
         if self.shows_preview() {
-            return preview_switch.map(|switch| bar.child(switch).into_any_element());
+            let document_switch = self.render_document_switch(cx);
+            if preview_switch.is_none() && document_switch.is_none() {
+                return None;
+            }
+            return Some(
+                bar.children(document_switch)
+                    .children(preview_switch)
+                    .into_any_element(),
+            );
         }
         let layout = self.layout;
         let choose = |target: DiffLayout| {
@@ -811,9 +835,95 @@ impl DiffPanel {
             .map(|opened| opened.change.file_name().to_string())
             .unwrap_or_default();
         match &self.preview {
+            Some(preview) if preview.shows_documents() => self.render_document(preview, &palette),
             Some(preview) => render_file_preview(preview, &name, &self.store, &palette),
             None => div().into_any_element(),
         }
+    }
+
+    fn chosen_side<'a>(&self, preview: &'a FilePreview) -> Option<&'a PreviewSide> {
+        match self.document_side {
+            DocumentSide::Before => preview.before.as_ref().or(preview.after.as_ref()),
+            DocumentSide::After => preview.after.as_ref().or(preview.before.as_ref()),
+        }
+    }
+
+    fn show_document(&mut self, cx: &mut Context<Self>) {
+        let wanted = self
+            .preview
+            .as_ref()
+            .filter(|preview| preview.shows_documents())
+            .and_then(|preview| self.chosen_side(preview))
+            .and_then(|side| match &side.content {
+                PreviewContent::Document(document) => Some(document.clone()),
+                _ => None,
+            });
+        match wanted {
+            Some(document)
+                if self
+                    .document
+                    .as_ref()
+                    .is_some_and(|(shown, _)| Arc::ptr_eq(shown, &document)) => {}
+            Some(document) => {
+                let view = cx.new(|cx| PdfView::new(document.clone(), cx));
+                self.document = Some((document, view));
+            }
+            None => self.document = None,
+        }
+    }
+
+    fn render_document_switch(&self, cx: &Context<Self>) -> Option<SegmentedControl> {
+        let preview = self.preview.as_ref()?;
+        if !preview.shows_documents() || preview.before.is_none() || preview.after.is_none() {
+            return None;
+        }
+        let choose = |side: DocumentSide| {
+            cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| {
+                panel.document_side = side;
+                panel.show_document(cx);
+                cx.notify();
+            })
+        };
+        Some(
+            SegmentedControl::new()
+                .segment_named(
+                    "Before".to_string(),
+                    self.document_side == DocumentSide::Before,
+                    choose(DocumentSide::Before),
+                )
+                .segment_named(
+                    "After".to_string(),
+                    self.document_side == DocumentSide::After,
+                    choose(DocumentSide::After),
+                ),
+        )
+    }
+
+    fn render_document(&self, preview: &FilePreview, palette: &Palette) -> AnyElement {
+        let Some(side) = self.chosen_side(preview) else {
+            return div().into_any_element();
+        };
+        let body = match (&side.content, &self.document) {
+            (PreviewContent::Document(_), Some((_, view))) => view.clone().into_any_element(),
+            (content, _) => h_flex()
+                .size_full()
+                .justify_center()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child(notice(content).unwrap_or_else(|| side.description.clone().into()))
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                div()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(palette.separator)
+                    .child(side_caption("open-document", side, &self.store, palette)),
+            )
+            .into_any_element()
     }
 
     fn take_images_not_in(&mut self, kept: &[Arc<RenderImage>]) -> Vec<Arc<RenderImage>> {

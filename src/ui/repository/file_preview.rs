@@ -121,6 +121,15 @@ fn side_details(side: &PreviewSide) -> String {
             image.height,
             format_size(side.size)
         ),
+        PreviewContent::Document(document) => format!(
+            "{}, {}, {}",
+            side.description,
+            match document.page_count {
+                1 => "1 page".to_string(),
+                count => format!("{count} pages"),
+            },
+            format_size(side.size)
+        ),
         _ => format!("{}, {}", side.description, format_size(side.size)),
     }
 }
@@ -261,11 +270,11 @@ fn card_icon(side: &PreviewSide) -> IconName {
     }
 }
 
-fn notice(content: &PreviewContent) -> Option<SharedString> {
+pub fn notice(content: &PreviewContent) -> Option<SharedString> {
     match content {
         PreviewContent::TooLarge => Some("This file is too large to be previewed".into()),
         PreviewContent::Unreadable(message) => Some(message.clone().into()),
-        PreviewContent::Image(_) | PreviewContent::Binary => None,
+        PreviewContent::Image(_) | PreviewContent::Document(_) | PreviewContent::Binary => None,
     }
 }
 

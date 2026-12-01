@@ -13,6 +13,7 @@ mod graph_view;
 mod label_list;
 mod menu_entries;
 mod menus;
+mod pdf_view;
 mod pending_banner;
 mod rebase_dialog;
 mod reference_drop;
