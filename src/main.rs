@@ -2,6 +2,7 @@
 
 mod actions;
 mod brand;
+mod file_kind;
 mod git;
 mod graph;
 mod graphics;

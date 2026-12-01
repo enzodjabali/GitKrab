@@ -2148,6 +2148,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
+ "usvg 0.46.0",
 ]
 
 [[package]]

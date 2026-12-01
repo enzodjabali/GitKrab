@@ -19,4 +19,9 @@ use gpui_kit::App;
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     dialog::init(cx);
+    cx.on_app_quit(|_| {
+        repository::forget_opened_files();
+        async {}
+    })
+    .detach();
 }
