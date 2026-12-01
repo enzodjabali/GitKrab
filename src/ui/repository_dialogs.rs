@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::base::Root;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{field, v_form};
@@ -18,17 +19,38 @@ use crate::settings::SettingsStore;
 use crate::theme::Palette;
 use crate::ui::dialog::{TitleWithClose, confirm_footer};
 use crate::ui::folder_browser::pick_folder;
+use crate::ui::workspace::Workspace;
 
 const DIALOG_WIDTH: f32 = 520.;
 const DEFAULT_BRANCH: &str = "main";
 
 pub fn open_repository(path: &Path, window: &mut Window, cx: &mut App) {
-    match Repository::open(path) {
-        Ok(repository) => {
-            let location = repository.location().to_path_buf();
-            SettingsStore::update_profile(cx, |profile| profile.open_repository(&location));
-        }
-        Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
+    let path = path.to_path_buf();
+    window
+        .spawn(cx, async move |cx| {
+            let opened = cx
+                .background_spawn(async move { Repository::open(&path) })
+                .await;
+            cx.update(|window, cx| match opened {
+                Ok(repository) => show_repository(repository, window, cx),
+                Err(error) => window.push_notification(Notification::error(error.to_string()), cx),
+            })
+            .ok();
+        })
+        .detach();
+}
+
+fn show_repository(repository: Repository, window: &mut Window, cx: &mut App) {
+    let location = repository.location().to_path_buf();
+    SettingsStore::update_profile(cx, |profile| profile.open_repository(&location));
+    let workspace = Root::read(window, cx)
+        .view()
+        .clone()
+        .downcast::<Workspace>();
+    if let Ok(workspace) = workspace {
+        workspace.update(cx, |workspace, cx| {
+            workspace.add_opened(repository, window, cx)
+        });
     }
 }
 
@@ -248,7 +270,7 @@ impl CloneForm {
                     if form_is_shown {
                         window.close_dialog(cx);
                     }
-                    open_repository(repository.root(), window, cx);
+                    show_repository(repository, window, cx);
                 }
                 Err(error) if form_is_shown => {
                     form.update(cx, |form, cx| form.fail(error.to_string(), cx))
@@ -351,7 +373,7 @@ impl InitForm {
         });
         match created {
             Ok(repository) => {
-                open_repository(repository.root(), window, cx);
+                show_repository(repository, window, cx);
                 true
             }
             Err(error) => {

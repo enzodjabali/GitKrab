@@ -509,6 +509,16 @@ impl SettingsStore {
         }
     }
 
+    #[cfg(test)]
+    pub fn keep_in_memory(settings: Settings, cx: &mut App) {
+        cx.set_global(Self {
+            settings,
+            writer: None,
+            load_problem: None,
+            save_problem: None,
+        });
+    }
+
     pub fn problem(cx: &App) -> Option<&str> {
         let store = cx.global::<Self>();
         store
