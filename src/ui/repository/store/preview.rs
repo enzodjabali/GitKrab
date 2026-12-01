@@ -8,6 +8,7 @@ use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits}
 use crate::brand::APP_ID;
 use crate::file_kind::FileKind;
 use crate::git::{ChangeKind, Commit, FileChange, FileVersion, Repository, Stash, VersionBytes};
+use crate::pdf::Document;
 
 use super::{DiffSource, RepositoryStore, StoreEvent};
 
@@ -19,6 +20,7 @@ pub(super) struct PreviewLimits {
     bytes: u64,
     pixels: u64,
     texture_side: u32,
+    pages: usize,
 }
 
 impl PreviewLimits {
@@ -26,6 +28,7 @@ impl PreviewLimits {
         bytes: 64 * 1024 * 1024,
         pixels: 50_000_000,
         texture_side: 3072,
+        pages: 1000,
     };
 }
 
@@ -43,6 +46,7 @@ pub struct PreviewSide {
 
 pub enum PreviewContent {
     Image(PreviewImage),
+    Document(Arc<Document>),
     Binary,
     TooLarge,
     Unreadable(String),
@@ -74,6 +78,11 @@ impl FilePreview {
 
     pub fn shows_images(&self) -> bool {
         self.images().next().is_some()
+    }
+
+    pub fn shows_documents(&self) -> bool {
+        self.sides()
+            .any(|side| matches!(side.content, PreviewContent::Document(_)))
     }
 
     pub(super) fn versions(&self) -> PreviewVersions {
@@ -111,17 +120,19 @@ impl PreviewSide {
                 bytes: Some(bytes),
             }) => {
                 let kind = FileKind::of(&path, &bytes);
+                let description = kind.description(&path, &bytes);
                 let content = match kind {
                     FileKind::Image(format) => decode_image(&bytes, format, limits),
                     FileKind::Svg => decode_drawing(&bytes, svg_renderer, limits),
-                    FileKind::Pdf | FileKind::Other => PreviewContent::Binary,
+                    FileKind::Pdf => read_document(bytes, limits),
+                    FileKind::Other => PreviewContent::Binary,
                 };
-                (size, kind.description(&path, &bytes), content)
+                (size, description, content)
             }
             Ok(VersionBytes { size, bytes: None }) => {
                 let content = match FileKind::from_path(&path) {
-                    FileKind::Image(_) | FileKind::Svg => PreviewContent::TooLarge,
-                    FileKind::Pdf | FileKind::Other => PreviewContent::Binary,
+                    FileKind::Image(_) | FileKind::Svg | FileKind::Pdf => PreviewContent::TooLarge,
+                    FileKind::Other => PreviewContent::Binary,
                 };
                 (size, FileKind::Other.description(&path, &[]), content)
             }
@@ -215,6 +226,13 @@ fn decode_image(bytes: &[u8], format: ImageFormat, limits: PreviewLimits) -> Pre
         Ok(Some(image)) => PreviewContent::Image(image),
         Ok(None) => PreviewContent::TooLarge,
         Err(error) => unreadable_image(error),
+    }
+}
+
+fn read_document(bytes: Vec<u8>, limits: PreviewLimits) -> PreviewContent {
+    match Document::read(bytes, limits.pages) {
+        Ok(document) => PreviewContent::Document(Arc::new(document)),
+        Err(message) => PreviewContent::Unreadable(message),
     }
 }
 
@@ -317,6 +335,7 @@ impl RepositoryStore {
 mod tests {
     use super::*;
     use crate::git::test_support::TestRepository;
+    use crate::pdf::sample;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 128];
@@ -496,6 +515,50 @@ mod tests {
             PreviewVersions::of(&conflicted, &DiffSource::Conflict, None, None, Some("head")),
             None
         );
+    }
+
+    #[test]
+    fn reads_the_pages_of_both_versions_of_a_document() {
+        let test = TestRepository::new();
+        commit_bytes(
+            &test,
+            "docs/manual.pdf",
+            &sample::document(3),
+            "Add the manual",
+        );
+        let commit = commit_bytes(&test, "docs/manual.pdf", &sample::document(4), "Extend it");
+
+        let preview = load(
+            &test,
+            in_commit(
+                &change("docs/manual.pdf", None, ChangeKind::Modified),
+                &commit,
+            ),
+        );
+        let pages = |side: Option<&PreviewSide>| match &side?.content {
+            PreviewContent::Document(document) => Some(document.page_count),
+            _ => None,
+        };
+
+        assert!(preview.shows_documents());
+        assert_eq!(pages(preview.before.as_ref()), Some(3));
+        assert_eq!(pages(preview.after.as_ref()), Some(4));
+        assert_eq!(preview.after.as_ref().unwrap().description, "PDF document");
+        let too_large = load_with(
+            &test,
+            in_commit(
+                &change("docs/manual.pdf", None, ChangeKind::Modified),
+                &commit,
+            ),
+            PreviewLimits {
+                bytes: 100,
+                ..PreviewLimits::DEFAULT
+            },
+        );
+        assert!(matches!(
+            too_large.after.unwrap().content,
+            PreviewContent::TooLarge
+        ));
     }
 
     #[test]
