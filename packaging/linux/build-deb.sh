@@ -68,7 +68,7 @@ Architecture: $architecture
 Maintainer: $maintainer
 Installed-Size: $installed_size
 Depends: git, $libraries, libvulkan1, libwayland-client0
-Recommends: mesa-vulkan-drivers, xdg-utils
+Recommends: mesa-vulkan-drivers, xdg-utils, wl-clipboard, xclip
 Section: vcs
 Priority: optional
 Description: Desktop Git client with a visual commit graph
