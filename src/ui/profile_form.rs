@@ -1,20 +1,34 @@
+use std::path::PathBuf;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, Entity, EventEmitter, Focusable, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div,
+    SharedString, Styled, Subscription, Task, Window, div, px,
 };
 
+use crate::avatars::{AvatarChange, IMAGE_EXTENSIONS, read_avatar_file};
 use crate::settings::{Profile, ProfileDraft};
 use crate::theme::Palette;
+use crate::ui::avatar::Avatar;
+use crate::ui::folder_browser::pick_file;
 
-pub struct ProfileSubmitted(pub ProfileDraft);
+const AVATAR_PREVIEW_DIAMETER: f32 = 56.;
+const AVATAR_HINT: &str = "PNG, JPEG, GIF, WebP or BMP";
+
+pub struct ProfileSubmitted(pub ProfileDraft, pub AvatarChange);
 
 pub struct ProfileForm {
     name: Entity<InputState>,
     git_name: Entity<InputState>,
     git_email: Entity<InputState>,
+    saved_avatar: Option<String>,
+    avatar: AvatarChange,
+    reading_avatar: Option<Task<()>>,
+    avatar_error: Option<SharedString>,
     error: Option<SharedString>,
     submit_on_enter: bool,
     _subscriptions: Vec<Subscription>,
@@ -45,6 +59,10 @@ impl ProfileForm {
             name,
             git_name,
             git_email,
+            saved_avatar: profile.and_then(|profile| profile.avatar.clone()),
+            avatar: AvatarChange::Keep,
+            reading_avatar: None,
+            avatar_error: None,
             error: None,
             submit_on_enter: false,
             _subscriptions: subscriptions,
@@ -71,9 +89,54 @@ impl ProfileForm {
         self.error.is_none().then_some(draft)
     }
 
+    pub fn submission(&mut self, cx: &mut Context<Self>) -> Option<(ProfileDraft, AvatarChange)> {
+        let draft = self.validated_draft(cx)?;
+        Some((draft, self.avatar.clone()))
+    }
+
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        if let Some(draft) = self.validated_draft(cx) {
-            cx.emit(ProfileSubmitted(draft));
+        if let Some((draft, avatar)) = self.submission(cx) {
+            cx.emit(ProfileSubmitted(draft, avatar));
+        }
+    }
+
+    pub fn choose_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let form = cx.entity().downgrade();
+        pick_file(&IMAGE_EXTENSIONS, window, cx, move |path, _, cx| {
+            form.update(cx, |form, cx| form.read_avatar(path, cx)).ok();
+        });
+    }
+
+    pub fn read_avatar(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.avatar_error = None;
+        let reading = cx.background_spawn(async move { read_avatar_file(&path) });
+        self.reading_avatar = Some(cx.spawn(async move |form, cx| {
+            let read = reading.await;
+            form.update(cx, |form, cx| {
+                match read {
+                    Ok(avatar) => form.avatar = AvatarChange::Replace(avatar),
+                    Err(error) => form.avatar_error = Some(error.into()),
+                }
+                form.reading_avatar = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn remove_avatar(&mut self, cx: &mut Context<Self>) {
+        self.reading_avatar = None;
+        self.avatar_error = None;
+        self.avatar = AvatarChange::Remove;
+        cx.notify();
+    }
+
+    fn has_avatar(&self) -> bool {
+        match &self.avatar {
+            AvatarChange::Keep => self.saved_avatar.is_some(),
+            AvatarChange::Remove => false,
+            AvatarChange::Replace(_) => true,
         }
     }
 
@@ -100,22 +163,73 @@ impl ProfileForm {
     ) {
         match event {
             InputEvent::PressEnter { .. } if self.submit_on_enter => self.submit(cx),
-            InputEvent::Change if self.error.is_some() => {
+            InputEvent::Change => {
                 self.error = None;
                 cx.notify();
             }
             _ => {}
         }
     }
+
+    fn render_avatar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let palette = Palette::of(cx);
+        let email = self.git_email.read(cx).value().to_string();
+        let preview = Avatar::new(email).diameter(px(AVATAR_PREVIEW_DIAMETER));
+        let preview = match &self.avatar {
+            AvatarChange::Keep => preview.profile_file(self.saved_avatar.clone()),
+            AvatarChange::Remove => preview.image(None),
+            AvatarChange::Replace(avatar) => preview.image(Some(
+                avatar.images.for_diameter(AVATAR_PREVIEW_DIAMETER).clone(),
+            )),
+        };
+        let reading = self.reading_avatar.is_some();
+        let (hint, hint_color) = match &self.avatar_error {
+            Some(error) => (error.clone(), palette.danger),
+            None => (SharedString::from(AVATAR_HINT), palette.text_muted),
+        };
+        h_flex().gap_3().child(preview).child(
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("choose-avatar")
+                                .cursor_pointer()
+                                .small()
+                                .label("Choose image...")
+                                .loading(reading)
+                                .on_click(cx.listener(|form, _, window, cx| {
+                                    form.choose_avatar(window, cx);
+                                })),
+                        )
+                        .when(self.has_avatar(), |row| {
+                            row.child(
+                                Button::new("remove-avatar")
+                                    .cursor_pointer()
+                                    .small()
+                                    .ghost()
+                                    .label("Remove")
+                                    .on_click(cx.listener(|form, _, _, cx| {
+                                        form.remove_avatar(cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(div().text_xs().text_color(hint_color).child(hint)),
+        )
+    }
 }
 
 impl Render for ProfileForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
+        let avatar = self.render_avatar(cx);
         v_flex()
             .gap_3()
             .child(
                 v_form()
+                    .child(field().label("Avatar").child(avatar))
                     .child(field().label("Profile name").child(Input::new(&self.name)))
                     .child(
                         field()

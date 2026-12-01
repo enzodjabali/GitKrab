@@ -70,6 +70,7 @@ pub struct Profile {
     pub tabs: Vec<TabEntry>,
     pub active_repository: Option<PathBuf>,
     pub recent_repositories: Vec<PathBuf>,
+    pub avatar: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -448,6 +449,14 @@ impl Settings {
         }
     }
 
+    pub fn set_profile_avatar(&mut self, id: ProfileId, avatar: Option<String>) -> Option<String> {
+        let profile = self.profile_mut(id)?;
+        if profile.avatar == avatar {
+            return None;
+        }
+        std::mem::replace(&mut profile.avatar, avatar)
+    }
+
     pub fn remove_profile(&mut self, id: ProfileId) {
         self.profiles.retain(|profile| profile.id != id);
         if self.active_profile == Some(id) {
@@ -597,12 +606,15 @@ fn set_aside(path: &Path, reason: String) -> LoadProblem {
     LoadProblem::Unreadable(reason)
 }
 
-fn settings_path() -> PathBuf {
-    let directory = std::env::var_os(CONFIG_DIRECTORY_VARIABLE)
+pub fn config_directory() -> PathBuf {
+    std::env::var_os(CONFIG_DIRECTORY_VARIABLE)
         .map(PathBuf::from)
         .or_else(|| dirs::config_dir().map(|directory| directory.join(SETTINGS_DIRECTORY)))
-        .unwrap_or_else(|| PathBuf::from("."));
-    directory.join(SETTINGS_FILE)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn settings_path() -> PathBuf {
+    config_directory().join(SETTINGS_FILE)
 }
 
 #[cfg(test)]
@@ -852,6 +864,34 @@ mod tests {
         assert_eq!(loaded.preferences.labels_column_width, Some(164));
         assert_eq!(loaded.preferences.graph_column_width, Some(520));
         assert_eq!(loaded.preferences.sidebar_width, Some(250));
+    }
+
+    #[test]
+    fn keeps_a_profile_avatar_and_hands_back_the_one_it_replaces() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"profiles":[{"id":1,"name":"Work"}]}"#).unwrap();
+        assert_eq!(settings.profiles[0].avatar, None);
+
+        assert_eq!(
+            settings.set_profile_avatar(1, Some("a.png".to_string())),
+            None
+        );
+        assert_eq!(
+            settings.set_profile_avatar(1, Some("a.png".to_string())),
+            None
+        );
+        assert_eq!(
+            settings.set_profile_avatar(1, Some("b.png".to_string())),
+            Some("a.png".to_string())
+        );
+        assert_eq!(settings.set_profile_avatar(2, None), None);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.profiles[0].avatar.as_deref(), Some("b.png"));
+        assert_eq!(
+            settings.set_profile_avatar(1, None),
+            Some("b.png".to_string())
+        );
     }
 
     #[test]

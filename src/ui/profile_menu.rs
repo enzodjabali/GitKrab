@@ -11,6 +11,7 @@ use gpui_kit::{
     div, px,
 };
 
+use crate::avatars::AvatarStore;
 use crate::settings::{Profile, ProfileId, SettingsStore};
 use crate::theme::Palette;
 use crate::ui::avatar::Avatar;
@@ -18,6 +19,7 @@ use crate::ui::dialog::{TitleWithClose, confirm_footer, destructive_footer};
 use crate::ui::profile_form::ProfileForm;
 
 const DIALOG_WIDTH: f32 = 420.;
+const MENU_AVATAR_DIAMETER: f32 = 18.;
 
 #[derive(IntoElement)]
 pub struct ProfileMenu;
@@ -34,7 +36,7 @@ impl RenderOnce for ProfileMenu {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Avatar::new(profile.git_email.clone()).diameter(px(26.)))
+                    .child(Avatar::profile(profile).diameter(px(26.)))
                     .child(
                         v_flex()
                             .items_start()
@@ -58,10 +60,22 @@ impl RenderOnce for ProfileMenu {
                 let mut menu = menu.label("Profiles");
                 for profile in &settings.profiles {
                     let id = profile.id;
+                    let name = SharedString::from(profile.name.clone());
+                    let email = SharedString::from(profile.git_email.clone());
+                    let file = profile.avatar.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(profile.name.clone())
-                            .checked(active == Some(id))
-                            .on_click(move |_, _, cx| switch_profile(id, cx)),
+                        PopupMenuItem::element(move |_, _| {
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Avatar::new(email.clone())
+                                        .profile_file(file.clone())
+                                        .diameter(px(MENU_AVATAR_DIAMETER)),
+                                )
+                                .child(name.clone())
+                        })
+                        .checked(active == Some(id))
+                        .on_click(move |_, _, cx| switch_profile(id, cx)),
                     );
                 }
                 menu.separator()
@@ -110,17 +124,22 @@ pub fn open_profile_dialog(profile: Option<ProfileId>, window: &mut Window, cx: 
             .width(px(DIALOG_WIDTH))
             .child(form.clone())
             .on_ok(move |_, _, cx| {
-                let draft = submitted_form.update(cx, |form, cx| form.validated_draft(cx));
-                let Some(draft) = draft else {
+                let submission = submitted_form.update(cx, |form, cx| form.submission(cx));
+                let Some((draft, avatar)) = submission else {
                     return false;
                 };
-                SettingsStore::update(cx, |settings| match profile {
-                    Some(id) => settings.update_profile(id, &draft),
+                let id = SettingsStore::update(cx, |settings| match profile {
+                    Some(id) => {
+                        settings.update_profile(id, &draft);
+                        id
+                    }
                     None => {
                         let id = settings.add_profile(&draft);
                         settings.active_profile = Some(id);
+                        id
                     }
                 });
+                avatar.apply(id, cx);
                 true
             })
             .footer(confirm_footer("Save"))
@@ -167,7 +186,7 @@ fn profile_row(profile: &Profile, can_delete: bool, cx: &App) -> impl IntoElemen
         .p_2()
         .rounded_md()
         .bg(palette.panel_header)
-        .child(Avatar::new(profile.git_email.clone()).diameter(px(30.)))
+        .child(Avatar::profile(profile).diameter(px(30.)))
         .child(
             v_flex()
                 .flex_1()
@@ -222,7 +241,14 @@ fn confirm_profile_removal(id: ProfileId, window: &mut Window, cx: &mut App) {
             ))
             .footer(destructive_footer("Delete"))
             .on_ok(move |_, _, cx| {
-                SettingsStore::update(cx, |settings| settings.remove_profile(id));
+                let avatar = SettingsStore::update(cx, |settings| {
+                    let avatar = settings.set_profile_avatar(id, None);
+                    settings.remove_profile(id);
+                    avatar
+                });
+                if let Some(avatar) = avatar {
+                    AvatarStore::forget(avatar, cx);
+                }
                 true
             })
     });
