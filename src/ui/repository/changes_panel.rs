@@ -126,11 +126,28 @@ impl ChangesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, StoreEvent::Committed) {
-            self.amended_head = None;
-            self.draft = None;
-            self.loading_head_message = None;
-            self.set_message("", "", window, cx);
+        match event {
+            StoreEvent::Committed => {
+                self.amended_head = None;
+                self.draft = None;
+                self.loading_head_message = None;
+                self.set_message("", "", window, cx);
+            }
+            StoreEvent::SummaryChanged => {
+                let summary = self.store.read(cx).commit_summary().to_string();
+                if self.summary.read(cx).value() != summary {
+                    self.summary
+                        .update(cx, |input, cx| input.set_value(summary, window, cx));
+                    cx.notify();
+                }
+            }
+            StoreEvent::CommitRequested => {
+                let staged = self.staged_count(cx);
+                if commits_on_enter(staged, self.amending()) {
+                    self.commit(cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -148,7 +165,12 @@ impl ChangesPanel {
             InputEvent::PressEnter { .. } => {
                 self.description.focus_handle(cx).focus(window, cx);
             }
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                let summary = self.summary.read(cx).value().to_string();
+                self.store
+                    .update(cx, |store, cx| store.set_commit_summary(summary, cx));
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -180,6 +202,9 @@ impl ChangesPanel {
     ) {
         let summary = summary.to_string();
         let description = description.to_string();
+        self.store.update(cx, |store, cx| {
+            store.set_commit_summary(summary.clone(), cx)
+        });
         self.summary
             .update(cx, |input, cx| input.set_value(summary, window, cx));
         self.description
@@ -289,14 +314,14 @@ impl ChangesPanel {
     fn can_commit(&self, cx: &Context<Self>) -> bool {
         let store = self.store.read(cx);
         let (_, possible) = commit_label(&store.snapshot().status, self.amending());
-        possible && store.activity().is_none() && !self.summary.read(cx).value().trim().is_empty()
+        possible && store.activity().is_none() && !store.commit_summary().trim().is_empty()
     }
 
     fn commit(&mut self, cx: &mut Context<Self>) {
         if !self.can_commit(cx) {
             return;
         }
-        let summary = self.summary.read(cx).value().trim().to_string();
+        let summary = self.store.read(cx).commit_summary().trim().to_string();
         let description = self.description.read(cx).value().trim().to_string();
         let message = if description.is_empty() {
             summary
@@ -619,6 +644,10 @@ fn commit_label(status: &WorkingStatus, amending: bool) -> (SharedString, bool) 
     }
 }
 
+fn commits_on_enter(staged: usize, amending: bool) -> bool {
+    staged > 0 || amending
+}
+
 fn loaded_message(summary: &str, body: &str) -> (String, String) {
     (summary.trim().to_string(), body.trim().to_string())
 }
@@ -784,8 +813,75 @@ fn tinted_button(color: Hsla, text: Hsla, cx: &App) -> ButtonCustomVariant {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
+
     use super::*;
     use crate::git::test_support::TestRepository;
+    use crate::settings::{Settings, SettingsStore};
+    use crate::{theme, ui};
+
+    fn open_panel(
+        test: &TestRepository,
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Entity<RepositoryStore>,
+        Entity<ChangesPanel>,
+    ) {
+        cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            let store = cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx));
+            let shown = store.clone();
+            let (handle, panel) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| ChangesPanel::new(shown, window, cx))
+                })
+                .unwrap();
+            (handle, store, panel)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_summary_field_and_the_commit_summary_follow_each_other(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let (handle, store, panel) = open_panel(&test, cx);
+        let field = cx.read(|cx| panel.read(cx).summary.clone());
+        let summary =
+            |cx: &mut TestAppContext| cx.read(|cx| store.read(cx).commit_summary().to_string());
+
+        cx.update_window(handle, |_, window, cx| {
+            field.update(cx, |field, cx| {
+                field.set_value("Fix the parser", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(summary(cx), "Fix the parser");
+
+        store.update(cx, |store, cx| {
+            store.set_commit_summary("Reword the parser".to_string(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| field.read(cx).value().to_string()),
+            "Reword the parser"
+        );
+
+        store.update(cx, |_, cx| cx.emit(StoreEvent::Committed));
+        cx.run_until_parked();
+        assert_eq!(summary(cx), "");
+        assert_eq!(cx.read(|cx| field.read(cx).value().to_string()), "");
+    }
+
+    #[test]
+    fn enter_in_the_working_tree_field_never_stages_everything_by_itself() {
+        assert!(commits_on_enter(2, false));
+        assert!(commits_on_enter(0, true));
+        assert!(!commits_on_enter(0, false));
+    }
 
     fn change(path: &str, kind: ChangeKind) -> FileChange {
         FileChange {

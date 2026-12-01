@@ -6,27 +6,29 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::POPUP_PRIORITY;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, DismissEvent, Div, ElementId, Entity,
-    FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, anchored, canvas, deferred, div, point, px, uniform_list,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, DismissEvent, DispatchPhase, Div,
+    DragMoveEvent, ElementId, Empty, Entity, EntityId, FocusHandle, Focusable, HitboxBehavior,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window,
+    anchored, canvas, deferred, div, point, px, uniform_list,
 };
 
 use crate::git::{ChangeKind, WorkingStatus};
 use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
+use crate::settings::{Preferences, SettingsStore};
 use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
 use crate::ui::clickable::Clickable;
 use crate::ui::repository::graph_canvas::{
-    BAND_INSET, GraphColumn, NodeKind, ROW_HEIGHT, RowPainter,
+    BAND_INSET, Connector, GraphColumn, NodeKind, ROW_HEIGHT, RowPainter, Segment, lanes_width,
 };
 use crate::ui::repository::label_list::{
     LabelList, LabelRow, Pending, remotes_tooltip, trailing_icons,
@@ -35,14 +37,32 @@ use crate::ui::repository::menus::{
     branch_menu, commit_menu, remote_branch_menu, stash_menu, tag_menu, working_tree_menu,
 };
 use crate::ui::repository::reference_drop::{DraggedReference, with_reference_drop};
+use crate::ui::repository::saved_width;
 use crate::ui::repository::store::{RepositoryStore, StoreEvent};
 
 const LABELS_WIDTH: f32 = 200.;
 const LABELS_MIN_WIDTH: f32 = 48.;
+const LABELS_MAX_WIDTH: f32 = 600.;
+const GRAPH_DEFAULT_MIN_LANES: usize = 4;
+const GRAPH_DEFAULT_MAX_LANES: usize = 12;
+const GRAPH_MAX_WIDTH: f32 = 2400.;
 const MESSAGE_MIN_WIDTH: f32 = 150.;
+const HEADER_HEIGHT: f32 = 24.;
+const SEPARATOR_GRAB_WIDTH: f32 = 9.;
+const CONNECTOR_LEFT: f32 = 8.;
 const LABEL_HEIGHT: f32 = ROW_HEIGHT - BAND_INSET * 2.;
-const LABEL_MAX_WIDTH: f32 = 150.;
 const TIME_WIDTH: f32 = 110.;
+const DATE_HEIGHT: f32 = 18.;
+const DATE_RIGHT: f32 = 12.;
+const SCROLLBAR_HEIGHT: f32 = 10.;
+const SCROLLBAR_THUMB_HEIGHT: f32 = 6.;
+const SCROLLBAR_IDLE_AMOUNT: f32 = 0.45;
+const SCROLLBAR_ACTIVE_AMOUNT: f32 = 0.75;
+const SCROLL_STEP: f32 = 22.;
+const SUMMARY_FIELD_WIDTH: f32 = 100.;
+const SUMMARY_FIELD_WIDE: f32 = 300.;
+const SUMMARY_FIELD_MIN_WIDTH: f32 = 60.;
+const SUMMARY_FIELD_SHADE: f32 = 0.5;
 const SUMMARY_MIN_WIDTH: f32 = 120.;
 const MESSAGE_SPACING: f32 = 26.5;
 const LOAD_MORE_MARGIN: usize = 400;
@@ -69,6 +89,11 @@ pub struct GraphView {
     label_list: LabelList,
     label_list_change: Option<Task<()>>,
     label_menu: Option<LabelMenu>,
+    layout: Option<RowLayout>,
+    resize: Option<ColumnResize>,
+    lane_position: f32,
+    thumb_drag: Option<ThumbDrag>,
+    summary_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,18 +111,13 @@ impl GraphView {
         cx: &mut Context<Self>,
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search commits"));
+        let summary_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(WORKING_TREE_TITLE));
         let subscriptions = vec![
             cx.subscribe(&search_input, Self::on_search_input),
+            cx.subscribe(&summary_input, Self::on_summary_input),
             cx.observe(&store, |_, _, cx| cx.notify()),
-            cx.subscribe(&store, |view, store, event: &StoreEvent, cx| {
-                if matches!(event, StoreEvent::Revealed)
-                    && let Some(index) = store.read(cx).selected_index()
-                {
-                    view.scroll_handle
-                        .scroll_to_item(index, ScrollStrategy::Center);
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(&store, window, Self::on_store_event),
         ];
         Self {
             store,
@@ -110,8 +130,111 @@ impl GraphView {
             label_list: LabelList::default(),
             label_list_change: None,
             label_menu: None,
+            layout: None,
+            resize: None,
+            lane_position: 0.,
+            thumb_drag: None,
+            summary_input,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn on_store_event(
+        &mut self,
+        store: &Entity<RepositoryStore>,
+        event: &StoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            StoreEvent::Revealed => {
+                if let Some(index) = store.read(cx).selected_index() {
+                    self.scroll_handle
+                        .scroll_to_item(index, ScrollStrategy::Center);
+                    cx.notify();
+                }
+            }
+            StoreEvent::SummaryChanged => {
+                let summary = store.read(cx).commit_summary().to_string();
+                if self.summary_input.read(cx).value() != summary {
+                    self.summary_input
+                        .update(cx, |input, cx| input.set_value(summary, window, cx));
+                }
+            }
+            StoreEvent::Committed if self.summary_input.focus_handle(cx).is_focused(window) => {
+                self.focus_handle.focus(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_summary_input(
+        &mut self,
+        input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let summary = input.read(cx).value().to_string();
+                self.store
+                    .update(cx, |store, cx| store.set_commit_summary(summary, cx));
+            }
+            InputEvent::PressEnter { .. } => {
+                self.store.update(cx, |store, cx| store.request_commit(cx));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_summary_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" {
+            self.focus_handle.focus(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_summary_field(
+        &self,
+        index: usize,
+        focused: bool,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let in_use = focused || !self.summary_input.read(cx).value().is_empty();
+        let width = if in_use {
+            SUMMARY_FIELD_WIDE
+        } else {
+            SUMMARY_FIELD_WIDTH
+        };
+        div()
+            .id("working-tree-summary")
+            .w(px(width))
+            .min_w(px(SUMMARY_FIELD_MIN_WIDTH))
+            .h(px(LABEL_HEIGHT))
+            .rounded_sm()
+            .bg(palette.separator.opacity(SUMMARY_FIELD_SHADE))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, _, cx| {
+                    view.store
+                        .update(cx, |store, cx| store.select_row(index, cx));
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_summary_key_down))
+            .child(
+                Input::new(&self.summary_input)
+                    .appearance(false)
+                    .small()
+                    .h_full(),
+            )
+            .into_any_element()
     }
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -277,7 +400,10 @@ impl GraphView {
             .scroll_to_item(target, ScrollStrategy::Nearest);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.summary_input.focus_handle(cx).is_focused(window) {
+            return;
+        }
         self.dismiss_label_list(cx);
         let everything = isize::MAX / 2;
         match event.keystroke.key.as_str() {
@@ -390,6 +516,12 @@ impl GraphView {
             cx.defer(move |cx| store.update(cx, |store, cx| store.load_more(cx)));
         }
 
+        let layout = self.fit_layout(cx);
+        if self.layout != Some(layout) {
+            self.layout = Some(layout);
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+
         let cx = &*cx;
         let palette = Palette::of(cx);
         let store = self.store.read(cx);
@@ -397,13 +529,7 @@ impl GraphView {
         let selected = store.selected_index();
         let search = store.search();
         let current_time = now();
-        let row_width = self
-            .scroll_handle
-            .0
-            .borrow()
-            .last_item_size
-            .map_or(Pixels::MAX, |size| size.item.width);
-        let layout = RowLayout::fit(snapshot.lane_count, row_width);
+        let working_line = WorkingLine::of(snapshot);
         let moved = self.label_list.shown().is_some_and(|shown| {
             snapshot.rows.get(shown.index).and_then(HistoryRow::id) != Some(shown.commit.as_str())
         });
@@ -413,6 +539,7 @@ impl GraphView {
         }
         let listed = self.label_list.shown().map(|shown| shown.index);
         let list_room = window.viewport_size().height - px(WINDOW_MARGIN * 2.);
+        let summary_focused = self.summary_input.focus_handle(cx).is_focused(window);
         range
             .filter_map(|index| {
                 let row = snapshot.rows.get(index)?;
@@ -421,7 +548,10 @@ impl GraphView {
                 content.dimmed =
                     search.is_active() && !row.id().is_some_and(|id| search.contains(id));
                 content.list_room = (listed == Some(index)).then_some(list_room);
-                Some(self.render_row(row, content, layout, &palette, cx))
+                content.dotted = working_line.and_then(|line| line.segment(index));
+                let summary_field = matches!(row, HistoryRow::WorkingTree)
+                    .then(|| self.render_summary_field(index, summary_focused, &palette, cx));
+                Some(self.render_row(row, content, summary_field, layout, &palette, cx))
             })
             .collect()
     }
@@ -430,6 +560,7 @@ impl GraphView {
         &self,
         row: &HistoryRow,
         content: RowContent,
+        summary_field: Option<AnyElement>,
         layout: RowLayout,
         palette: &Palette,
         cx: &Context<Self>,
@@ -441,13 +572,20 @@ impl GraphView {
         let graph_width = layout.column.width;
         let labels =
             self.render_labels(row, &content, layout.labels_width, lane_color, palette, cx);
+        let connector = (!content.labels.is_empty()).then(|| Connector {
+            left: px(CONNECTOR_LEFT),
+            strong: content.labels.iter().any(|label| label.is_current),
+        });
+        let date = (layout.shows_time && content.starts_period)
+            .then(|| render_date(content.period.clone(), index == 0, palette));
         let painter = RowPainter {
             graph: content.graph,
             node: content.node,
             palette: *palette,
-            column: layout.column,
             graph_left: layout.labels_width,
-            connector_left: (!content.labels.is_empty()).then_some(px(8.)),
+            column: layout.column,
+            connector,
+            dotted: content.dotted,
             selected,
         };
         let menu_row = row.clone();
@@ -465,10 +603,18 @@ impl GraphView {
             .h(px(ROW_HEIGHT))
             .w_full()
             .cursor_pointer()
-            .when(content.starts_period && index > 0, |row| {
-                row.border_t_1().border_color(palette.hover)
-            })
             .when(content.dimmed, |row| row.opacity(UNMATCHED_OPACITY))
+            .when(content.starts_period && index > 0, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(1.))
+                        .bg(palette.hover),
+                )
+            })
             .child(
                 canvas(
                     |_, _, _| (),
@@ -499,31 +645,23 @@ impl GraphView {
                     .when(!selected, |cell| {
                         cell.group_hover("commit-row", |cell| cell.bg(palette.hover))
                     })
-                    .child(
+                    .child(summary_field.unwrap_or_else(|| {
                         div()
-                            .flex_1()
-                            .min_w(px(SUMMARY_MIN_WIDTH))
-                            .when(content.changes.is_some(), |summary| summary.min_w_0())
+                            .map(|summary| match content.changes {
+                                Some(_) => summary.min_w_0(),
+                                None => summary.flex_1().min_w(px(SUMMARY_MIN_WIDTH)),
+                            })
                             .truncate()
-                            .child(content.summary),
-                    )
+                            .child(content.summary)
+                            .into_any_element()
+                    }))
                     .children(
                         content
                             .changes
                             .map(|changes| render_change_counts(changes, palette)),
-                    )
-                    .when(layout.shows_time, |cell| {
-                        cell.child(
-                            div()
-                                .w(px(TIME_WIDTH))
-                                .flex_shrink_0()
-                                .truncate()
-                                .text_right()
-                                .text_color(palette.text_muted)
-                                .children(content.starts_period.then_some(content.period)),
-                        )
-                    }),
+                    ),
             )
+            .children(date)
             .on_click(cx.listener(move |view, _, window, cx| view.select_row(index, window, cx)))
             .context_menu(move |menu, window, cx| match &menu_row {
                 HistoryRow::WorkingTree => working_tree_menu(menu, &menu_store),
@@ -549,6 +687,7 @@ impl GraphView {
             .h_full()
             .flex_shrink_0()
             .pl_2()
+            .pr_2()
             .overflow_hidden();
         let (Some(first), Some(commit)) = (content.labels.first(), row.id()) else {
             return cell;
@@ -683,7 +822,12 @@ impl Render for GraphView {
                 .into_any_element();
         }
 
-        div()
+        let layout = self.fit_layout(cx);
+        self.layout = Some(layout);
+        let last_first_lane = layout.column.last_first_lane() as f32;
+        self.lane_position = self.lane_position.min(last_first_lane);
+        let scrollable = last_first_lane > 0.;
+        v_flex()
             .id("commit-graph")
             .track_focus(&self.focus_handle)
             .relative()
@@ -692,17 +836,360 @@ impl Render for GraphView {
             .bg(palette.canvas)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(|view, _: &ScrollEvent, _, cx| view.dismiss_label_list(cx)))
-            .child(
-                uniform_list("commit-rows", count, cx.processor(Self::render_rows))
-                    .track_scroll(&self.scroll_handle)
-                    .size_full(),
+            .on_drag_move(cx.listener(Self::on_column_drag))
+            .on_drag_move(cx.listener(Self::on_thumb_drag))
+            .capture_any_mouse_up(
+                cx.listener(|view, _: &MouseUpEvent, _, cx| view.finish_drags(cx)),
             )
-            .vertical_scrollbar(&self.scroll_handle)
-            .when(self.search_is_open, |graph| {
-                graph.child(self.render_search(&palette, cx))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _: &MouseUpEvent, _, cx| view.finish_drags(cx)),
+            )
+            .child(self.render_header(layout, &palette, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        uniform_list("commit-rows", count, cx.processor(Self::render_rows))
+                            .track_scroll(&self.scroll_handle)
+                            .size_full(),
+                    )
+                    .vertical_scrollbar(&self.scroll_handle)
+                    .when(scrollable, |list| {
+                        list.child(self.render_lane_scrollbar(layout, &palette, cx))
+                    })
+                    .when(self.search_is_open, |list| {
+                        list.child(self.render_search(&palette, cx))
+                    }),
+            )
+            .when(scrollable, |graph| {
+                graph.child(self.render_lane_scroller(layout, cx))
             })
             .children(self.label_menu.as_ref().map(|menu| menu.render(window)))
             .into_any_element()
+    }
+}
+
+impl GraphView {
+    fn wanted_widths(&self, cx: &App) -> ColumnWidths {
+        let lane_count = self.store.read(cx).snapshot().lane_count;
+        let wanted = ColumnWidths::wanted(SettingsStore::preferences(cx), lane_count);
+        match &self.resize {
+            Some(resize) if resize.moved => wanted.with(resize.column, resize.width),
+            _ => wanted,
+        }
+    }
+
+    fn row_width(&self) -> Pixels {
+        self.scroll_handle
+            .0
+            .borrow()
+            .last_item_size
+            .map_or(Pixels::MAX, |size| size.item.width)
+    }
+
+    fn fit_layout(&self, cx: &App) -> RowLayout {
+        let lane_count = self.store.read(cx).snapshot().lane_count;
+        let first_lane = self.lane_position.round() as usize;
+        RowLayout::fit(
+            self.wanted_widths(cx),
+            lane_count,
+            first_lane,
+            self.row_width(),
+        )
+    }
+
+    fn scroll_lanes(&mut self, distance: Pixels, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        self.move_to_lane(layout.column.scrolled(self.lane_position, distance), cx);
+    }
+
+    fn move_to_lane(&mut self, position: f32, cx: &mut Context<Self>) {
+        let moved = position.round() != self.lane_position.round();
+        self.lane_position = position;
+        if moved {
+            cx.notify();
+        }
+    }
+
+    fn start_thumb_drag(&mut self, x: Pixels) {
+        if let Some(layout) = self.layout {
+            let (left, _) = layout.column.scrollbar_thumb();
+            self.thumb_drag = Some(ThumbDrag { start_x: x, left });
+        }
+    }
+
+    fn on_thumb_drag(
+        &mut self,
+        event: &DragMoveEvent<LaneScrollDrag>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.drag(cx).0 != cx.entity_id() {
+            return;
+        }
+        let (Some(drag), Some(layout)) = (self.thumb_drag.as_ref(), self.layout) else {
+            return;
+        };
+        let left = drag.left + (event.event.position.x - drag.start_x);
+        self.move_to_lane(layout.column.position_at_thumb(left), cx);
+    }
+
+    fn render_lane_scroller(&self, layout: RowLayout, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !hitbox.is_hovered(window) {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(px(SCROLL_STEP));
+                    if delta.x.abs() <= delta.y.abs() {
+                        return;
+                    }
+                    view.update(cx, |view, cx| view.scroll_lanes(-delta.x, cx))
+                        .ok();
+                    cx.stop_propagation();
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(layout.labels_width)
+        .w(layout.column.width)
+    }
+
+    fn render_lane_scrollbar(
+        &self,
+        layout: RowLayout,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (left, width) = layout.column.scrollbar_thumb();
+        let dragged = self.thumb_drag.is_some();
+        let idle = mix(palette.canvas, palette.text_muted, SCROLLBAR_IDLE_AMOUNT);
+        let active = mix(palette.canvas, palette.text_muted, SCROLLBAR_ACTIVE_AMOUNT);
+        div()
+            .absolute()
+            .bottom_0()
+            .left(layout.labels_width)
+            .w(layout.column.width)
+            .h(px(SCROLLBAR_HEIGHT))
+            .child(
+                div()
+                    .id("lane-scrollbar")
+                    .absolute()
+                    .top(px((SCROLLBAR_HEIGHT - SCROLLBAR_THUMB_HEIGHT) / 2.))
+                    .left(left)
+                    .w(width)
+                    .h(px(SCROLLBAR_THUMB_HEIGHT))
+                    .rounded_full()
+                    .bg(if dragged { active } else { idle })
+                    .hover(move |thumb| thumb.bg(active))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                            view.start_thumb_drag(event.position.x);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drag(LaneScrollDrag(cx.entity_id()), |drag, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| drag.clone())
+                    }),
+            )
+    }
+
+    fn start_resize(&mut self, column: Column, x: Pixels) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        let width = layout.width_of(column);
+        self.resize = Some(ColumnResize {
+            column,
+            start_x: x,
+            start_width: width,
+            width,
+            moved: false,
+        });
+    }
+
+    fn on_column_drag(
+        &mut self,
+        event: &DragMoveEvent<ColumnDrag>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.drag(cx).0 != cx.entity_id() {
+            return;
+        }
+        let (Some(resize), Some(layout)) = (self.resize.as_mut(), self.layout) else {
+            return;
+        };
+        let wanted = resize.start_width + (event.event.position.x - resize.start_x);
+        let width = layout.resized(resize.column, wanted, event.bounds.size.width);
+        if resize.moved && resize.width == width {
+            return;
+        }
+        resize.width = width;
+        resize.moved = true;
+        cx.notify();
+    }
+
+    fn finish_drags(&mut self, cx: &mut Context<Self>) {
+        if self.thumb_drag.take().is_some() {
+            cx.notify();
+        }
+        let Some(resize) = self.resize.take() else {
+            return;
+        };
+        if !resize.moved {
+            return;
+        }
+        let width = Some(resize.width.as_f32().round() as u32);
+        SettingsStore::update_preferences(cx, |preferences| match resize.column {
+            Column::Labels => preferences.labels_column_width = width,
+            Column::Graph => preferences.graph_column_width = width,
+        });
+        cx.notify();
+    }
+
+    fn render_header(
+        &self,
+        layout: RowLayout,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let font = cx.theme().mono_font_family.clone();
+        let title = |title: &'static str| {
+            div()
+                .pl_2()
+                .pr_1()
+                .font_family(font.clone())
+                .text_xs()
+                .text_color(palette.text_muted)
+                .truncate()
+                .child(title)
+        };
+        h_flex()
+            .id("graph-header")
+            .relative()
+            .flex_shrink_0()
+            .w_full()
+            .h(px(HEADER_HEIGHT))
+            .bg(palette.panel)
+            .child(title("BRANCH / TAG").w(layout.labels_width).flex_shrink_0())
+            .child(title("GRAPH").w(layout.column.width).flex_shrink_0())
+            .child(title("COMMIT MESSAGE").flex_1().min_w_0())
+            .child(self.render_column_options(palette, cx))
+            .child(self.render_separator(Column::Labels, layout.labels_width, palette, cx))
+            .child(self.render_separator(
+                Column::Graph,
+                layout.labels_width + layout.column.width,
+                palette,
+                cx,
+            ))
+    }
+
+    fn render_separator(
+        &self,
+        column: Column,
+        left: Pixels,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let group: SharedString = column.separator_id().into();
+        let resizing = self
+            .resize
+            .as_ref()
+            .is_some_and(|resize| resize.moved && resize.column == column);
+        let line_color = if resizing {
+            palette.accent
+        } else {
+            palette.raised
+        };
+        let accent = palette.accent;
+        div()
+            .id(column.separator_id())
+            .group(group.clone())
+            .absolute()
+            .top_0()
+            .left(left - px((SEPARATOR_GRAB_WIDTH - 1.) / 2.))
+            .w(px(SEPARATOR_GRAB_WIDTH))
+            .h_full()
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(line_color)
+                    .group_hover(group, move |line| line.bg(accent)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                    view.start_resize(column, event.position.x);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_drag(ColumnDrag(cx.entity_id()), |drag, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| drag.clone())
+            })
+    }
+
+    fn render_column_options(&self, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        Button::new("graph-columns")
+            .ghost()
+            .xsmall()
+            .mr_1()
+            .icon(Icon::new(IconName::Settings).text_color(palette.text_muted))
+            .tooltip("Columns")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let preferences = SettingsStore::preferences(cx);
+                let resized = preferences.labels_column_width.is_some()
+                    || preferences.graph_column_width.is_some();
+                let fit_view = view.clone();
+                menu.item(PopupMenuItem::new("Fit the graph to its lanes").on_click(
+                    move |_, _, cx| {
+                        fit_view
+                            .update(cx, |view, cx| view.fit_graph_to_lanes(cx))
+                            .ok();
+                    },
+                ))
+                .item(
+                    PopupMenuItem::new("Reset column widths")
+                        .disabled(!resized)
+                        .on_click(|_, _, cx| {
+                            SettingsStore::update_preferences(cx, |preferences| {
+                                preferences.labels_column_width = None;
+                                preferences.graph_column_width = None;
+                            });
+                        }),
+                )
+            })
+    }
+
+    fn fit_graph_to_lanes(&mut self, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        let lane_count = self.store.read(cx).snapshot().lane_count;
+        let width = layout.resized(Column::Graph, lanes_width(lane_count), self.row_width());
+        SettingsStore::update_preferences(cx, |preferences| {
+            preferences.graph_column_width = Some(width.as_f32().round() as u32);
+        });
     }
 }
 
@@ -727,7 +1214,111 @@ impl LabelMenu {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Column {
+    Labels,
+    Graph,
+}
+
+impl Column {
+    fn separator_id(self) -> &'static str {
+        match self {
+            Column::Labels => "labels-separator",
+            Column::Graph => "graph-separator",
+        }
+    }
+
+    fn limits(self) -> (Pixels, Pixels) {
+        match self {
+            Column::Labels => (px(LABELS_MIN_WIDTH), px(LABELS_MAX_WIDTH)),
+            Column::Graph => (graph_min_width(), px(GRAPH_MAX_WIDTH)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ColumnDrag(EntityId);
+
+impl Render for ColumnDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+#[derive(Clone)]
+struct LaneScrollDrag(EntityId);
+
+impl Render for LaneScrollDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+struct ThumbDrag {
+    start_x: Pixels,
+    left: Pixels,
+}
+
+struct ColumnResize {
+    column: Column,
+    start_x: Pixels,
+    start_width: Pixels,
+    width: Pixels,
+    moved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ColumnWidths {
+    labels: Pixels,
+    graph: Pixels,
+}
+
+impl ColumnWidths {
+    fn wanted(preferences: &Preferences, lane_count: usize) -> Self {
+        let (labels_min, labels_max) = Column::Labels.limits();
+        let (graph_min, graph_max) = Column::Graph.limits();
+        Self {
+            labels: px(saved_width(
+                preferences.labels_column_width,
+                LABELS_WIDTH,
+                labels_min.as_f32(),
+                labels_max.as_f32(),
+            )),
+            graph: px(saved_width(
+                preferences.graph_column_width,
+                default_graph_width(lane_count).as_f32(),
+                graph_min.as_f32(),
+                graph_max.as_f32(),
+            )),
+        }
+    }
+
+    fn with(self, column: Column, width: Pixels) -> Self {
+        match column {
+            Column::Labels => Self {
+                labels: width,
+                ..self
+            },
+            Column::Graph => Self {
+                graph: width,
+                ..self
+            },
+        }
+    }
+}
+
+fn graph_min_width() -> Pixels {
+    GraphColumn::narrowest()
+}
+
+fn default_graph_width(lane_count: usize) -> Pixels {
+    GraphColumn::width_showing(
+        GRAPH_DEFAULT_MAX_LANES,
+        lane_count.max(GRAPH_DEFAULT_MIN_LANES),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct RowLayout {
     labels_width: Pixels,
     column: GraphColumn,
@@ -735,17 +1326,66 @@ struct RowLayout {
 }
 
 impl RowLayout {
-    fn fit(lane_count: usize, row_width: Pixels) -> Self {
+    fn fit(wanted: ColumnWidths, lane_count: usize, first_lane: usize, row_width: Pixels) -> Self {
         let room = row_width - px(MESSAGE_MIN_WIDTH);
-        let full_graph_width = GraphColumn::new(lane_count, Pixels::MAX).width;
-        let labels_width = (room - full_graph_width).clamp(px(LABELS_MIN_WIDTH), px(LABELS_WIDTH));
-        let column = GraphColumn::new(lane_count, room - labels_width);
-        let message_width = row_width - labels_width - column.width;
+        let labels_width = wanted
+            .labels
+            .min(room - wanted.graph)
+            .max(px(LABELS_MIN_WIDTH));
+        let graph_width = wanted.graph.min(room - labels_width).max(graph_min_width());
+        let message_width = row_width - labels_width - graph_width;
         Self {
             labels_width,
-            column,
+            column: GraphColumn::new(graph_width, lane_count, first_lane),
             shows_time: message_width >= px(MESSAGE_SPACING + SUMMARY_MIN_WIDTH + TIME_WIDTH),
         }
+    }
+
+    fn width_of(&self, column: Column) -> Pixels {
+        match column {
+            Column::Labels => self.labels_width,
+            Column::Graph => self.column.width,
+        }
+    }
+
+    fn resized(&self, column: Column, wanted: Pixels, row_width: Pixels) -> Pixels {
+        let (min, max) = column.limits();
+        let other = match column {
+            Column::Labels => self.column.width,
+            Column::Graph => self.labels_width,
+        };
+        let room = row_width - px(MESSAGE_MIN_WIDTH) - other;
+        wanted.min(room).min(max).max(min)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkingLine {
+    lane: usize,
+    head: Option<usize>,
+}
+
+impl WorkingLine {
+    fn of(snapshot: &Snapshot) -> Option<Self> {
+        if !matches!(snapshot.rows.first(), Some(HistoryRow::WorkingTree)) {
+            return None;
+        }
+        let lane = *snapshot.graph.first()?.outgoing.first()?;
+        let head = snapshot
+            .head_id
+            .as_deref()
+            .and_then(|head| snapshot.rows.iter().position(|row| row.id() == Some(head)));
+        Some(Self { lane, head })
+    }
+
+    fn segment(&self, index: usize) -> Option<(usize, Segment)> {
+        let segment = match self.head {
+            _ if index == 0 => Segment::Outgoing,
+            Some(head) if index == head => Segment::Incoming,
+            Some(head) if index > head => return None,
+            _ => Segment::Passing,
+        };
+        Some((self.lane, segment))
     }
 }
 
@@ -790,6 +1430,7 @@ struct RowContent {
     node: NodeKind,
     labels: Vec<RefLabel>,
     list_room: Option<Pixels>,
+    dotted: Option<(usize, Segment)>,
     summary: SharedString,
     changes: Option<ChangeCounts>,
     period: SharedString,
@@ -839,6 +1480,7 @@ impl RowContent {
             node,
             labels,
             list_room: None,
+            dotted: None,
             summary,
             changes,
             starts_period: period.is_some() && period != previous,
@@ -854,8 +1496,7 @@ fn render_label(
     palette: &Palette,
     store: &Entity<RepositoryStore>,
 ) -> impl IntoElement + use<> {
-    let chip = label_chip(("label", index), label, lane_color, palette, store, false)
-        .max_w(px(LABEL_MAX_WIDTH));
+    let chip = label_chip(("label", index), label, lane_color, palette, store, false);
     if label.kind == RefLabelKind::DetachedHead {
         return chip.into_any_element();
     }
@@ -951,6 +1592,29 @@ fn render_more_labels(
         .child(format!("+{count}"))
 }
 
+fn render_date(
+    period: SharedString,
+    first_row: bool,
+    palette: &Palette,
+) -> impl IntoElement + use<> {
+    let top = if first_row {
+        (ROW_HEIGHT - DATE_HEIGHT) / 2.
+    } else {
+        (1. - DATE_HEIGHT) / 2.
+    };
+    h_flex()
+        .absolute()
+        .top(px(top))
+        .right(px(DATE_RIGHT))
+        .h(px(DATE_HEIGHT))
+        .px_1p5()
+        .rounded_sm()
+        .bg(palette.panel_header)
+        .text_xs()
+        .text_color(palette.text_muted)
+        .child(period)
+}
+
 fn label_list_height(count: usize) -> Pixels {
     let gaps = count.saturating_sub(1) as f32 * LABEL_LIST_GAP;
     px(count as f32 * LABEL_HEIGHT + gaps + LABEL_LIST_INSET * 2.)
@@ -1030,12 +1694,13 @@ fn render_change_counts(changes: ChangeCounts, palette: &Palette) -> impl IntoEl
         (count > 0).then(|| {
             h_flex()
                 .gap_1()
-                .text_color(color)
-                .child(Icon::new(icon).xsmall())
+                .text_color(palette.text)
+                .child(Icon::new(icon).xsmall().text_color(color))
                 .child(count.to_string())
         })
     };
     h_flex()
+        .ml_2()
         .gap_3()
         .flex_shrink_0()
         .children(count(IconName::Pencil, changes.modified, palette.modified))
@@ -1045,48 +1710,255 @@ fn render_change_counts(changes: ChangeCounts, palette: &Palette) -> impl IntoEl
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
+
     use super::*;
+    use crate::git::Commit;
+    use crate::git::test_support::TestRepository;
+    use crate::graph::GraphRow;
+    use crate::settings::Settings;
+    use crate::{theme, ui};
+
+    fn open_graph(
+        test: &TestRepository,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<RepositoryStore>, Entity<GraphView>) {
+        cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            let store = cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx));
+            let shown = store.clone();
+            let (handle, graph) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| GraphView::new(shown, window, cx))
+                })
+                .unwrap();
+            (handle, store, graph)
+        })
+    }
+
+    fn widths(labels: f32, graph: f32) -> ColumnWidths {
+        ColumnWidths {
+            labels: px(labels),
+            graph: px(graph),
+        }
+    }
+
+    fn commit_row(id: &str, parents: &[&str]) -> HistoryRow {
+        HistoryRow::Commit {
+            commit: Commit {
+                id: id.to_string(),
+                parents: parents.iter().map(|parent| parent.to_string()).collect(),
+                author_name: "Ada".to_string(),
+                author_email: "ada@example.com".to_string(),
+                author_time: 0,
+                committer_name: "Ada".to_string(),
+                committer_email: "ada@example.com".to_string(),
+                commit_time: 0,
+                summary: id.to_string(),
+                body: String::new(),
+            },
+            labels: Vec::new(),
+        }
+    }
+
+    fn lane_row(lane: usize, passing: &[usize], outgoing: &[usize]) -> GraphRow {
+        GraphRow {
+            lane,
+            passing: passing.to_vec(),
+            incoming: Vec::new(),
+            outgoing: outgoing.to_vec(),
+        }
+    }
 
     #[test]
-    fn a_wide_panel_keeps_the_full_labels_and_graph_columns() {
-        let layout = RowLayout::fit(8, px(1200.));
+    fn a_wide_panel_keeps_the_wanted_column_widths() {
+        let layout = RowLayout::fit(widths(200., 300.), 8, 0, px(1200.));
 
-        assert_eq!(layout.labels_width, px(LABELS_WIDTH));
-        assert_eq!(layout.column.width, GraphColumn::new(8, Pixels::MAX).width);
+        assert_eq!(layout.labels_width, px(200.));
+        assert_eq!(layout.column.width, px(300.));
+        assert!(!layout.column.is_clipped());
     }
 
     #[test]
     fn a_narrow_panel_shrinks_the_labels_before_the_graph_and_the_messages() {
-        let layout = RowLayout::fit(8, px(394.));
+        let layout = RowLayout::fit(widths(200., 200.), 8, 0, px(420.));
 
-        assert!(layout.labels_width < px(LABELS_WIDTH));
-        assert_eq!(layout.column.width, GraphColumn::new(8, Pixels::MAX).width);
-        assert!(layout.labels_width + layout.column.width + px(MESSAGE_MIN_WIDTH) <= px(394.));
+        assert!(layout.labels_width < px(200.));
+        assert_eq!(layout.column.width, px(200.));
+        assert!(layout.labels_width + layout.column.width + px(MESSAGE_MIN_WIDTH) <= px(420.));
+    }
+
+    #[test]
+    fn a_graph_column_narrower_than_its_lanes_cuts_them_instead_of_squeezing_them() {
+        let narrow = RowLayout::fit(widths(200., 120.), 30, 0, px(1200.));
+        let wide = RowLayout::fit(widths(200., lanes_width(30).as_f32()), 30, 0, px(1600.));
+
+        assert_eq!(narrow.column.width, px(120.));
+        assert!(narrow.column.is_clipped());
+        assert!(!wide.column.is_clipped());
     }
 
     #[test]
     fn dates_show_only_where_they_fit_whole_next_to_the_shortest_message() {
-        assert!(!RowLayout::fit(8, px(394.)).shows_time);
-        assert!(RowLayout::fit(8, px(1200.)).shows_time);
+        assert!(!RowLayout::fit(widths(200., 200.), 8, 0, px(560.)).shows_time);
+        assert!(RowLayout::fit(widths(200., 200.), 8, 0, px(1200.)).shows_time);
     }
 
     #[test]
-    fn messages_keep_their_room_in_any_panel_wide_enough_for_the_narrowest_graph() {
-        for lane_count in 1..=30 {
-            for row_width in (300..1600).step_by(10) {
-                let row_width = px(row_width as f32);
-                let layout = RowLayout::fit(lane_count, row_width);
-                let message_width = row_width - layout.labels_width - layout.column.width;
+    fn messages_keep_their_room_in_any_panel_wide_enough_for_the_narrowest_columns() {
+        for labels in [LABELS_MIN_WIDTH, 120., LABELS_WIDTH, LABELS_MAX_WIDTH] {
+            for graph in [graph_min_width().as_f32(), 276., 900.] {
+                for row_width in (300..1600).step_by(10) {
+                    let row_width = px(row_width as f32);
+                    let layout = RowLayout::fit(widths(labels, graph), 12, 0, row_width);
+                    let message_width = row_width - layout.labels_width - layout.column.width;
 
-                assert!(layout.labels_width >= px(LABELS_MIN_WIDTH));
-                assert!(
-                    layout.labels_width + layout.column.width + px(MESSAGE_MIN_WIDTH) <= row_width
-                );
-                assert!(
-                    !layout.shows_time
-                        || message_width >= px(MESSAGE_SPACING + SUMMARY_MIN_WIDTH + TIME_WIDTH)
-                );
+                    assert!(layout.labels_width >= px(LABELS_MIN_WIDTH));
+                    assert!(layout.column.width >= graph_min_width());
+                    assert!(message_width >= px(MESSAGE_MIN_WIDTH));
+                    assert!(
+                        !layout.shows_time
+                            || message_width
+                                >= px(MESSAGE_SPACING + SUMMARY_MIN_WIDTH + TIME_WIDTH)
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn until_resized_the_graph_column_fits_the_lanes_up_to_a_cap() {
+        let preferences = Preferences::default();
+        let wanted = |lane_count| ColumnWidths::wanted(&preferences, lane_count);
+
+        assert_eq!(wanted(1).graph, lanes_width(GRAPH_DEFAULT_MIN_LANES));
+        assert_eq!(wanted(7).graph, lanes_width(7));
+        assert_eq!(
+            wanted(40).graph,
+            GraphColumn::width_showing(GRAPH_DEFAULT_MAX_LANES, 40)
+        );
+        assert!(wanted(40).graph > lanes_width(GRAPH_DEFAULT_MAX_LANES));
+        assert_eq!(wanted(7).labels, px(LABELS_WIDTH));
+    }
+
+    #[test]
+    fn saved_column_widths_come_back_within_their_limits() {
+        let mut preferences = Preferences {
+            labels_column_width: Some(150),
+            graph_column_width: Some(640),
+            ..Preferences::default()
+        };
+        assert_eq!(ColumnWidths::wanted(&preferences, 3), widths(150., 640.));
+
+        preferences.labels_column_width = Some(5);
+        preferences.graph_column_width = Some(90_000);
+        assert_eq!(
+            ColumnWidths::wanted(&preferences, 3),
+            widths(LABELS_MIN_WIDTH, GRAPH_MAX_WIDTH)
+        );
+    }
+
+    #[test]
+    fn a_dragged_column_stays_within_its_limits_and_leaves_the_messages_their_room() {
+        let row_width = px(1000.);
+        let layout = RowLayout::fit(widths(200., 276.), 30, 0, row_width);
+
+        assert_eq!(layout.resized(Column::Graph, px(400.), row_width), px(400.));
+        assert_eq!(
+            layout.resized(Column::Graph, px(5000.), row_width),
+            row_width - px(MESSAGE_MIN_WIDTH) - px(200.)
+        );
+        assert_eq!(
+            layout.resized(Column::Graph, px(-40.), row_width),
+            graph_min_width()
+        );
+        assert_eq!(
+            layout.resized(Column::Labels, px(10.), row_width),
+            px(LABELS_MIN_WIDTH)
+        );
+        assert_eq!(
+            layout.resized(Column::Labels, px(900.), row_width),
+            row_width - px(MESSAGE_MIN_WIDTH) - px(276.)
+        );
+    }
+
+    #[test]
+    fn a_dragged_width_replaces_only_its_own_column() {
+        let wanted = widths(200., 276.);
+
+        assert_eq!(wanted.with(Column::Graph, px(500.)), widths(200., 500.));
+        assert_eq!(wanted.with(Column::Labels, px(90.)), widths(90., 276.));
+    }
+
+    #[test]
+    fn the_working_tree_line_is_dotted_down_to_the_head_commit_only() {
+        let line = WorkingLine {
+            lane: 0,
+            head: Some(3),
+        };
+
+        assert_eq!(line.segment(0), Some((0, Segment::Outgoing)));
+        assert_eq!(line.segment(1), Some((0, Segment::Passing)));
+        assert_eq!(line.segment(2), Some((0, Segment::Passing)));
+        assert_eq!(line.segment(3), Some((0, Segment::Incoming)));
+        assert_eq!(line.segment(4), None);
+    }
+
+    #[test]
+    fn the_working_tree_line_follows_its_lane_to_the_head_row() {
+        let mut snapshot = Snapshot {
+            rows: vec![
+                HistoryRow::WorkingTree,
+                commit_row("other", &["head"]),
+                commit_row("head", &["root"]),
+                commit_row("root", &[]),
+            ],
+            graph: vec![
+                lane_row(0, &[], &[0]),
+                lane_row(1, &[0], &[0]),
+                lane_row(0, &[], &[0]),
+                lane_row(0, &[], &[]),
+            ],
+            head_id: Some("head".to_string()),
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            WorkingLine::of(&snapshot),
+            Some(WorkingLine {
+                lane: 0,
+                head: Some(2)
+            })
+        );
+
+        snapshot.rows.remove(0);
+        snapshot.graph.remove(0);
+        assert_eq!(WorkingLine::of(&snapshot), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_working_tree_field_and_the_commit_summary_follow_each_other(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let (handle, store, graph) = open_graph(&test, cx);
+        let field = cx.read(|cx| graph.read(cx).summary_input.clone());
+
+        cx.update_window(handle, |_, window, cx| {
+            field.update(cx, |field, cx| {
+                field.set_value("Fix the parser", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let summary = cx.read(|cx| store.read(cx).commit_summary().to_string());
+        assert_eq!(summary, "Fix the parser");
+
+        store.update(cx, |store, cx| {
+            store.set_commit_summary("Reword the parser".to_string(), cx)
+        });
+        cx.run_until_parked();
+        let shown = cx.read(|cx| field.read(cx).value().to_string());
+        assert_eq!(shown, "Reword the parser");
     }
 }

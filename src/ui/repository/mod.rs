@@ -235,7 +235,10 @@ impl RepositoryView {
                 let focus = self.diff.focus_handle(cx);
                 window.focus(&focus, cx);
             }
-            StoreEvent::Revealed | StoreEvent::Committed => {}
+            StoreEvent::Revealed
+            | StoreEvent::Committed
+            | StoreEvent::CommitRequested
+            | StoreEvent::SummaryChanged => {}
         }
     }
 }
