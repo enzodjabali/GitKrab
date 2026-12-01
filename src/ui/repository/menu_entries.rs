@@ -312,7 +312,7 @@ fn commit_actions(snapshot: &Snapshot, commit: &str) -> MenuSection {
             MenuAction::Reset(commit.to_string()),
         ));
     }
-    if is_head {
+    if snapshot.commits_changed_by_rewording(commit).is_some() {
         section.push(entry(
             "Edit commit message",
             MenuAction::EditMessage(commit.to_string()),
@@ -737,6 +737,7 @@ mod tests {
                     "Create branch here",
                     "Cherrypick commit",
                     "Reset main to this commit",
+                    "Edit commit message",
                     "Revert commit",
                 ],
                 vec!["Delete 1.6.0 locally"],
@@ -763,6 +764,7 @@ mod tests {
                     "Create branch here",
                     "Cherrypick commit",
                     "Reset dev to this commit",
+                    "Edit commit message",
                     "Revert commit",
                     "Rebase interactively from here",
                 ],
@@ -770,7 +772,46 @@ mod tests {
                 vec!["Create tag here", "Create annotated tag here"],
             ]
         );
-        assert_eq!(sections[3][0].action, MenuAction::Copy(first));
+        assert_eq!(sections[3][0].action, MenuAction::Copy(first.clone()));
+        assert_eq!(sections[2][3].action, MenuAction::EditMessage(first));
+    }
+
+    fn offers_to_edit(snapshot: &Snapshot, commit: &str) -> bool {
+        commit_sections(snapshot, commit).concat().contains(&entry(
+            "Edit commit message",
+            MenuAction::EditMessage(commit.to_string()),
+        ))
+    }
+
+    #[test]
+    fn edits_the_message_of_every_commit_of_the_checked_out_branch_and_of_no_other() {
+        let test = TestRepository::new();
+        let root = test.commit_file("a.txt", "one\n", "First");
+        test.git(&["switch", "--quiet", "--create", "side"]);
+        let outside = test.commit_file("a.txt", "side\n", "Side");
+        test.git(&["switch", "--quiet", "main"]);
+        let middle = test.commit_file("b.txt", "b\n", "Middle");
+        let head = test.commit_file("a.txt", "main\n", "Head");
+        test.write("c.txt", "draft\n");
+        test.git(&["stash", "--quiet", "--include-untracked"]);
+        let clean = snapshot(&test);
+        let stash = clean.stashes[0].id.clone();
+
+        for commit in [&root, &middle, &head] {
+            assert!(offers_to_edit(&clean, commit), "{commit}");
+        }
+        assert!(!offers_to_edit(&clean, &outside));
+        assert!(!offers_to_edit(&clean, &stash));
+
+        test.repository
+            .git()
+            .args(["merge", "--quiet", "side"])
+            .run()
+            .unwrap_err();
+        let merging = snapshot(&test);
+        for commit in [&root, &middle, &head] {
+            assert!(!offers_to_edit(&merging, commit), "{commit}");
+        }
     }
 
     #[test]

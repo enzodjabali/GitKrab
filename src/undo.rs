@@ -55,6 +55,11 @@ pub enum UndoableAction {
         from: String,
         to: String,
     },
+    Reword {
+        branch: Option<String>,
+        from: String,
+        to: String,
+    },
     FastForward {
         branch: Option<String>,
         from: String,
@@ -81,6 +86,7 @@ impl UndoableAction {
             UndoableAction::Reset { .. } => "reset",
             UndoableAction::RemoveRemote { .. } => "remote removal",
             UndoableAction::Rebase { .. } => "rebase",
+            UndoableAction::Reword { .. } => "message change",
             UndoableAction::FastForward { .. } => "fast-forward",
             UndoableAction::CheckoutAndFastForward { .. } => "checkout and fast-forward",
         }
@@ -140,6 +146,7 @@ impl UndoableAction {
                 repository.restore_remote(name, state)?;
             }
             UndoableAction::Rebase { branch, from, to }
+            | UndoableAction::Reword { branch, from, to }
             | UndoableAction::FastForward { branch, from, to } => {
                 expect_head(repository, branch, Some(to))?;
                 repository.switch_keeping_changes(branch.as_deref(), from)?;
@@ -223,6 +230,11 @@ impl UndoableAction {
                 Ok(UndoableAction::RemoveRemote { name, state })
             }
             UndoableAction::Rebase {
+                ref branch,
+                ref from,
+                ref to,
+            }
+            | UndoableAction::Reword {
                 ref branch,
                 ref from,
                 ref to,
@@ -387,6 +399,41 @@ mod tests {
         action.redo(&test.repository).unwrap();
         assert_eq!(test.repository.head_id(), Some(second));
         assert!(test.repository.status().unwrap().status.is_clean());
+    }
+
+    #[test]
+    fn undoes_and_redoes_a_reword_in_one_step_while_the_branch_stays_where_it_left_it() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("b.txt", "b\n", "Second");
+        let tip = test.commit_file("c.txt", "c\n", "Third");
+        test.write("a.txt", "local\n");
+        let reworded = test
+            .repository
+            .reword_commit("main", &second, "Second, reworded")
+            .unwrap();
+        let action = UndoableAction::Reword {
+            branch: Some("main".to_string()),
+            from: tip.clone(),
+            to: reworded.clone(),
+        };
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(tip.clone()));
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.read("a.txt"), "local\n");
+
+        let action = action.redo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(reworded));
+        assert_eq!(
+            test.git(&["log", "-1", "--format=%s", "HEAD~1"]).trim(),
+            "Second, reworded"
+        );
+        assert_eq!(test.read("a.txt"), "local\n");
+
+        let moved = test.commit_file("d.txt", "d\n", "Fourth");
+        assert!(action.undo(&test.repository).is_err());
+        assert_eq!(test.repository.head_id(), Some(moved));
     }
 
     #[test]

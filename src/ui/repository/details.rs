@@ -3,21 +3,21 @@ use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
     Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::avatars::Forge;
-use crate::git::{ChangeKind, Commit, FileChange, short_id};
-use crate::theme::Palette;
+use crate::git::{ChangeKind, Commit, FileChange, Head, PendingOperation, short_id};
+use crate::theme::{ActionColors, Palette};
 use crate::time::local_date_time;
 use crate::ui::avatar::Avatar;
 use crate::ui::clickable::Clickable;
@@ -29,6 +29,7 @@ use crate::ui::segmented::SegmentedControl;
 
 const MESSAGE_MAX_HEIGHT: f32 = 220.;
 const EDITOR_HEIGHT: f32 = 96.;
+const SUMMARY_LENGTH: i64 = 72;
 
 struct ListedFile {
     row: FileRow,
@@ -40,6 +41,20 @@ struct MessageEditor {
     original: String,
     summary: Entity<InputState>,
     description: Entity<TextareaState>,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, PartialEq)]
+struct RewordKey {
+    commit: String,
+    head: Option<Head>,
+    head_id: Option<String>,
+    pending: Option<PendingOperation>,
+}
+
+struct Rewording {
+    key: RewordKey,
+    changed_commits: Option<usize>,
 }
 
 pub struct DetailsPanel {
@@ -49,6 +64,7 @@ pub struct DetailsPanel {
     files: Vec<ListedFile>,
     listed: Option<(Selection, usize)>,
     editor: Option<MessageEditor>,
+    rewording: Option<Rewording>,
     scroll_handle: UniformListScrollHandle,
     _subscription: Subscription,
 }
@@ -63,6 +79,7 @@ impl DetailsPanel {
             files: Vec::new(),
             listed: None,
             editor: None,
+            rewording: None,
             scroll_handle: UniformListScrollHandle::new(),
             _subscription: subscription,
         };
@@ -77,19 +94,47 @@ impl DetailsPanel {
             self.listed = Some(listed);
             self.rebuild(cx);
         }
+        let changed_commits = self.follow_rewording(cx);
         let selected = self
             .store
             .read(cx)
             .selected_commit()
             .map(|commit| commit.id.as_str());
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| Some(editor.commit.as_str()) != selected)
-        {
+        if self.editor.as_ref().is_some_and(|editor| {
+            Some(editor.commit.as_str()) != selected || changed_commits.is_none()
+        }) {
             self.editor = None;
         }
         cx.notify();
+    }
+
+    fn follow_rewording(&mut self, cx: &Context<Self>) -> Option<usize> {
+        let store = self.store.read(cx);
+        let snapshot = store.snapshot();
+        let key = RewordKey {
+            commit: store.selected_commit()?.id.clone(),
+            head: snapshot.head.clone(),
+            head_id: snapshot.head_id.clone(),
+            pending: snapshot.pending,
+        };
+        match &self.rewording {
+            Some(rewording) if rewording.key == key => rewording.changed_commits,
+            _ => {
+                let changed_commits = snapshot.commits_changed_by_rewording(&key.commit);
+                self.rewording = Some(Rewording {
+                    key,
+                    changed_commits,
+                });
+                changed_commits
+            }
+        }
+    }
+
+    fn changed_commits(&self, commit: &str) -> Option<usize> {
+        self.rewording
+            .as_ref()
+            .filter(|rewording| rewording.key.commit == commit)
+            .and_then(|rewording| rewording.changed_commits)
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -115,6 +160,7 @@ impl DetailsPanel {
     }
 
     pub fn edit_message(&mut self, commit: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_rewording(cx);
         let selected = self.store.read(cx).selected_commit().cloned();
         if let Some(selected) = selected.filter(|selected| selected.id == commit) {
             self.start_editing(&selected, window, cx);
@@ -122,10 +168,18 @@ impl DetailsPanel {
     }
 
     fn start_editing(&mut self, commit: &Commit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changed_commits(&commit.id).is_none() {
+            return;
+        }
         let summary = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Summary")
                 .default_value(commit.summary.clone())
+        });
+        let subscription = cx.subscribe(&summary, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
         });
         let description = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -139,6 +193,7 @@ impl DetailsPanel {
             original,
             summary,
             description,
+            _subscription: subscription,
         });
         cx.notify();
     }
@@ -167,37 +222,52 @@ impl DetailsPanel {
 
     fn render_message(&self, commit: &Commit, cx: &Context<Self>) -> AnyElement {
         let palette = Palette::of(cx);
+        let changed_commits = self.changed_commits(&commit.id);
         if let Some(editor) = &self.editor {
-            let has_summary = !editor.summary.read(cx).value().trim().is_empty();
+            let summary = editor.summary.read(cx).value();
+            let has_summary = !summary.trim().is_empty();
+            let remaining = remaining_summary_length(&summary);
+            let note = changed_commits.filter(|count| *count > 1).map(|count| {
+                format!("Rewording this commit message will cause {count} commits to be rebased.")
+            });
             return v_flex()
                 .m_2()
-                .gap_2()
-                .child(Input::new(&editor.summary))
-                .child(Textarea::new(&editor.description).h(px(EDITOR_HEIGHT)))
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            Input::new(&editor.summary).suffix(
+                                div()
+                                    .text_sm()
+                                    .text_color(if remaining < 0 {
+                                        palette.danger
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .child(remaining.to_string()),
+                            ),
+                        )
+                        .child(Textarea::new(&editor.description).h(px(EDITOR_HEIGHT))),
+                )
+                .children(note.map(|note| div().text_sm().text_color(palette.text).child(note)))
                 .child(
                     h_flex()
                         .gap_2()
-                        .justify_end()
                         .child(
-                            Button::new("cancel-message")
-                                .cursor_pointer()
-                                .small()
-                                .label("Cancel")
-                                .on_click(cx.listener(|panel, _, _, cx| panel.cancel_editing(cx))),
-                        )
-                        .child(
-                            Button::new("update-message")
-                                .small()
-                                .primary()
-                                .label("Update message")
+                            action_button("update-message", "Update Message", palette.stage, cx)
                                 .clickable_when(has_summary)
                                 .on_click(cx.listener(|panel, _, _, cx| panel.update_message(cx))),
+                        )
+                        .child(
+                            action_button("cancel-message", "Cancel Reword", palette.unstage, cx)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|panel, _, _, cx| panel.cancel_editing(cx))),
                         ),
                 )
                 .into_any_element();
         }
 
-        let is_head = self.store.read(cx).snapshot().head_id.as_deref() == Some(&commit.id);
         let edited = commit.clone();
         div()
             .m_2()
@@ -220,7 +290,7 @@ impl DetailsPanel {
                                     .text_color(palette.text_strong)
                                     .child(commit.summary.clone()),
                             )
-                            .when(is_head, |row| {
+                            .when(changed_commits.is_some(), |row| {
                                 row.child(
                                     Button::new("edit-message")
                                         .cursor_pointer()
@@ -528,6 +598,20 @@ fn summary_group(kind: ChangeKind) -> ChangeKind {
     }
 }
 
+fn action_button(id: &'static str, label: &'static str, colors: ActionColors, cx: &App) -> Button {
+    Button::new(id)
+        .flex_1()
+        .outline()
+        .custom(colors.button(cx))
+        .bg(colors.fill)
+        .border_color(colors.border)
+        .label(label)
+}
+
+fn remaining_summary_length(summary: &str) -> i64 {
+    SUMMARY_LENGTH - summary.chars().count() as i64
+}
+
 fn full_message(summary: &str, description: &str) -> String {
     let summary = summary.trim();
     let description = description.trim();
@@ -604,7 +688,120 @@ impl Render for DetailsPanel {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
+
     use super::*;
+    use crate::git::test_support::TestRepository;
+    use crate::settings::{ProfileDraft, Settings, SettingsStore};
+    use crate::{theme, ui};
+
+    fn open_panel(
+        test: &TestRepository,
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Entity<RepositoryStore>,
+        Entity<DetailsPanel>,
+    ) {
+        let mut settings = Settings::default();
+        settings.add_profile(&ProfileDraft {
+            name: "Work".to_string(),
+            git_name: "Ada Lovelace".to_string(),
+            git_email: "ada@example.com".to_string(),
+        });
+        let opened = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(settings, cx);
+            let store = cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx));
+            let shown = store.clone();
+            let (handle, panel) = gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| DetailsPanel::new(shown, cx))
+            })
+            .unwrap();
+            (handle, store, panel)
+        });
+        cx.run_until_parked();
+        opened
+    }
+
+    fn open_editor(
+        handle: AnyWindowHandle,
+        store: &Entity<RepositoryStore>,
+        panel: &Entity<DetailsPanel>,
+        commit: &str,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        store.update(cx, |store, cx| {
+            store.select(Selection::Commit(commit.to_string()), cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.edit_message(commit, window, cx));
+        })
+        .unwrap();
+        cx.read(|cx| panel.read(cx).editor.is_some())
+    }
+
+    #[gpui_kit::test]
+    fn offers_the_pencil_on_every_commit_of_the_checked_out_branch_only(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let root = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "side"]);
+        let outside = test.commit_file("b.txt", "b\n", "Side");
+        test.git(&["switch", "--quiet", "main"]);
+        let middle = test.commit_file("c.txt", "c\n", "Middle");
+        let head = test.commit_file("d.txt", "d\n", "Head");
+        let (handle, store, panel) = open_panel(&test, cx);
+        let pencil = |commit: &str, cx: &mut TestAppContext| {
+            let shown = open_editor(handle, &store, &panel, commit, cx);
+            let count = cx.read(|cx| panel.read(cx).changed_commits(commit));
+            (shown, count)
+        };
+
+        assert_eq!(pencil(&head, cx), (true, Some(1)));
+        assert_eq!(pencil(&middle, cx), (true, Some(2)));
+        assert_eq!(pencil(&root, cx), (true, Some(3)));
+        assert_eq!(pencil(&outside, cx), (false, None));
+    }
+
+    #[gpui_kit::test]
+    fn updates_the_message_of_an_older_commit_as_one_undoable_step(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("b.txt", "b\n", "Second");
+        let tip = test.commit_file("c.txt", "c\n", "Third");
+        let (handle, store, panel) = open_panel(&test, cx);
+
+        assert!(open_editor(handle, &store, &panel, &second, cx));
+        let field = cx.read(|cx| panel.read(cx).editor.as_ref().unwrap().summary.clone());
+        cx.update_window(handle, |_, window, cx| {
+            field.update(cx, |field, cx| {
+                field.set_value("Second, reworded", window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| remaining_summary_length(&field.read(cx).value())),
+            56
+        );
+        panel.update(cx, |panel, cx| panel.update_message(cx));
+        cx.run_until_parked();
+
+        assert_eq!(
+            test.git(&["log", "--format=%s"]),
+            "Third\nSecond, reworded\nFirst\n"
+        );
+        assert_eq!(
+            cx.read(|cx| store.read(cx).undo_label()),
+            Some("message change")
+        );
+        store.update(cx, |store, cx| store.undo(cx));
+        cx.run_until_parked();
+        assert_eq!(test.repository.head_id(), Some(tip));
+    }
 
     #[test]
     fn builds_the_same_message_when_only_surrounding_whitespace_differs() {
