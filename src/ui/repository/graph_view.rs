@@ -20,6 +20,7 @@ use gpui_kit::{
     anchored, canvas, deferred, div, point, px, uniform_list,
 };
 
+use crate::avatars::AvatarStore;
 use crate::git::{ChangeKind, Commit, WorkingStatus};
 use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
@@ -28,8 +29,8 @@ use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
 use crate::ui::clickable::Clickable;
 use crate::ui::repository::graph_canvas::{
-    BAND_INSET, Connector, GraphColumn, NODE_DIAMETER, NodeKind, ROW_HEIGHT, RowPainter, Segment,
-    lanes_width,
+    BAND_INSET, Connector, GraphColumn, NODE_AVATAR_DIAMETER, NODE_DIAMETER, NodeKind, ROW_HEIGHT,
+    RowPainter, Segment, lanes_width,
 };
 use crate::ui::repository::label_list::{
     LabelList, LabelRow, Pending, remotes_tooltip, trailing_icons,
@@ -551,6 +552,9 @@ impl GraphView {
                     search.is_active() && !row.id().is_some_and(|id| search.contains(id));
                 content.list_room = (listed == Some(index)).then_some(list_room);
                 content.dotted = working_line.and_then(|line| line.segment(index));
+                if let NodeKind::Author(email, image) = &mut content.node {
+                    *image = AvatarStore::for_email(email, NODE_AVATAR_DIAMETER, cx);
+                }
                 let summary_field = matches!(row, HistoryRow::WorkingTree)
                     .then(|| self.render_summary_field(index, summary_focused, &palette, cx));
                 Some(self.render_row(row, content, summary_field, layout, &palette, cx))
@@ -1482,7 +1486,7 @@ impl RowContent {
                 let node = if commit.is_merge() {
                     NodeKind::Merge
                 } else {
-                    NodeKind::Author(commit.author_email.clone().into())
+                    NodeKind::Author(commit.author_email.clone().into(), None)
                 };
                 (node, labels.clone(), commit.summary.clone().into(), None)
             }

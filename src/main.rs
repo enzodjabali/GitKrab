@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod avatars;
 mod brand;
 mod file_kind;
 mod git;
@@ -35,6 +36,7 @@ fn main() {
         ui::init(cx);
         theme::init(cx);
         SettingsStore::init(cx);
+        avatars::AvatarStore::init(cx);
         theme::set_appearance(SettingsStore::preferences(cx).appearance, cx);
         actions::init(cx);
         if let Some(prompts) = git::askpass::start() {

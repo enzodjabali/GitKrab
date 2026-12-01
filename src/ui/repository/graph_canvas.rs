@@ -1,11 +1,13 @@
+use std::sync::Arc;
+
 use gpui_kit::{
-    BorderStyle, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, SharedString, Window, fill,
-    linear_color_stop, linear_gradient, point, px, quad, size,
+    BorderStyle, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, RenderImage, SharedString,
+    Window, fill, linear_color_stop, linear_gradient, point, px, quad, size,
 };
 
 use crate::graph::GraphRow;
 use crate::theme::{Palette, mix};
-use crate::ui::avatar::paint_identicon;
+use crate::ui::avatar::paint_avatar;
 
 pub const ROW_HEIGHT: f32 = 28.;
 pub const BAND_INSET: f32 = 3.;
@@ -14,6 +16,7 @@ const GRAPH_PADDING: f32 = 6.;
 pub const NODE_DIAMETER: f32 = 22.;
 const MERGE_DIAMETER: f32 = 12.;
 const RING_WIDTH: f32 = 2.;
+pub const NODE_AVATAR_DIAMETER: f32 = NODE_DIAMETER - RING_WIDTH * 2.;
 const LINE_WIDTH: f32 = 2.;
 const CONNECTOR_WIDTH: f32 = 1.;
 const CONNECTOR_OPACITY: f32 = 0.45;
@@ -30,7 +33,7 @@ const SCROLL_THUMB_MIN_WIDTH: f32 = 24.;
 
 #[derive(Clone)]
 pub enum NodeKind {
-    Author(SharedString),
+    Author(SharedString, Option<Arc<RenderImage>>),
     Merge,
     WorkingTree,
     Stash,
@@ -390,11 +393,11 @@ impl RowPainter {
 
     fn paint_node_at(&self, center: Point<Pixels>, color: Hsla, window: &mut Window) {
         match &self.node {
-            NodeKind::Author(seed) => {
+            NodeKind::Author(seed, image) => {
                 let ring = circle_bounds(center, NODE_DIAMETER);
                 window.paint_quad(fill(ring, color).corner_radii(px(NODE_DIAMETER / 2.)));
-                let avatar = circle_bounds(center, NODE_DIAMETER - RING_WIDTH * 2.);
-                paint_identicon(avatar, seed, self.palette.avatar, window);
+                let avatar = circle_bounds(center, NODE_AVATAR_DIAMETER);
+                paint_avatar(avatar, image.as_ref(), seed, self.palette.avatar, window);
             }
             NodeKind::Merge => {
                 let dot = circle_bounds(center, MERGE_DIAMETER);

@@ -1,8 +1,12 @@
+use std::sync::Arc;
+
 use gpui_kit::{
-    App, Bounds, Hsla, IntoElement, Pixels, RenderOnce, SharedString, Styled, Window, canvas, fill,
-    hsla, point, px, size,
+    App, Bounds, Corners, Hsla, IntoElement, Pixels, RenderImage, RenderOnce, SharedString, Styled,
+    Window, canvas, fill, hsla, point, px, size,
 };
 
+use crate::avatars::AvatarStore;
+use crate::settings::Profile;
 use crate::theme::Palette;
 
 const GRID_SIZE: usize = 5;
@@ -57,10 +61,42 @@ pub fn paint_identicon(bounds: Bounds<Pixels>, seed: &str, background: Hsla, win
     }
 }
 
+pub fn paint_avatar(
+    bounds: Bounds<Pixels>,
+    image: Option<&Arc<RenderImage>>,
+    seed: &str,
+    background: Hsla,
+    window: &mut Window,
+) {
+    let Some(image) = image else {
+        paint_identicon(bounds, seed, background, window);
+        return;
+    };
+    let radius = bounds.size.width.min(bounds.size.height) / 2.;
+    window.paint_quad(fill(bounds, background).corner_radii(radius));
+    window
+        .paint_image(
+            bounds,
+            bounds,
+            Corners::all(radius),
+            image.clone(),
+            0,
+            false,
+        )
+        .ok();
+}
+
+enum Picture {
+    Author,
+    Profile(Option<String>),
+    Image(Option<Arc<RenderImage>>),
+}
+
 #[derive(IntoElement)]
 pub struct Avatar {
     seed: SharedString,
     diameter: Pixels,
+    picture: Picture,
 }
 
 impl Avatar {
@@ -68,7 +104,22 @@ impl Avatar {
         Self {
             seed: seed.into(),
             diameter: px(28.),
+            picture: Picture::Author,
         }
+    }
+
+    pub fn profile(profile: &Profile) -> Self {
+        Self::new(profile.git_email.clone()).profile_file(profile.avatar.clone())
+    }
+
+    pub fn profile_file(mut self, file: Option<String>) -> Self {
+        self.picture = Picture::Profile(file);
+        self
+    }
+
+    pub fn image(mut self, image: Option<Arc<RenderImage>>) -> Self {
+        self.picture = Picture::Image(image);
+        self
     }
 
     pub fn diameter(mut self, diameter: Pixels) -> Self {
@@ -80,10 +131,20 @@ impl Avatar {
 impl RenderOnce for Avatar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let background = Palette::of(cx).avatar;
+        let diameter = f32::from(self.diameter);
+        let image = match self.picture {
+            Picture::Author => AvatarStore::for_email(&self.seed, diameter, cx),
+            Picture::Profile(file) => {
+                file.and_then(|file| AvatarStore::profile_image(&file, diameter, cx))
+            }
+            Picture::Image(image) => image,
+        };
         let seed = self.seed;
         canvas(
             |_, _, _| (),
-            move |bounds, _, window, _| paint_identicon(bounds, &seed, background, window),
+            move |bounds, _, window, _| {
+                paint_avatar(bounds, image.as_ref(), &seed, background, window)
+            },
         )
         .size(self.diameter)
         .flex_shrink_0()

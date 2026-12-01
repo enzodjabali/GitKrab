@@ -23,9 +23,9 @@ impl Onboarding {
         let form = cx.new(|cx| ProfileForm::new(None, window, cx).submit_on_enter());
         form.update(cx, |form, cx| form.focus(window, cx));
         let subscription = cx.subscribe(&form, |_, _, event: &ProfileSubmitted, cx| {
-            SettingsStore::update(cx, |settings| {
-                settings.add_profile(&event.0);
-            });
+            let ProfileSubmitted(draft, avatar) = event;
+            let profile = SettingsStore::update(cx, |settings| settings.add_profile(draft));
+            avatar.clone().apply(profile, cx);
         });
         Self {
             form,
