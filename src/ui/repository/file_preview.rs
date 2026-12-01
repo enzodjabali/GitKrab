@@ -17,11 +17,24 @@ use crate::ui::repository::store::{
 const CHECKER_CELL: f32 = 10.;
 const CARD_ICON_SIZE: f32 = 48.;
 const OPEN_LABEL: &str = "Open with the default application";
-pub const SAVE_LABEL: &str = "Save a copy...";
-const SAVE_PREVIOUS_LABEL: &str = "Save the previous version...";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionLabels {
+    pub copy: &'static str,
+    pub save: &'static str,
+}
+
+pub const VERSION_LABELS: VersionLabels = VersionLabels {
+    copy: "Copy",
+    save: "Save a copy...",
+};
+const PREVIOUS_VERSION_LABELS: VersionLabels = VersionLabels {
+    copy: "Copy the previous version",
+    save: "Save the previous version...",
+};
 
 pub type VersionAction<'a> =
-    &'a dyn Fn(VersionSide, &PreviewSide, &'static str) -> Option<AnyElement>;
+    &'a dyn Fn(VersionSide, &PreviewSide, VersionLabels) -> Option<AnyElement>;
 
 pub fn render_file_preview(
     preview: &FilePreview,
@@ -45,7 +58,7 @@ fn render_image_columns(
 ) -> AnyElement {
     let compared = preview.before.is_some() && preview.after.is_some();
     let column = |id: &'static str, label: &'static str, version: VersionSide, side| {
-        let action = action(version, side, SAVE_LABEL);
+        let action = action(version, side, VERSION_LABELS);
         image_column(id, compared.then_some(label), side, action, store, palette)
     };
     h_flex()
@@ -264,7 +277,7 @@ fn render_file_card(
                 .pt_3()
                 .gap_2()
                 .child(open_button("open-file", OPEN_LABEL, shown.version.clone(), store).primary())
-                .children(action(shown_side, shown, SAVE_LABEL)),
+                .children(action(shown_side, shown, VERSION_LABELS)),
         )
         .children(previous.map(|previous| {
             h_flex()
@@ -275,7 +288,11 @@ fn render_file_card(
                     previous.version.clone(),
                     store,
                 ))
-                .children(action(VersionSide::Before, previous, SAVE_PREVIOUS_LABEL))
+                .children(action(
+                    VersionSide::Before,
+                    previous,
+                    PREVIOUS_VERSION_LABELS,
+                ))
         }))
         .into_any_element()
 }

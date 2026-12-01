@@ -21,8 +21,8 @@ use crate::undo::UndoableAction;
 pub use diff::{DiffSource, OpenedDiff};
 pub use file_view::{FileView, Loadable};
 pub use preview::{
-    CLIPBOARD_HOLDS_IMAGES, ClipboardForm, FilePreview, PreviewContent, PreviewImage, PreviewSide,
-    VersionSide, forget_opened_files,
+    ClipboardForm, FilePreview, PreviewContent, PreviewImage, PreviewSide, VersionSide,
+    copy_support, forget_opened_files,
 };
 pub use search::CommitSearch;
 

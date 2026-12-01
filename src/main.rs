@@ -10,6 +10,8 @@ mod graphics;
 mod history;
 mod pdf;
 mod settings;
+#[cfg(target_os = "linux")]
+mod system_clipboard;
 mod theme;
 mod time;
 mod ui;

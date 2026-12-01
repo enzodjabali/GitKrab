@@ -1,11 +1,13 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::error::{GitError, GitResult};
 use super::repository::Repository;
 
 const PARTIAL_PREFIX: &str = ".partial-";
+const WORKING_COPY_PREFIX: &str = "working-tree-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VersionLocation {
@@ -109,6 +111,21 @@ impl Repository {
             .write_output(File::create(&partial)?)?;
         protect_copy(&partial)?;
         std::fs::rename(&partial, &target)?;
+        Ok(target)
+    }
+
+    pub fn export_copy(&self, version: &FileVersion, folder: &Path) -> GitResult<PathBuf> {
+        if version.object_name().is_some() {
+            return self.export_version(version, folder);
+        }
+        static NEXT_WORKING_COPY: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT_WORKING_COPY.fetch_add(1, Ordering::Relaxed);
+        let directory = folder.join(format!("{WORKING_COPY_PREFIX}{number}"));
+        let _ = std::fs::remove_dir_all(&directory);
+        create_private_folder(&directory)?;
+        let target = directory.join(version.file_name());
+        std::fs::copy(self.root().join(&version.path), &target)?;
+        protect_copy(&target)?;
         Ok(target)
     }
 
@@ -404,5 +421,41 @@ mod tests {
         assert_eq!(std::fs::read(&current).unwrap(), b"%PDF-1 second");
         assert_eq!(working, test.repository.root().join("docs/report.pdf"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn copies_every_version_to_a_protected_file_under_its_own_name() {
+        let test = TestRepository::new();
+        let first = test.commit_file("dist/package.zip", "PK first\0", "Add the package");
+        test.write("dist/package.zip", "PK working\0");
+        let folder = scratch_folder("copy");
+        let old = FileVersion::in_commit(&first, "dist/package.zip");
+        let working = FileVersion::in_working_tree("dist/package.zip");
+
+        let stored = test.repository.export_copy(&old, &folder).unwrap();
+        let current = test.repository.export_copy(&working, &folder).unwrap();
+        test.write("dist/package.zip", "PK changed\0");
+        let changed = test.repository.export_copy(&working, &folder).unwrap();
+
+        assert_eq!(
+            stored,
+            test.repository.export_version(&old, &folder).unwrap()
+        );
+        for (copy, content) in [
+            (&stored, "PK first\0"),
+            (&current, "PK working\0"),
+            (&changed, "PK changed\0"),
+        ] {
+            assert!(copy.starts_with(&folder));
+            assert_eq!(copy.file_name().unwrap(), "package.zip");
+            assert_eq!(std::fs::read(copy).unwrap(), content.as_bytes());
+            assert_eq!(
+                std::fs::metadata(copy).unwrap().permissions().readonly(),
+                cfg!(unix)
+            );
+        }
+        assert_ne!(current, changed);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!folder.exists());
     }
 }
