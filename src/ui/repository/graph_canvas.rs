@@ -11,7 +11,7 @@ pub const ROW_HEIGHT: f32 = 28.;
 pub const BAND_INSET: f32 = 3.;
 const LANE_WIDTH: f32 = 22.;
 const GRAPH_PADDING: f32 = 6.;
-const NODE_DIAMETER: f32 = 22.;
+pub const NODE_DIAMETER: f32 = 22.;
 const MERGE_DIAMETER: f32 = 12.;
 const RING_WIDTH: f32 = 2.;
 const LINE_WIDTH: f32 = 2.;
@@ -171,7 +171,7 @@ impl GraphColumn {
         self.lanes_left() + lane_center(lane) - px(self.first_lane as f32 * LANE_WIDTH)
     }
 
-    fn node_x(&self, lane: usize) -> (Pixels, bool) {
+    pub fn node_x(&self, lane: usize) -> (Pixels, bool) {
         let (count, _) = self.shown();
         if lane < self.first_lane {
             (px(OVERFLOW_WIDTH / 2.), true)
