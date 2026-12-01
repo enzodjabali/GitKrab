@@ -1,11 +1,6 @@
-use std::time::Duration;
-
 use gpui_kit::assets::IconName;
 
 use crate::history::{RefLabel, RefLabelKind};
-
-pub const OPEN_DELAY: Duration = Duration::from_millis(250);
-pub const CLOSE_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabelRow {
@@ -14,7 +9,7 @@ pub struct LabelRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Timer {
+pub enum Pending {
     Open,
     Close,
     Stop,
@@ -34,7 +29,7 @@ impl LabelList {
         self.shown.as_ref()
     }
 
-    pub fn point_labels(&mut self, row: LabelRow, hovered: bool) -> Timer {
+    pub fn point_labels(&mut self, row: LabelRow, hovered: bool) -> Pending {
         let left = self
             .pointed
             .as_ref()
@@ -43,22 +38,22 @@ impl LabelList {
             self.pointed = hovered.then_some(row);
             self.pressed = false;
         }
-        self.timer()
+        self.pending()
     }
 
-    pub fn press_labels(&mut self, pressed: bool) -> Timer {
+    pub fn press_labels(&mut self, pressed: bool) -> Pending {
         self.pressed = pressed;
-        self.timer()
+        self.pending()
     }
 
-    pub fn point_list(&mut self, hovered: bool) -> Timer {
+    pub fn point_list(&mut self, hovered: bool) -> Pending {
         self.over_list = hovered;
-        self.timer()
+        self.pending()
     }
 
-    pub fn set_menu_open(&mut self, open: bool) -> Timer {
+    pub fn set_menu_open(&mut self, open: bool) -> Pending {
         self.menu_is_open = open;
-        self.timer()
+        self.pending()
     }
 
     pub fn show_pointed(&mut self) {
@@ -87,11 +82,11 @@ impl LabelList {
             || (self.pointed.is_some() && self.pointed == self.shown)
     }
 
-    fn timer(&self) -> Timer {
+    fn pending(&self) -> Pending {
         match &self.pointed {
-            Some(row) if self.can_open() && self.shown.as_ref() != Some(row) => Timer::Open,
-            _ if self.shown.is_some() && !self.is_held() => Timer::Close,
-            _ => Timer::Stop,
+            Some(row) if self.can_open() && self.shown.as_ref() != Some(row) => Pending::Open,
+            _ if self.shown.is_some() && !self.is_held() => Pending::Close,
+            _ => Pending::Stop,
         }
     }
 }
@@ -139,7 +134,7 @@ mod tests {
 
     fn shown_after_pointing(index: usize) -> LabelList {
         let mut list = LabelList::default();
-        assert_eq!(list.point_labels(row(index), true), Timer::Open);
+        assert_eq!(list.point_labels(row(index), true), Pending::Open);
         list.show_pointed();
         list
     }
@@ -149,7 +144,7 @@ mod tests {
         let mut list = shown_after_pointing(3);
 
         assert_eq!(list.shown(), Some(&row(3)));
-        assert_eq!(list.point_labels(row(3), false), Timer::Close);
+        assert_eq!(list.point_labels(row(3), false), Pending::Close);
         list.close_unless_held();
         assert_eq!(list.shown(), None);
     }
@@ -158,8 +153,8 @@ mod tests {
     fn leaving_the_labels_before_the_delay_opens_nothing() {
         let mut list = LabelList::default();
 
-        assert_eq!(list.point_labels(row(3), true), Timer::Open);
-        assert_eq!(list.point_labels(row(3), false), Timer::Stop);
+        assert_eq!(list.point_labels(row(3), true), Pending::Open);
+        assert_eq!(list.point_labels(row(3), false), Pending::Stop);
         list.show_pointed();
         assert_eq!(list.shown(), None);
     }
@@ -168,11 +163,11 @@ mod tests {
     fn a_press_on_the_labels_holds_the_list_back_until_the_button_is_released() {
         let mut list = LabelList::default();
 
-        assert_eq!(list.point_labels(row(3), true), Timer::Open);
-        assert_eq!(list.press_labels(true), Timer::Stop);
+        assert_eq!(list.point_labels(row(3), true), Pending::Open);
+        assert_eq!(list.press_labels(true), Pending::Stop);
         list.show_pointed();
         assert_eq!(list.shown(), None);
-        assert_eq!(list.press_labels(false), Timer::Open);
+        assert_eq!(list.press_labels(false), Pending::Open);
         list.show_pointed();
         assert_eq!(list.shown(), Some(&row(3)));
     }
@@ -183,17 +178,17 @@ mod tests {
         list.point_labels(row(3), true);
         list.press_labels(true);
 
-        assert_eq!(list.point_labels(row(3), false), Timer::Stop);
-        assert_eq!(list.point_labels(row(3), true), Timer::Open);
+        assert_eq!(list.point_labels(row(3), false), Pending::Stop);
+        assert_eq!(list.point_labels(row(3), true), Pending::Open);
     }
 
     #[test]
     fn a_press_on_other_labels_lets_the_shown_list_close() {
         let mut list = shown_after_pointing(3);
 
-        assert_eq!(list.point_labels(row(3), false), Timer::Close);
-        assert_eq!(list.point_labels(row(7), true), Timer::Open);
-        assert_eq!(list.press_labels(true), Timer::Close);
+        assert_eq!(list.point_labels(row(3), false), Pending::Close);
+        assert_eq!(list.point_labels(row(7), true), Pending::Open);
+        assert_eq!(list.press_labels(true), Pending::Close);
         list.close_unless_held();
         assert_eq!(list.shown(), None);
     }
@@ -202,21 +197,21 @@ mod tests {
     fn stays_open_while_the_pointer_is_over_the_labels_or_the_list() {
         let mut list = shown_after_pointing(3);
 
-        assert_eq!(list.point_list(true), Timer::Stop);
-        assert_eq!(list.point_labels(row(3), false), Timer::Stop);
+        assert_eq!(list.point_list(true), Pending::Stop);
+        assert_eq!(list.point_labels(row(3), false), Pending::Stop);
         list.close_unless_held();
         assert_eq!(list.shown(), Some(&row(3)));
-        assert_eq!(list.point_labels(row(3), true), Timer::Stop);
-        assert_eq!(list.point_list(false), Timer::Stop);
-        assert_eq!(list.point_labels(row(3), false), Timer::Close);
+        assert_eq!(list.point_labels(row(3), true), Pending::Stop);
+        assert_eq!(list.point_list(false), Pending::Stop);
+        assert_eq!(list.point_labels(row(3), false), Pending::Close);
     }
 
     #[test]
     fn a_pointer_that_comes_back_before_the_delay_keeps_the_list_open() {
         let mut list = shown_after_pointing(3);
 
-        assert_eq!(list.point_labels(row(3), false), Timer::Close);
-        assert_eq!(list.point_labels(row(3), true), Timer::Stop);
+        assert_eq!(list.point_labels(row(3), false), Pending::Close);
+        assert_eq!(list.point_labels(row(3), true), Pending::Stop);
         list.close_unless_held();
         assert_eq!(list.shown(), Some(&row(3)));
     }
@@ -229,7 +224,7 @@ mod tests {
             commit: "reloaded".to_string(),
         };
 
-        assert_eq!(list.point_labels(replaced, false), Timer::Close);
+        assert_eq!(list.point_labels(replaced, false), Pending::Close);
         list.close_unless_held();
         assert_eq!(list.shown(), None);
     }
@@ -239,14 +234,14 @@ mod tests {
         let mut list = shown_after_pointing(3);
         list.point_list(true);
 
-        assert_eq!(list.set_menu_open(true), Timer::Stop);
-        assert_eq!(list.point_list(false), Timer::Stop);
-        assert_eq!(list.point_labels(row(5), true), Timer::Stop);
+        assert_eq!(list.set_menu_open(true), Pending::Stop);
+        assert_eq!(list.point_list(false), Pending::Stop);
+        assert_eq!(list.point_labels(row(5), true), Pending::Stop);
         list.show_pointed();
         list.close_unless_held();
         assert_eq!(list.shown(), Some(&row(3)));
-        assert_eq!(list.point_labels(row(5), false), Timer::Stop);
-        assert_eq!(list.set_menu_open(false), Timer::Close);
+        assert_eq!(list.point_labels(row(5), false), Pending::Stop);
+        assert_eq!(list.set_menu_open(false), Pending::Close);
         list.close_unless_held();
         assert_eq!(list.shown(), None);
     }
@@ -255,11 +250,11 @@ mod tests {
     fn pointing_at_the_labels_of_another_commit_shows_them_after_the_delay() {
         let mut list = shown_after_pointing(3);
 
-        assert_eq!(list.point_labels(row(3), false), Timer::Close);
-        assert_eq!(list.point_labels(row(7), true), Timer::Open);
+        assert_eq!(list.point_labels(row(3), false), Pending::Close);
+        assert_eq!(list.point_labels(row(7), true), Pending::Open);
         list.show_pointed();
         assert_eq!(list.shown(), Some(&row(7)));
-        assert_eq!(list.point_labels(row(7), false), Timer::Close);
+        assert_eq!(list.point_labels(row(7), false), Pending::Close);
     }
 
     #[test]
@@ -269,9 +264,9 @@ mod tests {
 
         list.dismiss();
         assert_eq!(list.shown(), None);
-        assert_eq!(list.point_list(false), Timer::Stop);
-        assert_eq!(list.point_labels(row(3), false), Timer::Stop);
-        assert_eq!(list.point_labels(row(3), true), Timer::Open);
+        assert_eq!(list.point_list(false), Pending::Stop);
+        assert_eq!(list.point_labels(row(3), false), Pending::Stop);
+        assert_eq!(list.point_labels(row(3), true), Pending::Open);
     }
 
     #[test]
