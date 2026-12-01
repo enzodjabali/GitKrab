@@ -15,6 +15,7 @@ use gpui_kit::{
     Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
+use crate::avatars::Forge;
 use crate::git::{ChangeKind, Commit, FileChange, short_id};
 use crate::theme::Palette;
 use crate::time::local_date_time;
@@ -337,6 +338,7 @@ impl DetailsPanel {
         let id = commit.id.clone();
         let parents = commit.parents.clone();
         let store = self.store.clone();
+        let forge = Forge::of_remotes(&self.store.read(cx).snapshot().remotes);
         v_flex()
             .flex_shrink_0()
             .child(
@@ -370,7 +372,11 @@ impl DetailsPanel {
                     .py_2()
                     .gap_3()
                     .items_start()
-                    .child(Avatar::new(commit.author_email.clone()).diameter(px(36.)))
+                    .child(
+                        Avatar::new(commit.author_email.clone())
+                            .commit(forge, commit.id.clone())
+                            .diameter(px(36.)),
+                    )
                     .child(
                         v_flex()
                             .flex_1()

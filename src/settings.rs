@@ -43,6 +43,7 @@ pub struct Preferences {
     pub details_width: Option<u32>,
     pub labels_column_width: Option<u32>,
     pub graph_column_width: Option<u32>,
+    pub show_remote_avatars: bool,
 }
 
 impl Default for Preferences {
@@ -56,6 +57,7 @@ impl Default for Preferences {
             details_width: None,
             labels_column_width: None,
             graph_column_width: None,
+            show_remote_avatars: true,
         }
     }
 }
@@ -864,6 +866,19 @@ mod tests {
         assert_eq!(loaded.preferences.labels_column_width, Some(164));
         assert_eq!(loaded.preferences.graph_column_width, Some(520));
         assert_eq!(loaded.preferences.sidebar_width, Some(250));
+    }
+
+    #[test]
+    fn shows_remote_avatars_unless_turned_off() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"preferences":{"appearance":"light"}}"#).unwrap();
+        assert!(settings.preferences.show_remote_avatars);
+
+        let mut settings = settings;
+        settings.preferences.show_remote_avatars = false;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(!loaded.preferences.show_remote_avatars);
     }
 
     #[test]
