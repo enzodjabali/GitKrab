@@ -20,7 +20,7 @@ use gpui_kit::{
     anchored, canvas, deferred, div, point, px, uniform_list,
 };
 
-use crate::git::{ChangeKind, WorkingStatus};
+use crate::git::{ChangeKind, Commit, WorkingStatus};
 use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
 use crate::settings::{Preferences, SettingsStore};
@@ -28,7 +28,8 @@ use crate::theme::{Palette, mix};
 use crate::time::{now, relative_time};
 use crate::ui::clickable::Clickable;
 use crate::ui::repository::graph_canvas::{
-    BAND_INSET, Connector, GraphColumn, NodeKind, ROW_HEIGHT, RowPainter, Segment, lanes_width,
+    BAND_INSET, Connector, GraphColumn, NODE_DIAMETER, NodeKind, ROW_HEIGHT, RowPainter, Segment,
+    lanes_width,
 };
 use crate::ui::repository::label_list::{
     LabelList, LabelRow, Pending, remotes_tooltip, trailing_icons,
@@ -570,6 +571,14 @@ impl GraphView {
         let selected = content.selected;
         let listed = content.list_room.is_some();
         let lane_color = palette.lane(content.graph.lane);
+        let author = match row {
+            HistoryRow::Commit { commit, .. } | HistoryRow::Stash { commit, .. } => {
+                let (node_x, _) = layout.column.node_x(content.graph.lane);
+                let left = layout.labels_width + node_x - px(NODE_DIAMETER / 2.);
+                Some((left, SharedString::from(author_tooltip(commit))))
+            }
+            HistoryRow::WorkingTree => None,
+        };
         let graph_width = layout.column.width;
         let labels =
             self.render_labels(row, &content, layout.labels_width, lane_color, palette, cx);
@@ -627,6 +636,16 @@ impl GraphView {
                 .h_full()
                 .w(layout.labels_width + graph_width),
             )
+            .children(author.map(|(left, tooltip)| {
+                div()
+                    .id(("author", index))
+                    .absolute()
+                    .top(px((ROW_HEIGHT - NODE_DIAMETER) / 2.))
+                    .left(left)
+                    .size(px(NODE_DIAMETER))
+                    .rounded_full()
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            }))
             .child(labels)
             .child(div().w(graph_width).h_full().flex_shrink_0())
             .child(
@@ -1594,6 +1613,19 @@ fn render_more_labels(
         .child(format!("+{count}"))
 }
 
+fn author_tooltip(commit: &Commit) -> String {
+    let author = format!("{} <{}>", commit.author_name, commit.author_email);
+    if commit.committer_name == commit.author_name && commit.committer_email == commit.author_email
+    {
+        author
+    } else {
+        format!(
+            "{author}\nCommitted by {} <{}>",
+            commit.committer_name, commit.committer_email
+        )
+    }
+}
+
 fn date_top() -> f32 {
     (1. - DATE_HEIGHT) / 2.
 }
@@ -1795,6 +1827,30 @@ mod tests {
         assert_eq!(narrow.column.width, px(120.));
         assert!(narrow.column.is_clipped());
         assert!(!wide.column.is_clipped());
+    }
+
+    #[test]
+    fn the_avatar_names_the_author_and_a_different_committer() {
+        let mut commit = Commit {
+            author_name: "Ada Lovelace".to_string(),
+            author_email: "ada@example.com".to_string(),
+            committer_name: "Ada Lovelace".to_string(),
+            committer_email: "ada@example.com".to_string(),
+            id: "a".repeat(40),
+            parents: Vec::new(),
+            author_time: 0,
+            commit_time: 0,
+            summary: String::new(),
+            body: String::new(),
+        };
+        assert_eq!(author_tooltip(&commit), "Ada Lovelace <ada@example.com>");
+
+        commit.committer_name = "Bob".to_string();
+        commit.committer_email = "bob@example.com".to_string();
+        assert_eq!(
+            author_tooltip(&commit),
+            "Ada Lovelace <ada@example.com>\nCommitted by Bob <bob@example.com>"
+        );
     }
 
     #[test]
