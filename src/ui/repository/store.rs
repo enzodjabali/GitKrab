@@ -1,5 +1,6 @@
 mod branches;
 mod changes;
+mod commit_files;
 mod diff;
 mod file_view;
 mod operations;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
-use crate::git::{Commit, FileChange, Repository, Stash, Tag};
+use crate::git::{Commit, Repository, Stash, Tag};
 use crate::history::{HistoryRow, RefFilter, Snapshot};
 use crate::undo::UndoableAction;
 
@@ -19,6 +20,7 @@ pub use diff::{DiffSource, OpenedDiff};
 pub use file_view::{FileView, Loadable};
 pub use search::CommitSearch;
 
+use commit_files::CommitFiles;
 use file_view::FileInspection;
 use operations::Operation;
 
@@ -53,11 +55,6 @@ pub struct PushTarget {
     pub remote_branch: String,
 }
 
-struct CommitChanges {
-    commit: String,
-    changes: Vec<FileChange>,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotRevisions {
     pub references: usize,
@@ -85,7 +82,7 @@ pub struct RepositoryStore {
     commit_limit: usize,
     loading: bool,
     generation: usize,
-    commit_changes: Option<CommitChanges>,
+    commit_files: CommitFiles,
     commit_changes_revision: usize,
     opened_diff: Option<OpenedDiff>,
     diff_revision: usize,
@@ -113,7 +110,7 @@ impl RepositoryStore {
             commit_limit: INITIAL_COMMIT_LIMIT,
             loading: false,
             generation: 0,
-            commit_changes: None,
+            commit_files: CommitFiles::default(),
             commit_changes_revision: 0,
             opened_diff: None,
             diff_revision: 0,
@@ -255,7 +252,7 @@ impl RepositoryStore {
             self.selection = selection;
             self.opened_diff = None;
             self.diff_revision += 1;
-            self.load_commit_changes(cx);
+            self.select_commit_changes(cx);
             cx.notify();
         }
     }
@@ -271,16 +268,6 @@ impl RepositoryStore {
         self.commit_changes_revision
     }
 
-    pub fn selected_changes(&self) -> Option<&[FileChange]> {
-        let Selection::Commit(id) = &self.selection else {
-            return None;
-        };
-        self.commit_changes
-            .as_ref()
-            .filter(|loaded| &loaded.commit == id)
-            .map(|loaded| loaded.changes.as_slice())
-    }
-
     pub(super) fn find_commit(&self, id: &str) -> Option<&Commit> {
         self.snapshot
             .row_index(id)
@@ -290,47 +277,6 @@ impl RepositoryStore {
 
     pub(super) fn find_stash(&self, id: &str) -> Option<&Stash> {
         self.snapshot.stashes.iter().find(|stash| stash.id == id)
-    }
-
-    fn load_commit_changes(&mut self, cx: &mut Context<Self>) {
-        let Some(commit) = self.selected_commit().cloned() else {
-            return;
-        };
-        if self.selected_changes().is_some() {
-            return;
-        }
-        let stash = self.find_stash(&commit.id).cloned();
-        let repository = self.repository.clone();
-        cx.spawn(async move |store, cx| {
-            let id = commit.id.clone();
-            let loaded = cx
-                .background_spawn(async move {
-                    match &stash {
-                        Some(stash) => repository.stash_changes(stash),
-                        None => repository.commit_changes(&commit),
-                    }
-                })
-                .await;
-            store
-                .update(cx, |store, cx| {
-                    if store.selection != Selection::Commit(id.clone()) {
-                        return;
-                    }
-                    match loaded {
-                        Ok(changes) => {
-                            store.commit_changes = Some(CommitChanges {
-                                commit: id,
-                                changes,
-                            });
-                            store.commit_changes_revision += 1;
-                        }
-                        Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
-                    }
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
     }
 
     pub fn reveal(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -392,7 +338,9 @@ fn selection_for(row: &HistoryRow) -> Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{ChangeKind, References, Remote, Submodule, SubmoduleState, WorkingStatus};
+    use crate::git::{
+        ChangeKind, FileChange, References, Remote, Submodule, SubmoduleState, WorkingStatus,
+    };
 
     fn tag(name: &str) -> Tag {
         Tag {
