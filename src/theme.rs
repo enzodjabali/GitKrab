@@ -1,5 +1,6 @@
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Window, rgb};
+use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Styled, Window, rgb};
 
 use crate::settings::Appearance;
 
@@ -64,6 +65,22 @@ impl ActionColors {
 
     pub fn pressed(&self) -> Hsla {
         mix(self.fill, self.border, 0.45)
+    }
+
+    pub fn button(&self, cx: &App) -> ButtonCustomVariant {
+        ButtonCustomVariant::new(cx)
+            .color(self.border)
+            .foreground(self.text)
+            .hover(self.hovered())
+            .active(self.pressed())
+    }
+
+    pub fn paint(&self, button: Button, cx: &App) -> Button {
+        button
+            .outline()
+            .custom(self.button(cx))
+            .bg(self.fill)
+            .border_color(self.border)
     }
 }
 

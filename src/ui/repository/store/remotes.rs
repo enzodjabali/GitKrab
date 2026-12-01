@@ -6,7 +6,7 @@ use crate::git::{PullMode, Remote, RemoteBranch, rejected_as_non_fast_forward};
 use crate::undo::UndoableAction;
 
 use super::operations::{Effect, Operation};
-use super::{PushTarget, RepositoryStore, StoreEvent};
+use super::{PushTarget, RejectedPush, RepositoryStore, StoreEvent};
 
 impl RepositoryStore {
     pub fn fetch(&mut self, cx: &mut Context<Self>) {
@@ -137,35 +137,66 @@ impl RepositoryStore {
             target.branch, target.remote, target.remote_branch
         )
         .into();
-        let pushed = target.clone();
         self.enqueue_operation(
             Operation {
                 label: "Pushing",
                 uses_remote: true,
                 work: Box::new(move |repository| {
-                    repository.push_branch(
-                        &pushed.remote,
-                        &pushed.branch,
-                        &pushed.remote_branch,
+                    let pushed = repository.push_branch(
+                        &target.remote,
+                        &target.branch,
+                        &target.remote_branch,
                         set_upstream,
                         force,
-                    )?;
-                    Ok(Effect::Nothing)
-                }),
-                on_success: Box::new(move |_, cx| cx.emit(StoreEvent::Succeeded(message))),
-                on_failure: Some(Box::new(move |_, error, cx| {
-                    if !force && rejected_as_non_fast_forward(error) {
-                        cx.emit(StoreEvent::PushRejected {
-                            target,
-                            set_upstream,
-                        });
-                    } else {
-                        cx.emit(StoreEvent::Failed(error.to_string().into()));
+                    );
+                    match pushed {
+                        Ok(()) => Ok(Effect::Noticed {
+                            recorded: None,
+                            event: StoreEvent::Succeeded(message),
+                        }),
+                        Err(error) if !force && rejected_as_non_fast_forward(&error) => {
+                            Ok(Effect::PushRejected(RejectedPush::after_rejection(
+                                repository,
+                                target,
+                                set_upstream,
+                            )))
+                        }
+                        Err(error) => Err(error),
                     }
-                })),
+                }),
+                on_success: Box::new(|_, _| {}),
+                on_failure: None,
             },
             cx,
         );
+    }
+
+    pub fn rejected_push(&self) -> Option<&RejectedPush> {
+        self.rejected_push.as_ref()
+    }
+
+    pub fn dismiss_rejected_push(&mut self, cx: &mut Context<Self>) {
+        if self.rejected_push.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn pull_after_rejected_push(&mut self, cx: &mut Context<Self>) {
+        if self
+            .rejected_push
+            .take()
+            .is_some_and(|rejected| rejected.can_pull())
+        {
+            self.pull(PullMode::FastForwardIfPossible, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn force_rejected_push(&mut self, cx: &mut Context<Self>) {
+        if let Some(rejected) = self.rejected_push.take() {
+            self.push_to(rejected.target, rejected.set_upstream, true, cx);
+        }
+        cx.notify();
     }
 
     pub fn set_upstream(

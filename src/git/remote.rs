@@ -82,10 +82,16 @@ impl Repository {
             command =
                 command.arg(self.lease_over_integrated_commits(remote, branch, remote_branch)?);
         }
-        command
+        let pushed = command
             .arg(remote)
             .arg(format!("refs/heads/{branch}:refs/heads/{remote_branch}"))
-            .run()
+            .run();
+        match pushed {
+            Err(error) if force && refused_over_unseen_commits(&error) => {
+                Err(unseen_commits_error(remote, branch, remote_branch))
+            }
+            pushed => pushed,
+        }
     }
 
     fn lease_over_integrated_commits(
@@ -120,9 +126,7 @@ impl Repository {
                 )
                 .text()?;
             if !missing.trim().is_empty() {
-                return Err(GitError::Io(format!(
-                    "{remote}/{remote_branch} has commits that {branch} never had, pull them before forcing the push"
-                )));
+                return Err(unseen_commits_error(remote, branch, remote_branch));
             }
         }
         Ok(format!(
@@ -316,6 +320,23 @@ pub fn rejected_as_non_fast_forward(error: &GitError) -> bool {
         line.starts_with("! [rejected]")
             && (line.ends_with("(non-fast-forward)") || line.ends_with("(fetch first)"))
     })
+}
+
+fn refused_over_unseen_commits(error: &GitError) -> bool {
+    let GitError::CommandFailed { message, .. } = error else {
+        return false;
+    };
+    message.lines().map(str::trim).any(|line| {
+        line.starts_with("! [rejected]")
+            && (line.ends_with("(remote ref updated since checkout)")
+                || line.ends_with("(stale info)"))
+    })
+}
+
+fn unseen_commits_error(remote: &str, branch: &str, remote_branch: &str) -> GitError {
+    GitError::Io(format!(
+        "{remote}/{remote_branch} has commits that {branch} never had, pull them before forcing the push"
+    ))
 }
 
 pub(super) fn subsection<'a>(key: &'a str, section: &str) -> Option<&'a str> {
@@ -743,10 +764,13 @@ mod tests {
         test.git(&["commit", "--quiet", "--amend", "-m", "Mine"]);
         test.repository.fetch_all().unwrap();
 
-        assert!(
-            test.repository
-                .push_branch("origin", "main", "main", false, true)
-                .is_err()
+        let refused = test
+            .repository
+            .push_branch("origin", "main", "main", false, true)
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "origin/main has commits that main never had, pull them before forcing the push"
         );
         assert_eq!(test.repository.resolve("origin/main").unwrap(), shared);
     }

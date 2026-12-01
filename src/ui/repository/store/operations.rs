@@ -4,7 +4,7 @@ use crate::git::{GitError, GitResult, Repository};
 use crate::settings::SettingsStore;
 use crate::undo::UndoableAction;
 
-use super::{RepositoryStore, StoreEvent};
+use super::{RejectedPush, RepositoryStore, StoreEvent};
 
 pub(super) enum Effect {
     Nothing,
@@ -16,6 +16,7 @@ pub(super) enum Effect {
         recorded: Option<UndoableAction>,
         event: StoreEvent,
     },
+    PushRejected(RejectedPush),
 }
 
 pub(super) type Work = Box<dyn FnOnce(&Repository) -> GitResult<Effect> + Send>;
@@ -263,6 +264,7 @@ impl RepositoryStore {
                 self.undo_stack.clear();
                 self.redo_stack.clear();
             }
+            Effect::PushRejected(rejected) => self.rejected_push = Some(rejected),
         }
     }
 
