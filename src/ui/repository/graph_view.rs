@@ -54,6 +54,7 @@ const LABEL_HEIGHT: f32 = ROW_HEIGHT - BAND_INSET * 2.;
 const TIME_WIDTH: f32 = 110.;
 const DATE_HEIGHT: f32 = 18.;
 const DATE_RIGHT: f32 = 12.;
+const LIST_TOP_INSET: f32 = DATE_HEIGHT / 2. + 1.;
 const SCROLLBAR_HEIGHT: f32 = 10.;
 const SCROLLBAR_THUMB_HEIGHT: f32 = 6.;
 const SCROLLBAR_IDLE_AMOUNT: f32 = 0.45;
@@ -577,7 +578,7 @@ impl GraphView {
             strong: content.labels.iter().any(|label| label.is_current),
         });
         let date = (layout.shows_time && content.starts_period)
-            .then(|| render_date(content.period.clone(), index == 0, palette));
+            .then(|| render_date(content.period.clone(), palette));
         let painter = RowPainter {
             graph: content.graph,
             node: content.node,
@@ -855,6 +856,7 @@ impl Render for GraphView {
                     .child(
                         uniform_list("commit-rows", count, cx.processor(Self::render_rows))
                             .track_scroll(&self.scroll_handle)
+                            .pt(px(LIST_TOP_INSET))
                             .size_full(),
                     )
                     .vertical_scrollbar(&self.scroll_handle)
@@ -1592,19 +1594,14 @@ fn render_more_labels(
         .child(format!("+{count}"))
 }
 
-fn render_date(
-    period: SharedString,
-    first_row: bool,
-    palette: &Palette,
-) -> impl IntoElement + use<> {
-    let top = if first_row {
-        (ROW_HEIGHT - DATE_HEIGHT) / 2.
-    } else {
-        (1. - DATE_HEIGHT) / 2.
-    };
+fn date_top() -> f32 {
+    (1. - DATE_HEIGHT) / 2.
+}
+
+fn render_date(period: SharedString, palette: &Palette) -> impl IntoElement + use<> {
     h_flex()
         .absolute()
-        .top(px(top))
+        .top(px(date_top()))
         .right(px(DATE_RIGHT))
         .h(px(DATE_HEIGHT))
         .px_1p5()
@@ -1798,6 +1795,16 @@ mod tests {
         assert_eq!(narrow.column.width, px(120.));
         assert!(narrow.column.is_clipped());
         assert!(!wide.column.is_clipped());
+    }
+
+    #[test]
+    fn date_labels_of_neighbouring_rows_keep_apart_and_the_first_one_stays_whole() {
+        let top = |index: usize| LIST_TOP_INSET + index as f32 * ROW_HEIGHT + date_top();
+
+        assert!(top(0) >= 0.);
+        for index in 0..3 {
+            assert!(top(index) + DATE_HEIGHT + 8. <= top(index + 1));
+        }
     }
 
     #[test]
