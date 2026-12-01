@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Gitrsui
+GenericName=Git Client
+Comment=Browse, commit, branch and sync Git repositories
+Exec=gitrsui
+Icon=gitrsui
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;version control;commit;branch;merge;rebase;
+StartupWMClass=gitrsui

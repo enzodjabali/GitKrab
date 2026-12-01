@@ -1,0 +1,42 @@
+pub mod askpass;
+mod blame;
+mod branch;
+mod changes;
+mod command;
+mod conflict;
+mod diff;
+mod directories;
+mod error;
+mod file_history;
+mod identity;
+mod log;
+mod model;
+mod patch;
+mod rebase;
+mod refs;
+mod remote;
+mod repository;
+mod search;
+mod stash;
+mod status;
+mod submodule;
+mod tag;
+#[cfg(test)]
+pub mod test_support;
+
+pub use blame::{Blame, BlameCommit, WorkingFileStamp};
+pub use branch::ResetMode;
+pub use changes::DiscardSnapshot;
+pub use conflict::{ConflictSide, PendingOperation};
+pub use error::{GitError, GitResult};
+pub use file_history::FileRevision;
+pub use identity::Identity;
+pub use model::*;
+pub use patch::{Hunk, HunkLine, HunkSide, PatchTarget};
+pub use rebase::{RebaseAction, RebaseStep};
+pub use remote::{PullMode, RemoteState, rejected_as_non_fast_forward};
+pub use repository::Repository;
+pub use search::SearchMatch;
+#[cfg(test)]
+pub use status::StatusReport;
+pub use submodule::{Submodule, SubmoduleState};

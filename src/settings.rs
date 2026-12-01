@@ -1,0 +1,818 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{App, BorrowAppContext, Global};
+use serde::{Deserialize, Serialize};
+
+use crate::git::Identity;
+
+const SETTINGS_DIRECTORY: &str = "gitrsui";
+const SETTINGS_FILE: &str = "settings.json";
+const CONFIG_DIRECTORY_VARIABLE: &str = "GITRSUI_CONFIG_DIR";
+const RECENT_REPOSITORIES_LIMIT: usize = 12;
+
+pub type ProfileId = u64;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub profiles: Vec<Profile>,
+    pub active_profile: Option<ProfileId>,
+    pub preferences: Preferences,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub appearance: Appearance,
+    pub auto_fetch_minutes: u32,
+    pub show_sidebar: bool,
+    pub show_details: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            appearance: Appearance::default(),
+            auto_fetch_minutes: 5,
+            show_sidebar: true,
+            show_details: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub id: ProfileId,
+    pub name: String,
+    pub git_name: String,
+    pub git_email: String,
+    pub tabs: Vec<TabEntry>,
+    pub active_repository: Option<PathBuf>,
+    pub recent_repositories: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TabEntry {
+    Repository {
+        path: PathBuf,
+    },
+    Folder {
+        name: String,
+        repositories: Vec<PathBuf>,
+    },
+}
+
+impl TabEntry {
+    fn contains(&self, repository: &Path) -> bool {
+        match self {
+            TabEntry::Repository { path } => path == repository,
+            TabEntry::Folder { repositories, .. } => {
+                repositories.iter().any(|path| path == repository)
+            }
+        }
+    }
+
+    fn is_folder_named(&self, folder: &str) -> bool {
+        matches!(self, TabEntry::Folder { name, .. } if name == folder)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileDraft {
+    pub name: String,
+    pub git_name: String,
+    pub git_email: String,
+}
+
+impl ProfileDraft {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.name.trim().is_empty() {
+            return Err("Give the profile a name");
+        }
+        if self.git_name.trim().is_empty() {
+            return Err("Enter the name used for your commits");
+        }
+        let email = self.git_email.trim();
+        let has_both_sides = email
+            .split_once('@')
+            .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty());
+        if !has_both_sides || email.contains(char::is_whitespace) {
+            return Err("Enter a valid email address");
+        }
+        Ok(())
+    }
+}
+
+impl Profile {
+    pub fn identity(&self) -> Identity {
+        Identity {
+            name: self.git_name.clone(),
+            email: self.git_email.clone(),
+        }
+    }
+
+    pub fn repositories(&self) -> Vec<&PathBuf> {
+        self.tabs
+            .iter()
+            .flat_map(|entry| match entry {
+                TabEntry::Repository { path } => std::slice::from_ref(path).iter(),
+                TabEntry::Folder { repositories, .. } => repositories.iter(),
+            })
+            .collect()
+    }
+
+    pub fn has_repository(&self, repository: &Path) -> bool {
+        self.tabs.iter().any(|entry| entry.contains(repository))
+    }
+
+    pub fn folder_names(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter_map(|entry| match entry {
+                TabEntry::Folder { name, .. } => Some(name.clone()),
+                TabEntry::Repository { .. } => None,
+            })
+            .collect()
+    }
+
+    pub fn folder_of(&self, repository: &Path) -> Option<&str> {
+        self.tabs.iter().find_map(|entry| match entry {
+            TabEntry::Folder { name, .. } if entry.contains(repository) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn open_repository(&mut self, repository: &Path) {
+        if !self.has_repository(repository) {
+            self.tabs.push(TabEntry::Repository {
+                path: repository.to_path_buf(),
+            });
+        }
+        self.active_repository = Some(repository.to_path_buf());
+        self.recent_repositories
+            .retain(|recent| recent != repository);
+        self.recent_repositories.insert(0, repository.to_path_buf());
+        self.recent_repositories.truncate(RECENT_REPOSITORIES_LIMIT);
+    }
+
+    pub fn close_repository(&mut self, repository: &Path) {
+        if self.active_repository.as_deref() == Some(repository) {
+            let open = self.repositories();
+            let position = open.iter().position(|path| path.as_path() == repository);
+            self.active_repository = position.and_then(|position| {
+                open.get(position + 1)
+                    .or_else(|| {
+                        position
+                            .checked_sub(1)
+                            .and_then(|previous| open.get(previous))
+                    })
+                    .map(|path| path.to_path_buf())
+            });
+        }
+        self.detach(repository);
+    }
+
+    pub fn cycle_repository(&mut self, forward: bool) {
+        let open = self.repositories();
+        if open.is_empty() {
+            return;
+        }
+        let current = self
+            .active_repository
+            .as_ref()
+            .and_then(|active| open.iter().position(|path| *path == active));
+        let next = match (current, forward) {
+            (Some(index), true) => (index + 1) % open.len(),
+            (Some(index), false) => (index + open.len() - 1) % open.len(),
+            (None, true) => 0,
+            (None, false) => open.len() - 1,
+        };
+        self.active_repository = Some(open[next].clone());
+    }
+
+    pub fn close_other_repositories(&mut self, repository: &Path) {
+        let others: Vec<PathBuf> = self
+            .repositories()
+            .into_iter()
+            .filter(|path| path.as_path() != repository)
+            .cloned()
+            .collect();
+        for other in others {
+            self.detach(&other);
+        }
+        self.active_repository = Some(repository.to_path_buf());
+    }
+
+    pub fn move_repository(&mut self, repository: &Path, before: Option<&Path>) {
+        if before == Some(repository) || !self.has_repository(repository) {
+            return;
+        }
+        self.detach(repository);
+        let index = before
+            .and_then(|before| self.tabs.iter().position(|entry| entry.contains(before)))
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(
+            index,
+            TabEntry::Repository {
+                path: repository.to_path_buf(),
+            },
+        );
+    }
+
+    pub fn move_to_folder(&mut self, repository: &Path, folder: &str) {
+        let folder = folder.trim();
+        if folder.is_empty() || !self.has_repository(repository) {
+            return;
+        }
+        if self.folder_of(repository) == Some(folder) {
+            return;
+        }
+        let position = self
+            .tabs
+            .iter()
+            .position(|entry| entry.contains(repository))
+            .unwrap_or(self.tabs.len());
+        self.detach(repository);
+        let exists = self.tabs.iter().any(|entry| entry.is_folder_named(folder));
+        if !exists {
+            self.tabs.insert(
+                position.min(self.tabs.len()),
+                TabEntry::Folder {
+                    name: folder.to_string(),
+                    repositories: Vec::new(),
+                },
+            );
+        }
+        for entry in &mut self.tabs {
+            if let TabEntry::Folder { name, repositories } = entry
+                && name == folder
+            {
+                repositories.push(repository.to_path_buf());
+            }
+        }
+    }
+
+    pub fn remove_from_folder(&mut self, repository: &Path) {
+        let Some(position) = self.tabs.iter().position(|entry| {
+            matches!(entry, TabEntry::Folder { .. }) && entry.contains(repository)
+        }) else {
+            return;
+        };
+        self.tabs.insert(
+            position + 1,
+            TabEntry::Repository {
+                path: repository.to_path_buf(),
+            },
+        );
+        if let TabEntry::Folder { repositories, .. } = &mut self.tabs[position] {
+            repositories.retain(|path| path != repository);
+        }
+        self.remove_empty_folders();
+    }
+
+    pub fn rename_folder(&mut self, folder: &str, new_name: &str) {
+        let new_name = new_name.trim();
+        let taken = self
+            .tabs
+            .iter()
+            .any(|entry| entry.is_folder_named(new_name));
+        if new_name.is_empty() || taken {
+            return;
+        }
+        for entry in &mut self.tabs {
+            if let TabEntry::Folder { name, .. } = entry
+                && name == folder
+            {
+                *name = new_name.to_string();
+            }
+        }
+    }
+
+    pub fn ungroup_folder(&mut self, folder: &str) {
+        let Some(position) = self
+            .tabs
+            .iter()
+            .position(|entry| entry.is_folder_named(folder))
+        else {
+            return;
+        };
+        if let TabEntry::Folder { repositories, .. } = self.tabs.remove(position) {
+            let entries = repositories
+                .into_iter()
+                .map(|path| TabEntry::Repository { path });
+            self.tabs.splice(position..position, entries);
+        }
+    }
+
+    pub fn close_folder(&mut self, folder: &str) {
+        let closed: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter(|entry| entry.is_folder_named(folder))
+            .flat_map(|entry| match entry {
+                TabEntry::Folder { repositories, .. } => repositories.clone(),
+                TabEntry::Repository { .. } => Vec::new(),
+            })
+            .collect();
+        for repository in closed {
+            self.close_repository(&repository);
+        }
+    }
+
+    fn detach(&mut self, repository: &Path) {
+        self.tabs
+            .retain(|entry| !matches!(entry, TabEntry::Repository { path } if path == repository));
+        for entry in &mut self.tabs {
+            if let TabEntry::Folder { repositories, .. } = entry {
+                repositories.retain(|path| path != repository);
+            }
+        }
+        self.remove_empty_folders();
+    }
+
+    fn remove_empty_folders(&mut self) {
+        self.tabs.retain(
+            |entry| !matches!(entry, TabEntry::Folder { repositories, .. } if repositories.is_empty()),
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoadProblem {
+    SetAside(PathBuf),
+    Unreadable(String),
+}
+
+impl LoadProblem {
+    fn message(&self) -> String {
+        match self {
+            LoadProblem::SetAside(kept) => format!(
+                "The settings could not be read. They were kept in {} and the application started with empty settings.",
+                kept.display()
+            ),
+            LoadProblem::Unreadable(error) => format!(
+                "The settings could not be read and will not be changed during this session: {error}"
+            ),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> (Self, Option<LoadProblem>) {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Err(error) => return (Self::default(), Some(set_aside(path, error.to_string()))),
+        };
+        match serde_json::from_str(&content) {
+            Ok(settings) => (settings, None),
+            Err(error) => (Self::default(), Some(set_aside(path, error.to_string()))),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(directory) = path.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
+        let content = serde_json::to_string_pretty(self)?;
+        let temporary = path.with_extension("json.tmp");
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(temporary, path)
+    }
+
+    pub fn active_profile(&self) -> Option<&Profile> {
+        let id = self.active_profile?;
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    pub fn active_profile_mut(&mut self) -> Option<&mut Profile> {
+        let id = self.active_profile?;
+        self.profiles.iter_mut().find(|profile| profile.id == id)
+    }
+
+    pub fn profile_mut(&mut self, id: ProfileId) -> Option<&mut Profile> {
+        self.profiles.iter_mut().find(|profile| profile.id == id)
+    }
+
+    pub fn add_profile(&mut self, draft: &ProfileDraft) -> ProfileId {
+        let id = self
+            .profiles
+            .iter()
+            .map(|profile| profile.id)
+            .max()
+            .map_or(1, |highest| highest + 1);
+        self.profiles.push(Profile {
+            id,
+            name: draft.name.trim().to_string(),
+            git_name: draft.git_name.trim().to_string(),
+            git_email: draft.git_email.trim().to_string(),
+            ..Profile::default()
+        });
+        if self.active_profile.is_none() {
+            self.active_profile = Some(id);
+        }
+        id
+    }
+
+    pub fn update_profile(&mut self, id: ProfileId, draft: &ProfileDraft) {
+        if let Some(profile) = self.profile_mut(id) {
+            profile.name = draft.name.trim().to_string();
+            profile.git_name = draft.git_name.trim().to_string();
+            profile.git_email = draft.git_email.trim().to_string();
+        }
+    }
+
+    pub fn remove_profile(&mut self, id: ProfileId) {
+        self.profiles.retain(|profile| profile.id != id);
+        if self.active_profile == Some(id) {
+            self.active_profile = self.profiles.first().map(|profile| profile.id);
+        }
+    }
+}
+
+pub struct SettingsStore {
+    settings: Settings,
+    path: PathBuf,
+    writable: bool,
+    load_problem: Option<String>,
+    save_problem: Option<String>,
+}
+
+impl Global for SettingsStore {}
+
+impl SettingsStore {
+    pub fn init(cx: &mut App) {
+        let path = settings_path();
+        let (settings, problem) = Settings::load(&path);
+        cx.set_global(Self {
+            settings,
+            path,
+            writable: !matches!(problem, Some(LoadProblem::Unreadable(_))),
+            load_problem: problem.as_ref().map(LoadProblem::message),
+            save_problem: None,
+        });
+    }
+
+    pub fn problem(cx: &App) -> Option<&str> {
+        let store = cx.global::<Self>();
+        store
+            .save_problem
+            .as_deref()
+            .or(store.load_problem.as_deref())
+    }
+
+    pub fn get(cx: &App) -> &Settings {
+        &cx.global::<Self>().settings
+    }
+
+    pub fn active_profile(cx: &App) -> Option<&Profile> {
+        Self::get(cx).active_profile()
+    }
+
+    pub fn preferences(cx: &App) -> &Preferences {
+        &Self::get(cx).preferences
+    }
+
+    pub fn update_preferences(cx: &mut App, change: impl FnOnce(&mut Preferences)) {
+        Self::update(cx, |settings| change(&mut settings.preferences));
+    }
+
+    pub fn update_profile(cx: &mut App, change: impl FnOnce(&mut Profile)) {
+        Self::update(cx, |settings| {
+            if let Some(profile) = settings.active_profile_mut() {
+                change(profile);
+            }
+        });
+    }
+
+    pub fn update<R>(cx: &mut App, change: impl FnOnce(&mut Settings) -> R) -> R {
+        let result = cx.update_global::<Self, R>(|store, _| {
+            let result = change(&mut store.settings);
+            if store.writable {
+                store.save_problem = store
+                    .settings
+                    .save(&store.path)
+                    .err()
+                    .map(|error| format!("The settings could not be saved: {error}"));
+            }
+            result
+        });
+        cx.refresh_windows();
+        result
+    }
+}
+
+fn set_aside(path: &Path, reason: String) -> LoadProblem {
+    let Some(name) = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return LoadProblem::Unreadable(reason);
+    };
+    for attempt in 1..100 {
+        let kept_name = if attempt == 1 {
+            format!("{name}.invalid")
+        } else {
+            format!("{name}.invalid-{attempt}")
+        };
+        let kept = path.with_file_name(kept_name);
+        if kept.exists() {
+            continue;
+        }
+        return match std::fs::rename(path, &kept) {
+            Ok(()) => LoadProblem::SetAside(kept),
+            Err(error) => LoadProblem::Unreadable(format!("{reason} ({error})")),
+        };
+    }
+    LoadProblem::Unreadable(reason)
+}
+
+fn settings_path() -> PathBuf {
+    let directory = std::env::var_os(CONFIG_DIRECTORY_VARIABLE)
+        .map(PathBuf::from)
+        .or_else(|| dirs::config_dir().map(|directory| directory.join(SETTINGS_DIRECTORY)))
+        .unwrap_or_else(|| PathBuf::from("."));
+    directory.join(SETTINGS_FILE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(name: &str) -> ProfileDraft {
+        ProfileDraft {
+            name: name.to_string(),
+            git_name: "Ada Lovelace".to_string(),
+            git_email: "ada@example.com".to_string(),
+        }
+    }
+
+    #[test]
+    fn first_profile_becomes_active() {
+        let mut settings = Settings::default();
+        let work = settings.add_profile(&draft("Work"));
+        let personal = settings.add_profile(&draft("Personal"));
+
+        assert_ne!(work, personal);
+        assert_eq!(settings.active_profile, Some(work));
+        assert_eq!(settings.active_profile().unwrap().name, "Work");
+    }
+
+    #[test]
+    fn removing_the_active_profile_falls_back_to_another() {
+        let mut settings = Settings::default();
+        let work = settings.add_profile(&draft("Work"));
+        let personal = settings.add_profile(&draft("Personal"));
+
+        settings.remove_profile(work);
+
+        assert_eq!(settings.active_profile, Some(personal));
+        settings.remove_profile(personal);
+        assert_eq!(settings.active_profile, None);
+    }
+
+    #[test]
+    fn validates_profile_drafts() {
+        assert!(draft("Work").validate().is_ok());
+        assert!(draft("  ").validate().is_err());
+        let mut without_email = draft("Work");
+        without_email.git_email = "ada.example.com".to_string();
+        assert!(without_email.validate().is_err());
+        let mut without_name = draft("Work");
+        without_name.git_name = String::new();
+        assert!(without_name.validate().is_err());
+    }
+
+    fn path(name: &str) -> PathBuf {
+        PathBuf::from(format!("/code/{name}"))
+    }
+
+    fn profile_with(names: &[&str]) -> Profile {
+        let mut profile = Profile::default();
+        for name in names {
+            profile.open_repository(&path(name));
+        }
+        profile
+    }
+
+    fn layout(profile: &Profile) -> Vec<String> {
+        profile
+            .tabs
+            .iter()
+            .map(|entry| match entry {
+                TabEntry::Repository { path } => {
+                    path.file_name().unwrap().to_string_lossy().into_owned()
+                }
+                TabEntry::Folder { name, repositories } => {
+                    let names: Vec<_> = repositories
+                        .iter()
+                        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+                        .collect();
+                    format!("{name}[{}]", names.join(","))
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opening_a_repository_activates_it_once() {
+        let mut profile = profile_with(&["alpha", "beta"]);
+        profile.open_repository(&path("alpha"));
+
+        assert_eq!(layout(&profile), vec!["alpha", "beta"]);
+        assert_eq!(profile.active_repository, Some(path("alpha")));
+        assert_eq!(
+            profile.recent_repositories,
+            vec![path("alpha"), path("beta")]
+        );
+    }
+
+    #[test]
+    fn closing_the_active_repository_activates_a_neighbour() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+        profile.active_repository = Some(path("beta"));
+
+        profile.close_repository(&path("beta"));
+        assert_eq!(profile.active_repository, Some(path("gamma")));
+        profile.close_repository(&path("gamma"));
+        assert_eq!(profile.active_repository, Some(path("alpha")));
+        profile.close_repository(&path("alpha"));
+        assert_eq!(profile.active_repository, None);
+        assert!(profile.tabs.is_empty());
+    }
+
+    #[test]
+    fn closing_another_repository_keeps_the_active_one() {
+        let mut profile = profile_with(&["alpha", "beta"]);
+
+        profile.close_repository(&path("alpha"));
+
+        assert_eq!(profile.active_repository, Some(path("beta")));
+        assert_eq!(layout(&profile), vec!["beta"]);
+    }
+
+    #[test]
+    fn groups_repositories_into_folders() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+
+        profile.move_to_folder(&path("beta"), "Client");
+        profile.move_to_folder(&path("alpha"), "Client");
+
+        assert_eq!(layout(&profile), vec!["Client[beta,alpha]", "gamma"]);
+        assert_eq!(profile.folder_of(&path("alpha")), Some("Client"));
+        assert_eq!(profile.folder_names(), vec!["Client"]);
+        assert_eq!(profile.repositories().len(), 3);
+    }
+
+    #[test]
+    fn removes_folders_once_they_are_empty() {
+        let mut profile = profile_with(&["alpha", "beta"]);
+        profile.move_to_folder(&path("alpha"), "Client");
+
+        profile.remove_from_folder(&path("alpha"));
+
+        assert_eq!(layout(&profile), vec!["alpha", "beta"]);
+        assert!(profile.folder_names().is_empty());
+    }
+
+    #[test]
+    fn renames_ungroups_and_closes_folders() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+        profile.move_to_folder(&path("alpha"), "Client");
+        profile.move_to_folder(&path("beta"), "Client");
+
+        profile.rename_folder("Client", "Customer");
+        assert_eq!(layout(&profile), vec!["Customer[alpha,beta]", "gamma"]);
+
+        profile.ungroup_folder("Customer");
+        assert_eq!(layout(&profile), vec!["alpha", "beta", "gamma"]);
+
+        profile.move_to_folder(&path("gamma"), "Archive");
+        profile.close_folder("Archive");
+        assert_eq!(layout(&profile), vec!["alpha", "beta"]);
+        assert_eq!(profile.active_repository, Some(path("beta")));
+    }
+
+    #[test]
+    fn reorders_repositories() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+
+        profile.move_repository(&path("gamma"), Some(&path("alpha")));
+        assert_eq!(layout(&profile), vec!["gamma", "alpha", "beta"]);
+
+        profile.move_repository(&path("gamma"), None);
+        assert_eq!(layout(&profile), vec!["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn closes_every_other_repository() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+        profile.move_to_folder(&path("alpha"), "Client");
+
+        profile.close_other_repositories(&path("beta"));
+
+        assert_eq!(layout(&profile), vec!["beta"]);
+        assert_eq!(profile.active_repository, Some(path("beta")));
+    }
+
+    #[test]
+    fn cycles_through_repositories_in_both_directions() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+        profile.move_to_folder(&path("beta"), "Client");
+
+        profile.cycle_repository(true);
+        assert_eq!(profile.active_repository, Some(path("alpha")));
+        profile.cycle_repository(false);
+        assert_eq!(profile.active_repository, Some(path("gamma")));
+        profile.active_repository = None;
+        profile.cycle_repository(true);
+        assert_eq!(profile.active_repository, Some(path("alpha")));
+        profile.cycle_repository(true);
+        assert_eq!(profile.active_repository, Some(path("beta")));
+    }
+
+    #[test]
+    fn keeps_a_limited_list_of_recent_repositories() {
+        let mut profile = Profile::default();
+        for index in 0..20 {
+            profile.open_repository(&path(&format!("repo{index}")));
+        }
+
+        assert_eq!(profile.recent_repositories.len(), RECENT_REPOSITORIES_LIMIT);
+        assert_eq!(profile.recent_repositories[0], path("repo19"));
+    }
+
+    #[test]
+    fn reads_settings_written_before_preferences_existed() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"profiles":[],"active_profile":null}"#).unwrap();
+
+        assert_eq!(settings.preferences, Preferences::default());
+        assert_eq!(settings.preferences.auto_fetch_minutes, 5);
+    }
+
+    #[test]
+    fn saves_and_loads_settings() {
+        let directory =
+            std::env::temp_dir().join(format!("gitrsui-settings-{}", std::process::id()));
+        let path = directory.join("settings.json");
+        let mut settings = Settings::default();
+        settings.add_profile(&draft("Work"));
+
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path);
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(loaded, (settings, None));
+        assert_eq!(Settings::load(&path), (Settings::default(), None));
+    }
+
+    #[test]
+    fn keeps_an_unreadable_file_aside_instead_of_replacing_it() {
+        let directory =
+            std::env::temp_dir().join(format!("gitrsui-broken-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::fs::write(&path, r#"{"profiles":[{"id":1,"name":"Wo"#).unwrap();
+
+        let (settings, problem) = Settings::load(&path);
+        let kept = directory.join("settings.json.invalid");
+        assert_eq!(settings, Settings::default());
+        assert_eq!(problem, Some(LoadProblem::SetAside(kept.clone())));
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&kept).unwrap(),
+            r#"{"profiles":[{"id":1,"name":"Wo"#
+        );
+
+        std::fs::write(&path, "not json").unwrap();
+        let (_, second) = Settings::load(&path);
+        assert_eq!(
+            second,
+            Some(LoadProblem::SetAside(
+                directory.join("settings.json.invalid-2")
+            ))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&kept).unwrap(),
+            r#"{"profiles":[{"id":1,"name":"Wo"#
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}

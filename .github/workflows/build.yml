@@ -1,0 +1,178 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - '*'
+      - '!audit-*'
+  pull_request:
+    branches:
+      - dev
+      - main
+    paths:
+      - '.github/workflows/build.yml'
+      - 'build.rs'
+      - 'packaging/**'
+  workflow_dispatch:
+
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0' }}
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  docker:
+    name: Docker Image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set Up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log In to the Registry
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push the Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-args: VERSION=${{ env.VERSION }}
+          push: ${{ github.ref_type == 'tag' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+
+  notes:
+    name: Release Notes
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Publish the Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 packaging/release-notes.py "$VERSION" > notes.md
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release edit "$VERSION" --title "$VERSION" --notes-file notes.md
+          else
+            gh release create "$VERSION" --title "$VERSION" --notes-file notes.md --verify-tag
+          fi
+
+  linux:
+    name: Linux Package (${{ matrix.architecture }})
+    runs-on: ubuntu-latest
+    container:
+      image: node:22-bookworm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            target: x86_64-unknown-linux-gnu
+          - architecture: arm64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install the Build Tools
+        run: packaging/linux/install-build-tools.sh ${{ matrix.architecture }}
+
+      - name: Build the Binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build the Package
+        run: packaging/linux/build-deb.sh "$VERSION" ${{ matrix.architecture }} target/${{ matrix.target }}/release/gitrsui dist
+
+      - name: Keep the Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.architecture }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  windows:
+    name: Windows Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Update Rust
+        run: rustup update stable --no-self-update
+
+      - name: Build the Installer
+        shell: pwsh
+        run: ./packaging/windows/build-installer.ps1 -Version $env:VERSION -Output dist
+
+      - name: Keep the Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS Disk Image
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install the Rust Targets
+        run: |
+          rustup update stable --no-self-update
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build the Disk Image
+        run: packaging/macos/build-dmg.sh "$VERSION" dist
+
+      - name: Keep the Disk Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Attach the Packages
+    needs:
+      - notes
+      - linux
+      - windows
+      - macos
+    if: always() && needs.notes.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Collect the Packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Attach the Packages to the Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$VERSION" dist/* --clobber --repo "$GITHUB_REPOSITORY"

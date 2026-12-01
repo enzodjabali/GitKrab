@@ -1,0 +1,776 @@
+use std::collections::HashSet;
+use std::ops::Range;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::{Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
+};
+
+use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus};
+use crate::theme::Palette;
+use crate::ui::clickable::Clickable;
+use crate::ui::dialog::destructive_footer;
+use crate::ui::repository::file_list::{file_row, folder_row};
+use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
+use crate::ui::repository::menus::file_view_items;
+use crate::ui::repository::store::{DiffSource, RepositoryStore, StoreEvent};
+use crate::ui::segmented::SegmentedControl;
+
+const ROW_GROUP: &str = "change-row";
+const DESCRIPTION_HEIGHT: f32 = 96.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Area {
+    Unstaged,
+    Staged,
+}
+
+impl Area {
+    fn source(&self) -> DiffSource {
+        match self {
+            Area::Unstaged => DiffSource::Unstaged,
+            Area::Staged => DiffSource::Staged,
+        }
+    }
+}
+
+pub struct ChangesPanel {
+    store: Entity<RepositoryStore>,
+    mode: FileListMode,
+    unstaged_collapsed: HashSet<String>,
+    staged_collapsed: HashSet<String>,
+    unstaged: Vec<FileRow>,
+    staged: Vec<FileRow>,
+    unstaged_scroll: UniformListScrollHandle,
+    staged_scroll: UniformListScrollHandle,
+    summary: Entity<InputState>,
+    description: Entity<TextareaState>,
+    amended_head: Option<String>,
+    draft: Option<(String, String)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ChangesPanel {
+    pub fn new(
+        store: Entity<RepositoryStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let summary = cx.new(|cx| InputState::new(window, cx).placeholder("Summary"));
+        let description = cx.new(|cx| TextareaState::new(window, cx).placeholder("Description"));
+        let subscriptions = vec![
+            cx.observe_in(&store, window, |panel, _, window, cx| {
+                panel.leave_amending_when_head_moves(window, cx);
+                panel.rebuild(cx);
+            }),
+            cx.subscribe_in(&store, window, Self::on_store_event),
+            cx.subscribe_in(&summary, window, Self::on_summary_event),
+            cx.subscribe_in(&description, window, Self::on_description_event),
+        ];
+        let mut panel = Self {
+            store,
+            mode: FileListMode::default(),
+            unstaged_collapsed: HashSet::new(),
+            staged_collapsed: HashSet::new(),
+            unstaged: Vec::new(),
+            staged: Vec::new(),
+            unstaged_scroll: UniformListScrollHandle::new(),
+            staged_scroll: UniformListScrollHandle::new(),
+            summary,
+            description,
+            amended_head: None,
+            draft: None,
+            _subscriptions: subscriptions,
+        };
+        panel.rebuild(cx);
+        panel
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let status = &self.store.read(cx).snapshot().status;
+        let mut unstaged = status.conflicted.clone();
+        unstaged.extend(status.unstaged.iter().cloned());
+        self.unstaged = build_file_rows(&unstaged, self.mode, &self.unstaged_collapsed);
+        self.staged = build_file_rows(&status.staged, self.mode, &self.staged_collapsed);
+        cx.notify();
+    }
+
+    fn on_store_event(
+        &mut self,
+        _store: &Entity<RepositoryStore>,
+        event: &StoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, StoreEvent::Committed) {
+            self.amended_head = None;
+            self.draft = None;
+            self.set_message("", "", window, cx);
+        }
+    }
+
+    fn on_summary_event(
+        &mut self,
+        _input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter {
+                secondary: true, ..
+            } => self.commit(cx),
+            InputEvent::PressEnter { .. } => {
+                self.description.focus_handle(cx).focus(window, cx);
+            }
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        }
+    }
+
+    fn on_description_event(
+        &mut self,
+        _input: &Entity<TextareaState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            event,
+            InputEvent::PressEnter {
+                secondary: true,
+                ..
+            }
+        ) {
+            self.commit(cx);
+        }
+    }
+
+    fn set_message(
+        &mut self,
+        summary: &str,
+        description: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = summary.to_string();
+        let description = description.to_string();
+        self.summary
+            .update(cx, |input, cx| input.set_value(summary, window, cx));
+        self.description
+            .update(cx, |input, cx| input.set_value(description, window, cx));
+        cx.notify();
+    }
+
+    fn amending(&self) -> bool {
+        self.amended_head.is_some()
+    }
+
+    fn set_amending(&mut self, amending: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if amending == self.amending() {
+            return;
+        }
+        if amending {
+            let Some(head) = self.store.read(cx).snapshot().head_id.clone() else {
+                return;
+            };
+            self.amended_head = Some(head);
+            self.draft = Some((
+                self.summary.read(cx).value().to_string(),
+                self.description.read(cx).value().to_string(),
+            ));
+            let message = self
+                .store
+                .read(cx)
+                .repository()
+                .head_message()
+                .unwrap_or_default();
+            let (summary, description) = split_message(&message);
+            self.set_message(summary, description, window, cx);
+        } else {
+            self.amended_head = None;
+            if let Some((summary, description)) = self.draft.take() {
+                self.set_message(&summary, &description, window, cx);
+            }
+        }
+    }
+
+    fn leave_amending_when_head_moves(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let head_moved = self.amending()
+            && self.amended_head.as_deref() != self.store.read(cx).snapshot().head_id.as_deref();
+        if head_moved {
+            self.set_amending(false, window, cx);
+        }
+    }
+
+    fn set_mode(&mut self, mode: FileListMode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.rebuild(cx);
+    }
+
+    fn toggle_folder(&mut self, area: Area, path: &str, cx: &mut Context<Self>) {
+        let collapsed = match area {
+            Area::Unstaged => &mut self.unstaged_collapsed,
+            Area::Staged => &mut self.staged_collapsed,
+        };
+        if !collapsed.remove(path) {
+            collapsed.insert(path.to_string());
+        }
+        self.rebuild(cx);
+    }
+
+    fn staged_count(&self, cx: &Context<Self>) -> usize {
+        self.store.read(cx).snapshot().status.staged.len()
+    }
+
+    fn unstaged_count(&self, cx: &Context<Self>) -> usize {
+        let status = &self.store.read(cx).snapshot().status;
+        status.unstaged.len() + status.conflicted.len()
+    }
+
+    fn can_amend(&self, cx: &Context<Self>) -> bool {
+        self.store.read(cx).snapshot().head_id.is_some()
+    }
+
+    fn can_commit(&self, cx: &Context<Self>) -> bool {
+        let store = self.store.read(cx);
+        let (_, possible) = commit_label(&store.snapshot().status, self.amending());
+        possible && store.activity().is_none() && !self.summary.read(cx).value().trim().is_empty()
+    }
+
+    fn commit(&mut self, cx: &mut Context<Self>) {
+        if !self.can_commit(cx) {
+            return;
+        }
+        let summary = self.summary.read(cx).value().trim().to_string();
+        let description = self.description.read(cx).value().trim().to_string();
+        let message = if description.is_empty() {
+            summary
+        } else {
+            format!("{summary}\n\n{description}")
+        };
+        let amended = self.amended_head.clone();
+        let stage_everything = amended.is_none() && self.staged_count(cx) == 0;
+        self.store.update(cx, |store, cx| {
+            store.commit(message, amended, stage_everything, cx)
+        });
+    }
+
+    fn render_rows(&self, area: Area, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+        let palette = Palette::of(cx);
+        let rows = match area {
+            Area::Unstaged => &self.unstaged,
+            Area::Staged => &self.staged,
+        };
+        let opened = self
+            .store
+            .read(cx)
+            .opened_diff()
+            .map(|opened| (opened.change.path.clone(), opened.source.clone()));
+        let (action_label, id_prefix) = match area {
+            Area::Unstaged => ("Stage", "unstaged"),
+            Area::Staged => ("Unstage", "staged"),
+        };
+        range
+            .filter_map(|index| {
+                let row = rows.get(index)?;
+                let id = SharedString::from(format!("{id_prefix}-{index}"));
+                let button_id = SharedString::from(format!("{id_prefix}-action-{index}"));
+                Some(match row {
+                    FileRow::Folder {
+                        path,
+                        label,
+                        depth,
+                        expanded,
+                    } => {
+                        let toggled = path.clone();
+                        let paths = vec![path.trim_end_matches('/').to_string()];
+                        let store = self.store.clone();
+                        folder_row(id, label, *depth, *expanded, &palette)
+                            .group(ROW_GROUP)
+                            .child(row_action(button_id, action_label, move |_, cx| {
+                                let paths = paths.clone();
+                                store.update(cx, |store, cx| match area {
+                                    Area::Unstaged => store.stage(paths, cx),
+                                    Area::Staged => store.unstage(paths, cx),
+                                });
+                            }))
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                panel.toggle_folder(area, &toggled, cx)
+                            }))
+                            .into_any_element()
+                    }
+                    FileRow::File {
+                        change,
+                        depth,
+                        with_directory,
+                    } => {
+                        let source = if change.kind == ChangeKind::Conflicted {
+                            DiffSource::Conflict
+                        } else {
+                            area.source()
+                        };
+                        let selected = opened.as_ref().is_some_and(|(path, opened_source)| {
+                            path == &change.path && opened_source == &source
+                        });
+                        let store = self.store.clone();
+                        let action_store = self.store.clone();
+                        let menu_store = self.store.clone();
+                        let opened_change = change.clone();
+                        let action_path = change.path.clone();
+                        let menu_change = change.clone();
+                        file_row(id, change, *depth, *with_directory, selected, &palette)
+                            .group(ROW_GROUP)
+                            .child(row_action(button_id, action_label, move |_, cx| {
+                                let paths = vec![action_path.clone()];
+                                action_store.update(cx, |store, cx| match area {
+                                    Area::Unstaged => store.stage(paths, cx),
+                                    Area::Staged => store.unstage(paths, cx),
+                                });
+                            }))
+                            .on_click(move |_, _, cx| {
+                                let change = opened_change.clone();
+                                let source = source.clone();
+                                store.update(cx, |store, cx| store.open_diff(change, source, cx));
+                            })
+                            .context_menu(move |menu, _, _| {
+                                file_menu(menu, area, &menu_change, &menu_store)
+                            })
+                            .into_any_element()
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let store = self.store.read(cx);
+        let count = store.snapshot().status.change_count();
+        let branch = store
+            .snapshot()
+            .head
+            .as_ref()
+            .and_then(Head::branch_name)
+            .unwrap_or("a detached HEAD")
+            .to_string();
+        let discard_store = self.store.clone();
+        h_flex()
+            .h(px(32.))
+            .flex_shrink_0()
+            .px_3()
+            .gap_1()
+            .bg(palette.raised)
+            .border_b_1()
+            .border_color(palette.separator)
+            .text_sm()
+            .text_color(palette.text_muted)
+            .child(match count {
+                1 => "1 file change on".to_string(),
+                count => format!("{count} file changes on"),
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .font_semibold()
+                    .text_color(palette.text_strong)
+                    .child(branch),
+            )
+            .child(
+                Button::new("discard-all")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Trash)
+                    .tooltip("Discard all changes")
+                    .clickable_when(count > 0)
+                    .on_click(move |_, window, cx| {
+                        confirm_discard_all(discard_store.clone(), window, cx)
+                    }),
+            )
+    }
+
+    fn render_section(&self, area: Area, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let (title, count, button, list_id, rows, scroll) = match area {
+            Area::Unstaged => (
+                "Unstaged Files",
+                self.unstaged_count(cx),
+                "Stage all changes",
+                "unstaged-files",
+                self.unstaged.len(),
+                self.unstaged_scroll.clone(),
+            ),
+            Area::Staged => (
+                "Staged Files",
+                self.staged_count(cx),
+                "Unstage all changes",
+                "staged-files",
+                self.staged.len(),
+                self.staged_scroll.clone(),
+            ),
+        };
+        let store = self.store.clone();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .h(px(34.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .gap_2()
+                    .bg(palette.panel_header)
+                    .border_y_1()
+                    .border_color(palette.separator)
+                    .text_sm()
+                    .text_color(palette.text)
+                    .child(div().flex_1().child(format!("{title} ({count})")))
+                    .child(
+                        Button::new(button)
+                            .small()
+                            .outline()
+                            .map(|button| match area {
+                                Area::Unstaged => button.success(),
+                                Area::Staged => button.danger(),
+                            })
+                            .label(button)
+                            .clickable_when(count > 0)
+                            .on_click(move |_, _, cx| {
+                                store.update(cx, |store, cx| match area {
+                                    Area::Unstaged => store.stage_all(cx),
+                                    Area::Staged => store.unstage_all(cx),
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .bg(palette.panel)
+                    .child(
+                        uniform_list(
+                            list_id,
+                            rows,
+                            cx.processor(move |panel, range, _, cx| {
+                                panel.render_rows(area, range, cx)
+                            }),
+                        )
+                        .track_scroll(&scroll)
+                        .size_full(),
+                    )
+                    .vertical_scrollbar(&scroll),
+            )
+    }
+
+    fn render_commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let store = self.store.read(cx);
+        let (label, _) = commit_label(&store.snapshot().status, self.amending());
+        let busy = store.activity().is_some();
+        v_flex()
+            .flex_shrink_0()
+            .p_3()
+            .gap_2()
+            .bg(palette.panel_header)
+            .border_t_1()
+            .border_color(palette.separator)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text_strong)
+                            .child("Commit"),
+                    )
+                    .child(
+                        Checkbox::new("amend")
+                            .label("Amend")
+                            .checked(self.amending())
+                            .clickable_when(self.can_amend(cx))
+                            .on_click(cx.listener(|panel, checked: &bool, window, cx| {
+                                panel.set_amending(*checked, window, cx);
+                            })),
+                    ),
+            )
+            .child(Input::new(&self.summary))
+            .child(Textarea::new(&self.description).h(px(DESCRIPTION_HEIGHT)))
+            .child(
+                Button::new("commit")
+                    .primary()
+                    .label(label)
+                    .loading(busy)
+                    .clickable_when(self.can_commit(cx))
+                    .on_click(cx.listener(|panel, _, _, cx| panel.commit(cx))),
+            )
+    }
+}
+
+impl Render for ChangesPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let mode = self.mode;
+        v_flex()
+            .size_full()
+            .bg(palette.panel_header)
+            .child(self.render_header(cx))
+            .child(
+                h_flex().flex_shrink_0().px_3().py_2().justify_end().child(
+                    SegmentedControl::new()
+                        .segment(
+                            "changes-path-mode",
+                            IconName::List,
+                            "Path",
+                            mode == FileListMode::Path,
+                            cx.listener(|panel, _, _, cx| panel.set_mode(FileListMode::Path, cx)),
+                        )
+                        .segment(
+                            "changes-tree-mode",
+                            IconName::ListTree,
+                            "Tree",
+                            mode == FileListMode::Tree,
+                            cx.listener(|panel, _, _, cx| panel.set_mode(FileListMode::Tree, cx)),
+                        ),
+                ),
+            )
+            .child(self.render_section(Area::Unstaged, cx))
+            .child(self.render_section(Area::Staged, cx))
+            .child(self.render_commit_box(cx))
+    }
+}
+
+fn commit_label(status: &WorkingStatus, amending: bool) -> (SharedString, bool) {
+    let staged = status.staged.len();
+    if !status.conflicted.is_empty() {
+        ("Resolve conflicts to commit".into(), false)
+    } else if amending {
+        ("Amend previous commit".into(), true)
+    } else if staged == 1 {
+        ("Commit changes to 1 file".into(), true)
+    } else if staged > 1 {
+        (format!("Commit changes to {staged} files").into(), true)
+    } else if !status.unstaged.is_empty() {
+        ("Stage all changes and commit".into(), true)
+    } else {
+        ("Nothing to commit".into(), false)
+    }
+}
+
+fn split_message(message: &str) -> (&str, &str) {
+    match message.split_once('\n') {
+        Some((summary, description)) => (summary.trim(), description.trim()),
+        None => (message.trim(), ""),
+    }
+}
+
+fn row_action(
+    id: SharedString,
+    label: &'static str,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .invisible()
+        .group_hover(ROW_GROUP, |action| action.visible())
+        .child(
+            Button::new(id)
+                .cursor_pointer()
+                .small()
+                .outline()
+                .label(label)
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_click(window, cx);
+                }),
+        )
+}
+
+fn file_menu(
+    menu: PopupMenu,
+    area: Area,
+    change: &FileChange,
+    store: &Entity<RepositoryStore>,
+) -> PopupMenu {
+    let path = change.path.clone();
+    let menu = match area {
+        Area::Unstaged => {
+            let stage_store = store.clone();
+            let discard_store = store.clone();
+            let ignore_store = store.clone();
+            let staged = path.clone();
+            let discarded = change.clone();
+            let ignored = path.clone();
+            let conflicted = change.kind == ChangeKind::Conflicted;
+            let stage_label = if conflicted {
+                "Mark as resolved"
+            } else {
+                "Stage"
+            };
+            let current_store = store.clone();
+            let incoming_store = store.clone();
+            let current_path = path.clone();
+            let incoming_path = path.clone();
+            menu.when(conflicted, |menu| {
+                menu.item(PopupMenuItem::new("Take the current changes").on_click(
+                    move |_, _, cx| {
+                        let path = current_path.clone();
+                        current_store.update(cx, |store, cx| {
+                            store.take_side(path, ConflictSide::Current, cx)
+                        });
+                    },
+                ))
+                .item(
+                    PopupMenuItem::new("Take the incoming changes").on_click(move |_, _, cx| {
+                        let path = incoming_path.clone();
+                        incoming_store.update(cx, |store, cx| {
+                            store.take_side(path, ConflictSide::Incoming, cx)
+                        });
+                    }),
+                )
+                .separator()
+            })
+            .item(PopupMenuItem::new(stage_label).on_click(move |_, _, cx| {
+                let paths = vec![staged.clone()];
+                stage_store.update(cx, |store, cx| store.stage(paths, cx));
+            }))
+            .item(
+                PopupMenuItem::new("Discard changes").on_click(move |_, window, cx| {
+                    confirm_discard(discard_store.clone(), discarded.clone(), window, cx)
+                }),
+            )
+            .when(change.kind == ChangeKind::Untracked, |menu| {
+                menu.item(PopupMenuItem::new("Ignore").on_click(move |_, _, cx| {
+                    let path = ignored.clone();
+                    ignore_store.update(cx, |store, cx| store.ignore(path, cx));
+                }))
+            })
+        }
+        Area::Staged => {
+            let unstage_store = store.clone();
+            let unstaged = path.clone();
+            menu.item(PopupMenuItem::new("Unstage").on_click(move |_, _, cx| {
+                let paths = vec![unstaged.clone()];
+                unstage_store.update(cx, |store, cx| store.unstage(paths, cx));
+            }))
+        }
+    };
+    file_view_items(menu.separator(), store, change, &area.source())
+}
+
+fn permanence_note(store: &Entity<RepositoryStore>, cx: &App) -> &'static str {
+    if store.read(cx).snapshot().head_id.is_none() {
+        " This repository has no commit yet, so this cannot be undone."
+    } else {
+        ""
+    }
+}
+
+fn confirm_discard(
+    store: Entity<RepositoryStore>,
+    change: FileChange,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let note = permanence_note(&store, cx);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let store = store.clone();
+        let change = change.clone();
+        alert
+            .title("Discard changes")
+            .description(format!(
+                "Discard the changes made to {}?{note}",
+                change.path
+            ))
+            .footer(destructive_footer("Discard"))
+            .on_ok(move |_, _, cx| {
+                let changes = vec![change.clone()];
+                store.update(cx, |store, cx| store.discard(changes, cx));
+                true
+            })
+    });
+}
+
+fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: &mut App) {
+    let note = permanence_note(&store, cx);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let store = store.clone();
+        alert
+            .title("Discard all changes")
+            .description(format!(
+                "Discard every change in the working directory, staged or not?{note}"
+            ))
+            .footer(destructive_footer("Discard all"))
+            .on_ok(move |_, _, cx| {
+                store.update(cx, |store, cx| store.discard_all(cx));
+                true
+            })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(path: &str, kind: ChangeKind) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            old_path: None,
+            kind,
+        }
+    }
+
+    #[test]
+    fn refuses_to_commit_until_the_conflicts_are_resolved() {
+        let only_conflicts = WorkingStatus {
+            conflicted: vec![change("conflict.txt", ChangeKind::Conflicted)],
+            ..WorkingStatus::default()
+        };
+        let with_merged_files = WorkingStatus {
+            staged: vec![change("merged.txt", ChangeKind::Modified)],
+            ..only_conflicts.clone()
+        };
+        for status in [&only_conflicts, &with_merged_files] {
+            for amending in [false, true] {
+                assert_eq!(
+                    commit_label(status, amending),
+                    (SharedString::from("Resolve conflicts to commit"), false)
+                );
+            }
+        }
+
+        let resolved = WorkingStatus {
+            staged: vec![
+                change("conflict.txt", ChangeKind::Modified),
+                change("merged.txt", ChangeKind::Modified),
+            ],
+            ..WorkingStatus::default()
+        };
+        assert_eq!(
+            commit_label(&resolved, false),
+            (SharedString::from("Commit changes to 2 files"), true)
+        );
+    }
+
+    #[test]
+    fn splits_a_message_into_summary_and_description() {
+        assert_eq!(split_message("Summary"), ("Summary", ""));
+        assert_eq!(
+            split_message("Summary\n\nFirst line\nSecond line\n"),
+            ("Summary", "First line\nSecond line")
+        );
+    }
+}

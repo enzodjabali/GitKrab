@@ -1,0 +1,307 @@
+mod blame_view;
+mod changes_panel;
+mod commands;
+mod details;
+mod dialogs;
+mod diff_panel;
+mod file_history;
+mod file_list;
+mod file_rows;
+mod graph_canvas;
+mod graph_view;
+mod label_list;
+mod menu_entries;
+mod menus;
+mod pending_banner;
+mod rebase_dialog;
+mod reference_drop;
+mod sidebar;
+mod sidebar_rows;
+mod store;
+mod toolbar;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{WindowExt, h_resizable, resizable_panel, v_flex};
+use gpui_kit::{
+    App, AppContext, AsyncApp, Context, Entity, Focusable, IntoElement, ParentElement, Render,
+    Styled, Subscription, Task, WeakEntity, Window, div, px,
+};
+
+use crate::git::Repository;
+use crate::settings::SettingsStore;
+use crate::watcher::RepositoryWatcher;
+
+use changes_panel::ChangesPanel;
+pub use commands::RepositoryCommand;
+use details::DetailsPanel;
+use dialogs::{open_force_push_dialog, open_upstream_dialog};
+use diff_panel::DiffPanel;
+use graph_view::GraphView;
+use pending_banner::render_pending_banner;
+use sidebar::Sidebar;
+use store::{RepositoryStore, Selection, StoreEvent};
+pub use toolbar::TOOLBAR_HEIGHT;
+use toolbar::render_toolbar;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(4);
+const SETTLE_DELAY: Duration = Duration::from_millis(300);
+const REFRESH_SPACING: Duration = Duration::from_secs(1);
+const LOADING_RECHECK: Duration = Duration::from_millis(100);
+const SECONDS_PER_MINUTE: u64 = 60;
+const SIDEBAR_WIDTH: f32 = 250.;
+const SIDEBAR_MIN_WIDTH: f32 = 170.;
+const SIDEBAR_MAX_WIDTH: f32 = 520.;
+const DETAILS_WIDTH: f32 = 380.;
+const DETAILS_MIN_WIDTH: f32 = 280.;
+const DETAILS_MAX_WIDTH: f32 = 720.;
+
+pub struct RepositoryView {
+    store: Entity<RepositoryStore>,
+    graph: Entity<GraphView>,
+    sidebar: Entity<Sidebar>,
+    details: Entity<DetailsPanel>,
+    changes: Entity<ChangesPanel>,
+    diff: Entity<DiffPanel>,
+    watching: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl RepositoryView {
+    pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = cx.new(|cx| RepositoryStore::new(repository, cx));
+        let graph = cx.new(|cx| GraphView::new(store.clone(), window, cx));
+        let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
+        let details = cx.new(|cx| DetailsPanel::new(store.clone(), cx));
+        let changes = cx.new(|cx| ChangesPanel::new(store.clone(), window, cx));
+        let diff = cx.new(|cx| DiffPanel::new(store.clone(), cx));
+        Self::poll_for_changes(&store, window, cx);
+        let watching = Self::watch_for_changes(&store, cx);
+        let subscriptions = vec![
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&store, window, Self::on_store_event),
+            cx.observe_window_activation(window, |view, window, cx| {
+                if window.is_window_active() {
+                    view.store.update(cx, |store, cx| store.refresh(cx));
+                }
+            }),
+        ];
+        Self {
+            store,
+            graph,
+            sidebar,
+            details,
+            changes,
+            diff,
+            watching: Some(watching),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn run(&mut self, command: RepositoryCommand, window: &mut Window, cx: &mut Context<Self>) {
+        command.run(&self.store, window, cx);
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.watching.is_none() {
+            self.watching = Some(Self::watch_for_changes(&self.store, cx));
+        }
+        self.store
+            .update(cx, |store, cx| store.refresh_when_idle(cx));
+    }
+
+    pub fn open_folder(&mut self, cx: &mut Context<Self>) {
+        cx.open_with_system(self.store.read(cx).repository().root());
+    }
+
+    pub fn search_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.close_diff(cx));
+        self.graph
+            .update(cx, |graph, cx| graph.open_search(window, cx));
+    }
+
+    fn poll_for_changes(
+        store: &Entity<RepositoryStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let location = store.read(cx).repository().location().to_path_buf();
+        let store = store.downgrade();
+        cx.spawn_in(window, async move |view, cx| {
+            let mut last_fetch = Instant::now();
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let Ok((shown, is_visible, fetch_interval)) = cx.update(|window, cx| {
+                    let minutes = SettingsStore::preferences(cx).auto_fetch_minutes;
+                    let interval = Duration::from_secs(u64::from(minutes) * SECONDS_PER_MINUTE);
+                    let shown = is_shown(&location, cx);
+                    (shown, window.is_window_active() && shown, interval)
+                }) else {
+                    break;
+                };
+                if !shown && view.update(cx, |view, _| view.watching = None).is_err() {
+                    break;
+                }
+                let fetch_is_due =
+                    !fetch_interval.is_zero() && last_fetch.elapsed() >= fetch_interval;
+                if fetch_is_due {
+                    last_fetch = Instant::now();
+                }
+                let updated = store.update(cx, |store, cx| {
+                    if fetch_is_due {
+                        store.fetch_in_background(cx);
+                    } else if is_visible {
+                        store.refresh_when_idle(cx);
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn watch_for_changes(store: &Entity<RepositoryStore>, cx: &mut Context<Self>) -> Task<()> {
+        let repository = store.read(cx).repository().clone();
+        let store = store.downgrade();
+        cx.spawn(async move |_, cx| {
+            let location = repository.location().to_path_buf();
+            let (sender, changes) = async_channel::bounded(1);
+            let started = cx
+                .background_spawn(async move { RepositoryWatcher::start(repository, sender) })
+                .await;
+            let Some(mut watcher) = started else {
+                return;
+            };
+            while changes.recv().await.is_ok() {
+                cx.background_executor().timer(SETTLE_DELAY).await;
+                while changes.try_recv().is_ok() {}
+                if watcher.has_new_directories() {
+                    watcher = cx
+                        .background_spawn(async move {
+                            watcher.follow_new_directories();
+                            watcher
+                        })
+                        .await;
+                }
+                if refresh_when_shown(&store, &location, cx).await.is_none() {
+                    break;
+                }
+                cx.background_executor().timer(REFRESH_SPACING).await;
+            }
+        })
+    }
+
+    fn on_store_event(
+        &mut self,
+        _store: &Entity<RepositoryStore>,
+        event: &StoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            StoreEvent::Failed(message) => {
+                window.push_notification(Notification::error(message.clone()), cx);
+            }
+            StoreEvent::Succeeded(message) => {
+                window.push_notification(Notification::success(message.clone()), cx);
+            }
+            StoreEvent::UpstreamNeeded(branch) => {
+                open_upstream_dialog(self.store.clone(), branch.clone(), window, cx);
+            }
+            StoreEvent::PushRejected {
+                target,
+                set_upstream,
+            } => {
+                open_force_push_dialog(
+                    self.store.clone(),
+                    target.clone(),
+                    *set_upstream,
+                    window,
+                    cx,
+                );
+            }
+            StoreEvent::MessageEditRequested(commit) => {
+                SettingsStore::update_preferences(cx, |preferences| {
+                    preferences.show_details = true;
+                });
+                self.details
+                    .update(cx, |details, cx| details.edit_message(commit, window, cx));
+            }
+            StoreEvent::DiffOpened => {
+                let focus = self.diff.focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            StoreEvent::Revealed | StoreEvent::Committed => {}
+        }
+    }
+}
+
+fn is_shown(location: &Path, cx: &App) -> bool {
+    SettingsStore::active_profile(cx).and_then(|profile| profile.active_repository.as_deref())
+        == Some(location)
+}
+
+async fn refresh_when_shown(
+    store: &WeakEntity<RepositoryStore>,
+    location: &Path,
+    cx: &mut AsyncApp,
+) -> Option<()> {
+    loop {
+        let must_wait = store
+            .update(cx, |store, cx| {
+                let shown = is_shown(location, cx);
+                let loading = store.is_loading();
+                if shown {
+                    store.refresh_when_idle(cx);
+                }
+                shown && loading
+            })
+            .ok()?;
+        if !must_wait {
+            return Some(());
+        }
+        cx.background_executor().timer(LOADING_RECHECK).await;
+    }
+}
+
+impl Render for RepositoryView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.read(cx);
+        let center = if store.opened_diff().is_some() {
+            self.diff.clone().into_any_element()
+        } else {
+            self.graph.clone().into_any_element()
+        };
+        let side = if *store.selection() == Selection::WorkingTree {
+            self.changes.clone().into_any_element()
+        } else {
+            self.details.clone().into_any_element()
+        };
+        let preferences = SettingsStore::preferences(cx);
+        let panels = h_resizable("repository-panels")
+            .child(
+                resizable_panel()
+                    .visible(preferences.show_sidebar)
+                    .size(px(SIDEBAR_WIDTH))
+                    .size_range(px(SIDEBAR_MIN_WIDTH)..px(SIDEBAR_MAX_WIDTH))
+                    .child(self.sidebar.clone()),
+            )
+            .child(resizable_panel().child(center))
+            .child(
+                resizable_panel()
+                    .visible(preferences.show_details)
+                    .size(px(DETAILS_WIDTH))
+                    .size_range(px(DETAILS_MIN_WIDTH)..px(DETAILS_MAX_WIDTH))
+                    .child(side),
+            );
+        v_flex()
+            .size_full()
+            .child(render_toolbar(&self.store, cx))
+            .children(render_pending_banner(&self.store, cx))
+            .child(div().flex_1().overflow_hidden().child(panels))
+    }
+}
