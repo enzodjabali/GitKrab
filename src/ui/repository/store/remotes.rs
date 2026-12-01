@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use gpui_kit::{AppContext, Context, SharedString};
 
 use crate::git::{PullMode, Remote, RemoteBranch, rejected_as_non_fast_forward};
@@ -8,20 +10,25 @@ use super::{PushTarget, RepositoryStore, StoreEvent};
 
 impl RepositoryStore {
     pub fn fetch(&mut self, cx: &mut Context<Self>) {
-        self.enqueue_announced("Fetching", "Fetched every remote", cx, |repository| {
+        self.enqueue_remote_announced("Fetching", "Fetched every remote", cx, |repository| {
             repository.fetch_all()?;
             Ok(Effect::Nothing)
         });
     }
 
-    pub fn fetch_in_background(&mut self, cx: &mut Context<Self>) {
-        if self.fetching_in_background
-            || self.activity.is_some()
+    pub fn fetch_unless_fetched_within(&mut self, age: Duration, cx: &mut Context<Self>) -> bool {
+        let fetched_recently = self
+            .last_background_fetch
+            .is_some_and(|started| started.elapsed() < age);
+        if fetched_recently
+            || self.fetching_in_background
+            || !self.is_idle()
             || self.snapshot.remotes.is_empty()
         {
-            return;
+            return false;
         }
         self.fetching_in_background = true;
+        self.last_background_fetch = Some(Instant::now());
         let repository = self.repository.clone();
         cx.spawn(async move |store, cx| {
             let fetched = cx
@@ -30,17 +37,33 @@ impl RepositoryStore {
             store
                 .update(cx, |store, cx| {
                     store.fetching_in_background = false;
-                    if fetched.is_ok() {
-                        store.refresh_when_idle(cx);
+                    match fetched {
+                        Ok(()) => {
+                            store.background_fetch_failed = false;
+                            store.refresh_when_idle(cx);
+                        }
+                        Err(error) if !store.background_fetch_failed => {
+                            store.background_fetch_failed = true;
+                            let message = format!(
+                                "The automatic fetch of {} failed: {error}",
+                                store.repository.name()
+                            );
+                            cx.emit(StoreEvent::Failed(message.into()));
+                        }
+                        Err(_) => {}
+                    }
+                    if !store.operations.is_empty() {
+                        store.run_next_operation(cx);
                     }
                 })
                 .ok();
         })
         .detach();
+        true
     }
 
     pub fn update_submodules(&mut self, path: Option<String>, cx: &mut Context<Self>) {
-        self.enqueue_announced(
+        self.enqueue_remote_announced(
             "Updating the submodules",
             "Updated the submodules",
             cx,
@@ -52,7 +75,7 @@ impl RepositoryStore {
     }
 
     pub fn pull(&mut self, mode: PullMode, cx: &mut Context<Self>) {
-        self.enqueue_announced(
+        self.enqueue_remote_announced(
             "Pulling",
             "Pulled the latest changes",
             cx,
@@ -118,6 +141,7 @@ impl RepositoryStore {
         self.enqueue_operation(
             Operation {
                 label: "Pushing",
+                uses_remote: true,
                 work: Box::new(move |repository| {
                     repository.push_branch(
                         &pushed.remote,
@@ -157,46 +181,49 @@ impl RepositoryStore {
     }
 
     pub fn delete_remote_branch(&mut self, branch: RemoteBranch, cx: &mut Context<Self>) {
-        self.enqueue("Deleting the remote branch", cx, move |repository| {
-            repository.delete_remote_branch(&branch.remote, &branch.name)
+        self.enqueue_remote("Deleting the remote branch", cx, move |repository| {
+            repository.delete_remote_branch(&branch.remote, &branch.name)?;
+            Ok(Effect::Nothing)
         });
     }
 
     pub fn push_tag(&mut self, remote: String, name: String, cx: &mut Context<Self>) {
-        self.enqueue_announced("Pushing the tag", "Pushed the tag", cx, move |repository| {
+        self.enqueue_remote_announced("Pushing the tag", "Pushed the tag", cx, move |repository| {
             repository.push_tag(&remote, &name)?;
             Ok(Effect::Nothing)
         });
     }
 
     pub fn delete_remote_tag(&mut self, remote: String, name: String, cx: &mut Context<Self>) {
-        self.enqueue("Deleting the remote tag", cx, move |repository| {
-            repository.delete_remote_tag(&remote, &name)
+        self.enqueue_remote("Deleting the remote tag", cx, move |repository| {
+            repository.delete_remote_tag(&remote, &name)?;
+            Ok(Effect::Nothing)
         });
     }
 
     pub fn add_remote(&mut self, name: String, url: String, cx: &mut Context<Self>) {
-        self.enqueue("Adding the remote", cx, move |repository| {
+        self.enqueue_remote("Adding the remote", cx, move |repository| {
             repository.add_remote(&name, &url)?;
             let _ = repository.fetch_remote(&name);
-            Ok(())
+            Ok(Effect::Nothing)
         });
     }
 
     pub fn remove_remote(&mut self, remote: Remote, cx: &mut Context<Self>) {
-        self.enqueue_recorded("Removing the remote", cx, move |repository| {
+        self.enqueue_remote("Removing the remote", cx, move |repository| {
             let state = repository.remote_state(&remote.name)?;
             repository.remove_remote(&remote.name)?;
-            Ok(UndoableAction::RemoveRemote {
+            Ok(Effect::Recorded(UndoableAction::RemoveRemote {
                 name: remote.name,
                 state,
-            })
+            }))
         });
     }
 
     pub fn rename_remote(&mut self, remote: String, new_name: String, cx: &mut Context<Self>) {
-        self.enqueue("Renaming the remote", cx, move |repository| {
-            repository.rename_remote(&remote, &new_name)
+        self.enqueue_remote("Renaming the remote", cx, move |repository| {
+            repository.rename_remote(&remote, &new_name)?;
+            Ok(Effect::Nothing)
         });
     }
 
@@ -207,7 +234,7 @@ impl RepositoryStore {
     }
 
     pub fn fetch_remote(&mut self, remote: String, cx: &mut Context<Self>) {
-        self.enqueue_announced("Fetching", "Fetched the remote", cx, move |repository| {
+        self.enqueue_remote_announced("Fetching", "Fetched the remote", cx, move |repository| {
             repository.fetch_remote(&remote)?;
             Ok(Effect::Nothing)
         });

@@ -10,6 +10,7 @@ mod search;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
@@ -98,6 +99,8 @@ pub struct RepositoryStore {
     reveal_after_refresh: Option<String>,
     search: CommitSearch,
     fetching_in_background: bool,
+    last_background_fetch: Option<Instant>,
+    background_fetch_failed: bool,
     inspection: FileInspection,
     ref_filter: RefFilter,
     undo_stack: Vec<UndoableAction>,
@@ -127,6 +130,8 @@ impl RepositoryStore {
             reveal_after_refresh: None,
             search: CommitSearch::default(),
             fetching_in_background: false,
+            last_background_fetch: None,
+            background_fetch_failed: false,
             inspection: FileInspection::default(),
             ref_filter: RefFilter::default(),
             undo_stack: Vec::new(),

@@ -25,6 +25,7 @@ pub(super) type FailureHandler =
 
 pub(super) struct Operation {
     pub(super) label: &'static str,
+    pub(super) uses_remote: bool,
     pub(super) work: Work,
     pub(super) on_success: Completion,
     pub(super) on_failure: Option<FailureHandler>,
@@ -33,6 +34,7 @@ pub(super) struct Operation {
 impl RepositoryStore {
     pub fn activity(&self) -> Option<&'static str> {
         self.activity
+            .or_else(|| self.operations.front().map(|operation| operation.label))
     }
 
     pub fn can_undo(&self) -> bool {
@@ -43,7 +45,7 @@ impl RepositoryStore {
         self.is_idle() && !self.redo_stack.is_empty()
     }
 
-    fn is_idle(&self) -> bool {
+    pub(super) fn is_idle(&self) -> bool {
         self.activity.is_none() && self.operations.is_empty()
     }
 
@@ -64,6 +66,7 @@ impl RepositoryStore {
             self.enqueue_operation(
                 Operation {
                     label: "Undoing",
+                    uses_remote: false,
                     work: Box::new(move |repository| action.undo(repository).map(Effect::Undone)),
                     on_success: Box::new(|_, _| {}),
                     on_failure: Some(Box::new(move |store, error, cx| {
@@ -85,6 +88,7 @@ impl RepositoryStore {
             self.enqueue_operation(
                 Operation {
                     label: "Redoing",
+                    uses_remote: false,
                     work: Box::new(move |repository| action.redo(repository).map(Effect::Redone)),
                     on_success: Box::new(|_, _| {}),
                     on_failure: Some(Box::new(move |store, error, cx| {
@@ -130,7 +134,7 @@ impl RepositoryStore {
         });
     }
 
-    pub(super) fn enqueue_announced(
+    pub(super) fn enqueue_remote_announced(
         &mut self,
         label: &'static str,
         announcement: &'static str,
@@ -140,6 +144,7 @@ impl RepositoryStore {
         self.enqueue_operation(
             Operation {
                 label,
+                uses_remote: true,
                 work: Box::new(work),
                 on_success: Box::new(move |_, cx| {
                     cx.emit(StoreEvent::Succeeded(announcement.into()))
@@ -156,9 +161,29 @@ impl RepositoryStore {
         cx: &mut Context<Self>,
         work: impl FnOnce(&Repository) -> GitResult<Effect> + Send + 'static,
     ) {
+        self.enqueue_silently(label, false, cx, work);
+    }
+
+    pub(super) fn enqueue_remote(
+        &mut self,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Repository) -> GitResult<Effect> + Send + 'static,
+    ) {
+        self.enqueue_silently(label, true, cx, work);
+    }
+
+    fn enqueue_silently(
+        &mut self,
+        label: &'static str,
+        uses_remote: bool,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&Repository) -> GitResult<Effect> + Send + 'static,
+    ) {
         self.enqueue_operation(
             Operation {
                 label,
+                uses_remote,
                 work: Box::new(work),
                 on_success: Box::new(|_, _| {}),
                 on_failure: None,
@@ -172,8 +197,16 @@ impl RepositoryStore {
         self.run_next_operation(cx);
     }
 
-    fn run_next_operation(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn run_next_operation(&mut self, cx: &mut Context<Self>) {
         if self.activity.is_some() {
+            return;
+        }
+        let waits_for_fetch = self
+            .operations
+            .front()
+            .is_some_and(|operation| operation.uses_remote && self.fetching_in_background);
+        if waits_for_fetch {
+            cx.notify();
             return;
         }
         let Some(operation) = self.operations.pop_front() else {

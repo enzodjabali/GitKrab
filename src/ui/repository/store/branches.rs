@@ -185,8 +185,8 @@ impl RepositoryStore {
         remote: RemoteBranch,
         cx: &mut Context<Self>,
     ) {
-        self.enqueue_recorded("Deleting the branches", cx, move |repository| {
-            delete_branch_and_remote(repository, &branch.name, &remote)
+        self.enqueue_remote("Deleting the branches", cx, move |repository| {
+            delete_branch_and_remote(repository, &branch.name, &remote).map(Effect::Recorded)
         });
     }
 
