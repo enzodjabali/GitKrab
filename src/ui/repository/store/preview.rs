@@ -2,18 +2,38 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::{AppContext, Context, DevicePixels, RenderImage, SvgRenderer, SvgSize, size};
+use gpui_kit::{
+    AppContext, ClipboardItem, Context, DevicePixels, Image, RenderImage, SvgRenderer, SvgSize,
+    Task, size,
+};
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::brand::APP_ID;
-use crate::file_kind::FileKind;
-use crate::git::{ChangeKind, Commit, FileChange, FileVersion, Repository, Stash, VersionBytes};
+use crate::file_kind::{FileKind, format_size};
+use crate::git::{
+    ChangeKind, Commit, FileChange, FileVersion, Repository, SaveTarget, Stash, VersionBytes,
+};
 use crate::pdf::Document;
 
 use super::{DiffSource, RepositoryStore, StoreEvent};
 
 const IMAGE_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
 const STASH_UNTRACKED_PARENT: usize = 2;
+const COPY_LIMIT: u64 = 64 * 1024 * 1024;
+
+pub const CLIPBOARD_HOLDS_IMAGES: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionSide {
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardForm {
+    Text,
+    Image,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PreviewLimits {
@@ -62,6 +82,15 @@ pub struct PreviewImage {
 pub struct PreviewVersions {
     pub before: Option<FileVersion>,
     pub after: Option<FileVersion>,
+}
+
+impl PreviewVersions {
+    pub fn get(&self, side: VersionSide) -> Option<&FileVersion> {
+        match side {
+            VersionSide::Before => self.before.as_ref(),
+            VersionSide::After => self.after.as_ref(),
+        }
+    }
 }
 
 impl FilePreview {
@@ -301,6 +330,60 @@ fn decode_drawing(
     }
 }
 
+fn clipboard_item(
+    repository: &Repository,
+    version: &FileVersion,
+    form: ClipboardForm,
+    limit: u64,
+) -> Result<ClipboardItem, String> {
+    let bytes = match repository.read_version(version, limit) {
+        Ok(VersionBytes {
+            bytes: Some(bytes), ..
+        }) => bytes,
+        Ok(VersionBytes { size, bytes: None }) => {
+            return Err(format!(
+                "This version is too large to be copied ({})",
+                format_size(size)
+            ));
+        }
+        Err(error) => return Err(format!("This version could not be read: {error}")),
+    };
+    match form {
+        ClipboardForm::Text => Ok(ClipboardItem::new_string(
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )),
+        ClipboardForm::Image => match clipboard_format(FileKind::of(&version.path, &bytes)) {
+            Some(format) => Ok(ClipboardItem::new_image(&Image::from_bytes(format, bytes))),
+            None => Err("This version is not an image that can be copied".to_string()),
+        },
+    }
+}
+
+fn clipboard_format(kind: FileKind) -> Option<gpui_kit::ImageFormat> {
+    use gpui_kit::ImageFormat as Clipboard;
+    match kind {
+        FileKind::Image(ImageFormat::Png) => Some(Clipboard::Png),
+        FileKind::Image(ImageFormat::Jpeg) => Some(Clipboard::Jpeg),
+        FileKind::Image(ImageFormat::Gif) => Some(Clipboard::Gif),
+        FileKind::Image(ImageFormat::WebP) => Some(Clipboard::Webp),
+        FileKind::Image(ImageFormat::Bmp) => Some(Clipboard::Bmp),
+        FileKind::Image(ImageFormat::Ico) => Some(Clipboard::Ico),
+        FileKind::Image(ImageFormat::Tiff) => Some(Clipboard::Tiff),
+        FileKind::Svg => Some(Clipboard::Svg),
+        FileKind::Image(_) | FileKind::Pdf | FileKind::Other => None,
+    }
+}
+
+fn save_version(
+    repository: &Repository,
+    version: &FileVersion,
+    target: SaveTarget,
+) -> Result<PathBuf, String> {
+    repository
+        .save_version(version, target)
+        .map_err(|error| format!("The copy could not be saved: {error}"))
+}
+
 pub fn opened_files_folder() -> PathBuf {
     std::env::temp_dir().join(format!("{APP_ID}-{}", std::process::id()))
 }
@@ -324,6 +407,57 @@ impl RepositoryStore {
                     Err(error) => cx.emit(StoreEvent::Failed(
                         format!("The file could not be opened: {error}").into(),
                     )),
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    pub fn copy_file_version(
+        &mut self,
+        version: FileVersion,
+        form: ClipboardForm,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let repository = self.repository.clone();
+        cx.spawn(async move |store, cx| {
+            let item = cx
+                .background_spawn(
+                    async move { clipboard_item(&repository, &version, form, COPY_LIMIT) },
+                )
+                .await;
+            store
+                .update(cx, |_, cx| match item {
+                    Ok(item) => {
+                        cx.write_to_clipboard(item);
+                        true
+                    }
+                    Err(message) => {
+                        cx.emit(StoreEvent::Failed(message.into()));
+                        false
+                    }
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    pub fn save_file_version(
+        &mut self,
+        version: FileVersion,
+        target: SaveTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let repository = self.repository.clone();
+        cx.spawn(async move |store, cx| {
+            let saved = cx
+                .background_spawn(async move { save_version(&repository, &version, target) })
+                .await;
+            store
+                .update(cx, |_, cx| match saved {
+                    Ok(path) => cx.emit(StoreEvent::Succeeded(
+                        format!("Saved a copy as {}", path.display()).into(),
+                    )),
+                    Err(message) => cx.emit(StoreEvent::Failed(message.into())),
                 })
                 .ok();
         })
@@ -665,6 +799,141 @@ mod tests {
         assert_eq!(
             scaled.image.size(0),
             size(DevicePixels(16), DevicePixels(16))
+        );
+    }
+
+    fn copied(test: &TestRepository, version: FileVersion, form: ClipboardForm) -> ClipboardItem {
+        clipboard_item(&test.repository, &version, form, COPY_LIMIT).unwrap()
+    }
+
+    #[test]
+    fn copies_the_exact_text_of_each_version() {
+        let test = TestRepository::new();
+        let first = test.commit_file("src/app.txt", "one\r\ntwo\n", "Add the app");
+        test.commit_file("src/app.txt", "one\nthree\n", "Edit the app");
+        test.write("src/app.txt", "working copy\n");
+        let text = |version| copied(&test, version, ClipboardForm::Text).text();
+
+        assert_eq!(
+            text(FileVersion::in_commit(&first, "src/app.txt")).as_deref(),
+            Some("one\r\ntwo\n")
+        );
+        assert_eq!(
+            text(FileVersion::in_index("src/app.txt")).as_deref(),
+            Some("one\nthree\n")
+        );
+        assert_eq!(
+            text(FileVersion::in_working_tree("src/app.txt")).as_deref(),
+            Some("working copy\n")
+        );
+    }
+
+    #[test]
+    fn copies_an_image_as_an_image() {
+        let test = TestRepository::new();
+        let first = commit_bytes(&test, "logo.png", &png(4, 3, RED), "Add the logo");
+        commit_bytes(&test, "logo.png", &png(8, 6, BLUE), "Grow the logo");
+        let drawing = br#"<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2"/>"#;
+        commit_bytes(&test, "badge.svg", drawing, "Add the badge");
+
+        let logo = copied(
+            &test,
+            FileVersion::in_commit(&first.id, "logo.png"),
+            ClipboardForm::Image,
+        );
+        let badge = copied(
+            &test,
+            FileVersion::in_index("badge.svg"),
+            ClipboardForm::Image,
+        );
+
+        let [gpui_kit::ClipboardEntry::Image(image)] = logo.entries() else {
+            panic!("the logo is copied as an image");
+        };
+        assert_eq!(image.format, gpui_kit::ImageFormat::Png);
+        assert_eq!(image.bytes, png(4, 3, RED));
+        let [gpui_kit::ClipboardEntry::Image(image)] = badge.entries() else {
+            panic!("the badge is copied as an image");
+        };
+        assert_eq!(image.format, gpui_kit::ImageFormat::Svg);
+    }
+
+    #[test]
+    fn explains_why_a_version_cannot_be_copied() {
+        let test = TestRepository::new();
+        test.commit_file("notes.txt", &"x".repeat(100), "Add the notes");
+        commit_bytes(
+            &test,
+            "dist/package.zip",
+            b"PK\x03\x04\x00",
+            "Add the package",
+        );
+        let failure = |path: &str, form, limit| {
+            clipboard_item(
+                &test.repository,
+                &FileVersion::in_commit("HEAD", path),
+                form,
+                limit,
+            )
+            .unwrap_err()
+        };
+
+        assert_eq!(
+            failure("notes.txt", ClipboardForm::Text, 10),
+            "This version is too large to be copied (100 bytes)"
+        );
+        assert_eq!(
+            failure("dist/package.zip", ClipboardForm::Image, COPY_LIMIT),
+            "This version is not an image that can be copied"
+        );
+        assert!(
+            failure("gone.txt", ClipboardForm::Text, COPY_LIMIT)
+                .starts_with("This version could not be read")
+        );
+    }
+
+    #[test]
+    fn saves_a_version_without_replacing_a_file_in_a_chosen_folder() {
+        let test = TestRepository::new();
+        let first = commit_bytes(&test, "dist/package.zip", b"PK first", "Add the package");
+        commit_bytes(
+            &test,
+            "dist/package.zip",
+            b"PK second",
+            "Rebuild the package",
+        );
+        let folder = test.repository.root().join("saved");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = FileVersion::in_commit(&first.id, "dist/package.zip");
+        let new = FileVersion::in_commit("HEAD", "dist/package.zip");
+
+        let into_folder = save_version(&test.repository, &old, SaveTarget::Folder(folder.clone()));
+        let again = save_version(&test.repository, &new, SaveTarget::Folder(folder.clone()));
+        let chosen = save_version(
+            &test.repository,
+            &new,
+            SaveTarget::File(folder.join("chosen.zip")),
+        );
+
+        assert_eq!(into_folder, Ok(folder.join("package.zip")));
+        assert_eq!(again, Ok(folder.join("package (2).zip")));
+        assert_eq!(chosen, Ok(folder.join("chosen.zip")));
+        assert_eq!(
+            std::fs::read(folder.join("package.zip")).unwrap(),
+            b"PK first"
+        );
+        assert_eq!(
+            std::fs::read(folder.join("package (2).zip")).unwrap(),
+            b"PK second"
+        );
+        assert!(
+            save_version(
+                &test.repository,
+                &FileVersion::in_commit("HEAD", "gone.zip"),
+                SaveTarget::Folder(folder),
+            )
+            .unwrap_err()
+            .starts_with("The copy could not be saved")
         );
     }
 

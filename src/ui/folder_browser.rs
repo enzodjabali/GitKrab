@@ -11,6 +11,7 @@ use gpui_kit::{
     PathPromptOptions, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
+use crate::git::SaveTarget;
 use crate::theme::Palette;
 use crate::ui::dialog::{TitleWithClose, confirm_footer};
 
@@ -61,26 +62,66 @@ fn pick(
                     }
                 }
                 Ok(Ok(None)) => {}
-                _ => open_folder_browser(files, on_picked, window, cx),
+                _ => {
+                    let title = if files.is_some() {
+                        "Choose a file"
+                    } else {
+                        "Choose a folder"
+                    };
+                    open_folder_browser(home_folder(), files, title, "Open", on_picked, window, cx)
+                }
             })
             .ok();
         })
         .detach();
 }
 
+pub fn pick_save_path(
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+    on_picked: impl Fn(SaveTarget, &mut Window, &mut App) + 'static,
+) {
+    let on_picked = Rc::new(on_picked);
+    let start = dirs::download_dir().unwrap_or_else(home_folder);
+    let request = cx.prompt_for_new_path(&start, Some(&name));
+    window
+        .spawn(cx, async move |cx| {
+            let answer = request.await;
+            cx.update(|window, cx| match answer {
+                Ok(Ok(Some(path))) => on_picked(SaveTarget::File(path), window, cx),
+                Ok(Ok(None)) => {}
+                _ => open_folder_browser(
+                    start,
+                    None,
+                    "Choose where to save the copy",
+                    "Save",
+                    Rc::new(move |folder, window, cx| {
+                        on_picked(SaveTarget::Folder(folder), window, cx)
+                    }),
+                    window,
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+}
+
+fn home_folder() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
 fn open_folder_browser(
+    start: PathBuf,
     files: FileExtensions,
+    title: &'static str,
+    button: &'static str,
     on_picked: FolderPicked,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let start = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let browser = cx.new(|cx| FolderBrowser::new(start, files, window, cx));
-    let title = if files.is_some() {
-        "Choose a file"
-    } else {
-        "Choose a folder"
-    };
     window.open_dialog(cx, move |dialog, _, _| {
         let browser_to_confirm = browser.clone();
         let on_picked = on_picked.clone();
@@ -98,7 +139,7 @@ fn open_folder_browser(
                     None => false,
                 }
             })
-            .footer(confirm_footer("Open"))
+            .footer(confirm_footer(button))
     });
 }
 

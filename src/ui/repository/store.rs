@@ -20,7 +20,10 @@ use crate::undo::UndoableAction;
 
 pub use diff::{DiffSource, OpenedDiff};
 pub use file_view::{FileView, Loadable};
-pub use preview::{FilePreview, PreviewContent, PreviewImage, PreviewSide, forget_opened_files};
+pub use preview::{
+    CLIPBOARD_HOLDS_IMAGES, ClipboardForm, FilePreview, PreviewContent, PreviewImage, PreviewSide,
+    VersionSide, forget_opened_files,
+};
 pub use search::CommitSearch;
 
 use commit_files::CommitFiles;
