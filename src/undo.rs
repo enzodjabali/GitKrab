@@ -390,6 +390,35 @@ mod tests {
     }
 
     #[test]
+    fn undoes_and_redoes_an_amend_that_left_no_changes() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("a.txt", "b\n", "Second");
+        test.write("a.txt", "a\n");
+        test.repository.stage(&["a.txt".to_string()]).unwrap();
+        test.repository
+            .commit("Second, amended", Some(&second))
+            .unwrap();
+        let amended = test.repository.head_id().unwrap();
+        let action = UndoableAction::Commit {
+            branch: Some("main".to_string()),
+            before: Some(second.clone()),
+            after: amended.clone(),
+        };
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(second));
+        let status = test.repository.status().unwrap().status;
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].path, "a.txt");
+        assert_eq!(test.read("a.txt"), "a\n");
+
+        action.redo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(amended));
+        assert!(test.repository.status().unwrap().status.is_clean());
+    }
+
+    #[test]
     fn undoes_the_very_first_commit() {
         let test = TestRepository::new();
         let first = test.commit_file("a.txt", "a\n", "First");
