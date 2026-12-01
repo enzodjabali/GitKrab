@@ -23,7 +23,7 @@ use crate::ui::avatar::Avatar;
 use crate::ui::clickable::Clickable;
 use crate::ui::repository::file_list::{change_color, change_icon, file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
-use crate::ui::repository::menus::file_view_items;
+use crate::ui::repository::menus::{file_view_items, folder_items};
 use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection};
 use crate::ui::segmented::SegmentedControl;
 
@@ -282,6 +282,8 @@ impl DetailsPanel {
                         depth,
                         expanded,
                     } => {
+                        let menu_store = self.store.clone();
+                        let menu_path = path.clone();
                         let path = path.clone();
                         folder_row(
                             ("details-folder", index),
@@ -293,6 +295,7 @@ impl DetailsPanel {
                         .on_click(
                             cx.listener(move |panel, _, _, cx| panel.toggle_folder(&path, cx)),
                         )
+                        .context_menu(move |menu, _, _| folder_items(menu, &menu_store, &menu_path))
                         .into_any_element()
                     }
                     FileRow::File {
