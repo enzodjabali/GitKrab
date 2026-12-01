@@ -58,14 +58,35 @@ struct CommitChanges {
     changes: Vec<FileChange>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotRevisions {
+    pub references: usize,
+    pub status: usize,
+}
+
+impl SnapshotRevisions {
+    fn after(self, previous: &Snapshot, next: &Snapshot) -> Self {
+        let references_changed = previous.references != next.references
+            || previous.remotes != next.remotes
+            || previous.stashes != next.stashes
+            || previous.submodules != next.submodules;
+        Self {
+            references: self.references + usize::from(references_changed),
+            status: self.status + usize::from(previous.status != next.status),
+        }
+    }
+}
+
 pub struct RepositoryStore {
     repository: Repository,
     snapshot: Arc<Snapshot>,
+    snapshot_revisions: SnapshotRevisions,
     selection: Selection,
     commit_limit: usize,
     loading: bool,
     generation: usize,
     commit_changes: Option<CommitChanges>,
+    commit_changes_revision: usize,
     opened_diff: Option<OpenedDiff>,
     diff_revision: usize,
     operations: VecDeque<Operation>,
@@ -87,11 +108,13 @@ impl RepositoryStore {
         let mut store = Self {
             repository,
             snapshot: Arc::default(),
+            snapshot_revisions: SnapshotRevisions::default(),
             selection: Selection::Nothing,
             commit_limit: INITIAL_COMMIT_LIMIT,
             loading: false,
             generation: 0,
             commit_changes: None,
+            commit_changes_revision: 0,
             opened_diff: None,
             diff_revision: 0,
             operations: VecDeque::new(),
@@ -115,6 +138,10 @@ impl RepositoryStore {
 
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    pub fn snapshot_revisions(&self) -> SnapshotRevisions {
+        self.snapshot_revisions
     }
 
     pub fn selection(&self) -> &Selection {
@@ -143,22 +170,31 @@ impl RepositoryStore {
                         return;
                     }
                     store.loading = false;
-                    match loaded {
+                    let changed = match loaded {
                         Ok(snapshot) if snapshot == *store.snapshot => {
-                            store.follow_opened_file(false, cx)
+                            let diff_revision = store.diff_revision;
+                            store.follow_opened_file(false, cx);
+                            let shows_loading = store.snapshot.rows.is_empty();
+                            shows_loading || store.diff_revision != diff_revision
                         }
                         Ok(snapshot) => {
                             let head_moved = snapshot.head_id != store.snapshot.head_id;
                             store.apply(snapshot);
                             store.load_commit_changes(cx);
                             store.follow_opened_file(head_moved, cx);
+                            true
                         }
-                        Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
-                    }
+                        Err(error) => {
+                            cx.emit(StoreEvent::Failed(error.to_string().into()));
+                            true
+                        }
+                    };
                     if let Some(id) = store.reveal_after_refresh.take() {
                         store.reveal(&id, cx);
                     }
-                    cx.notify();
+                    if changed {
+                        cx.notify();
+                    }
                 })
                 .ok();
         })
@@ -231,6 +267,10 @@ impl RepositoryStore {
         self.find_commit(id)
     }
 
+    pub fn commit_changes_revision(&self) -> usize {
+        self.commit_changes_revision
+    }
+
     pub fn selected_changes(&self) -> Option<&[FileChange]> {
         let Selection::Commit(id) = &self.selection else {
             return None;
@@ -282,6 +322,7 @@ impl RepositoryStore {
                                 commit: id,
                                 changes,
                             });
+                            store.commit_changes_revision += 1;
                         }
                         Err(error) => cx.emit(StoreEvent::Failed(error.to_string().into())),
                     }
@@ -314,6 +355,7 @@ impl RepositoryStore {
     }
 
     fn apply(&mut self, snapshot: Snapshot) {
+        self.snapshot_revisions = self.snapshot_revisions.after(&self.snapshot, &snapshot);
         self.snapshot = Arc::new(snapshot);
         if std::mem::take(&mut self.select_head_after_refresh)
             && let Some(head) = self.snapshot.head_id.clone()
@@ -344,5 +386,111 @@ fn selection_for(row: &HistoryRow) -> Selection {
     match row.id() {
         Some(id) => Selection::Commit(id.to_string()),
         None => Selection::WorkingTree,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::{ChangeKind, References, Remote, Submodule, SubmoduleState, WorkingStatus};
+
+    fn tag(name: &str) -> Tag {
+        Tag {
+            name: name.to_string(),
+            target: format!("{name}-id"),
+            annotated: false,
+        }
+    }
+
+    fn tagged(names: &[&str]) -> Snapshot {
+        Snapshot {
+            references: References {
+                tags: names.iter().map(|name| tag(name)).collect(),
+                ..References::default()
+            },
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn keeps_the_revisions_when_a_reload_changes_nothing_they_cover() {
+        let previous = tagged(&["1.0"]);
+        let start = SnapshotRevisions {
+            references: 3,
+            status: 5,
+        };
+        let moved = Snapshot {
+            head_id: Some("head-id".to_string()),
+            rows: vec![HistoryRow::WorkingTree],
+            has_more: true,
+            ..previous.clone()
+        };
+
+        assert_eq!(start.after(&previous, &previous.clone()), start);
+        assert_eq!(start.after(&previous, &moved), start);
+    }
+
+    #[test]
+    fn counts_a_new_references_revision_when_the_sidebar_content_changes() {
+        let previous = tagged(&["1.0"]);
+        let start = SnapshotRevisions::default();
+        let next = SnapshotRevisions {
+            references: 1,
+            status: 0,
+        };
+        let with_tag = tagged(&["1.0", "1.1"]);
+        let with_remote = Snapshot {
+            remotes: vec![Remote {
+                name: "origin".to_string(),
+                url: String::new(),
+            }],
+            ..previous.clone()
+        };
+        let with_stash = Snapshot {
+            stashes: vec![Stash {
+                index: 0,
+                id: "stash-id".to_string(),
+                parents: Vec::new(),
+                message: "On main: draft".to_string(),
+                time: 0,
+            }],
+            ..previous.clone()
+        };
+        let with_submodule = Snapshot {
+            submodules: vec![Submodule {
+                path: "libs/dep".to_string(),
+                commit: "submodule-id".to_string(),
+                state: SubmoduleState::UpToDate,
+            }],
+            ..previous.clone()
+        };
+
+        for changed in [with_tag, with_remote, with_stash, with_submodule] {
+            assert_eq!(start.after(&previous, &changed), next);
+        }
+    }
+
+    #[test]
+    fn counts_a_new_status_revision_when_the_working_tree_changes() {
+        let previous = tagged(&["1.0"]);
+        let edited = Snapshot {
+            status: WorkingStatus {
+                unstaged: vec![FileChange {
+                    path: "a.txt".to_string(),
+                    old_path: None,
+                    kind: ChangeKind::Modified,
+                }],
+                ..WorkingStatus::default()
+            },
+            ..previous.clone()
+        };
+
+        assert_eq!(
+            SnapshotRevisions::default().after(&previous, &edited),
+            SnapshotRevisions {
+                references: 0,
+                status: 1,
+            }
+        );
     }
 }

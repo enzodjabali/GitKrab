@@ -9,7 +9,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
@@ -24,7 +24,7 @@ use crate::ui::repository::menus::{
 };
 use crate::ui::repository::reference_drop::with_reference_drop;
 use crate::ui::repository::sidebar_rows::{
-    Section, SidebarReference, SidebarRow, SidebarSource, build_rows,
+    Section, SidebarIndex, SidebarReference, SidebarRow, SidebarSource,
 };
 use crate::ui::repository::store::{RepositoryStore, Selection};
 
@@ -37,6 +37,8 @@ pub struct Sidebar {
     store: Entity<RepositoryStore>,
     filter: Entity<InputState>,
     collapsed: HashSet<String>,
+    index: SidebarIndex,
+    indexed_revision: usize,
     rows: Vec<SidebarRow>,
     scroll_handle: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -51,17 +53,20 @@ impl Sidebar {
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches and tags"));
         let subscriptions = vec![
-            cx.observe(&store, |sidebar, _, cx| sidebar.rebuild(cx)),
+            cx.observe(&store, |sidebar, _, cx| sidebar.follow_store(cx)),
             cx.subscribe(&filter, |sidebar, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     sidebar.rebuild(cx);
                 }
             }),
         ];
+        let (index, indexed_revision) = index_of(&store, cx);
         let mut sidebar = Self {
             store,
             filter,
             collapsed: HashSet::new(),
+            index,
+            indexed_revision,
             rows: Vec::new(),
             scroll_handle: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
@@ -70,16 +75,18 @@ impl Sidebar {
         sidebar
     }
 
+    fn follow_store(&mut self, cx: &mut Context<Self>) {
+        let revision = self.store.read(cx).snapshot_revisions().references;
+        if revision != self.indexed_revision {
+            (self.index, self.indexed_revision) = index_of(&self.store, cx);
+            self.rebuild(cx);
+        }
+        cx.notify();
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let filter = self.filter.read(cx).value();
-        let snapshot = self.store.read(cx).snapshot();
-        let source = SidebarSource {
-            references: &snapshot.references,
-            remotes: &snapshot.remotes,
-            stashes: &snapshot.stashes,
-            submodules: &snapshot.submodules,
-        };
-        self.rows = build_rows(&source, &filter, &self.collapsed);
+        self.rows = self.index.rows(&filter, &self.collapsed);
         cx.notify();
     }
 
@@ -473,6 +480,21 @@ impl Render for Sidebar {
                     .vertical_scrollbar(&self.scroll_handle),
             )
     }
+}
+
+fn index_of(store: &Entity<RepositoryStore>, cx: &App) -> (SidebarIndex, usize) {
+    let store = store.read(cx);
+    let snapshot = store.snapshot();
+    let source = SidebarSource {
+        references: &snapshot.references,
+        remotes: &snapshot.remotes,
+        stashes: &snapshot.stashes,
+        submodules: &snapshot.submodules,
+    };
+    (
+        SidebarIndex::new(&source),
+        store.snapshot_revisions().references,
+    )
 }
 
 fn row_frame(

@@ -108,137 +108,213 @@ pub struct SidebarSource<'a> {
     pub submodules: &'a [Submodule],
 }
 
-pub fn build_rows(
-    source: &SidebarSource,
-    filter: &str,
-    collapsed: &HashSet<String>,
-) -> Vec<SidebarRow> {
-    let filter = filter.trim().to_lowercase();
-    let matches = |name: &str| filter.is_empty() || name.to_lowercase().contains(&filter);
-    let tree = TreeOptions {
-        collapsed,
-        expand_everything: !filter.is_empty(),
-    };
-    let mut rows = Vec::new();
+struct Indexed<T> {
+    search: String,
+    item: T,
+}
 
-    let mut branches: Vec<&Branch> = source
-        .references
-        .branches
-        .iter()
-        .filter(|branch| matches(&branch.name))
-        .collect();
-    branches.sort_by_cached_key(|branch| branch.name.to_lowercase());
-    let total = source.references.branches.len();
-    if push_section(&mut rows, Section::Local, branches.len(), total, collapsed) {
-        let items = branches.into_iter().map(|branch| {
-            (
-                branch.name.as_str(),
-                SidebarReference::Branch(branch.clone()),
-            )
-        });
-        push_tree(&mut rows, Section::Local.key(), 0, items, &tree);
+impl<T: Clone> Indexed<T> {
+    fn new(search: &str, item: &T) -> Self {
+        Self {
+            search: search.to_lowercase(),
+            item: item.clone(),
+        }
     }
+}
 
-    let mut remote_branches: Vec<&RemoteBranch> = source
-        .references
-        .remote_branches
-        .iter()
-        .filter(|branch| matches(&branch.full_name()))
-        .collect();
-    remote_branches.sort_by_cached_key(|branch| branch.name.to_lowercase());
-    let total = source.references.remote_branches.len();
-    if push_section(
-        &mut rows,
-        Section::Remote,
-        remote_branches.len(),
-        total,
-        collapsed,
-    ) {
-        let mut remotes: Vec<&str> = source
+struct RemoteGroup {
+    name: String,
+    branches: Vec<usize>,
+}
+
+pub struct SidebarIndex {
+    branches: Vec<Indexed<Branch>>,
+    remote_branches: Vec<Indexed<RemoteBranch>>,
+    remotes: Vec<RemoteGroup>,
+    stashes: Vec<Indexed<Stash>>,
+    tags: Vec<Indexed<Tag>>,
+    submodules: Vec<Indexed<Submodule>>,
+}
+
+impl SidebarIndex {
+    pub fn new(source: &SidebarSource) -> Self {
+        let mut branches: Vec<Indexed<Branch>> = source
+            .references
+            .branches
+            .iter()
+            .map(|branch| Indexed::new(&branch.name, branch))
+            .collect();
+        branches.sort_by(|left, right| left.search.cmp(&right.search));
+
+        let mut remote_branches: Vec<Indexed<RemoteBranch>> = source
+            .references
+            .remote_branches
+            .iter()
+            .map(|branch| Indexed::new(&branch.full_name(), branch))
+            .collect();
+        remote_branches.sort_by_cached_key(|branch| branch.item.name.to_lowercase());
+
+        let mut remote_names: Vec<&str> = source
             .remotes
             .iter()
             .map(|remote| remote.name.as_str())
             .collect();
-        remotes.sort_by_key(|name| name.to_lowercase());
-        for remote in remotes {
-            let key = format!("{}/{remote}", Section::Remote.key());
-            let expanded = tree.is_expanded(&key);
-            let own: Vec<&RemoteBranch> = remote_branches
+        remote_names.sort_by_key(|name| name.to_lowercase());
+        let remotes = remote_names
+            .into_iter()
+            .map(|name| RemoteGroup {
+                name: name.to_string(),
+                branches: remote_branches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, branch)| branch.item.remote == name)
+                    .map(|(index, _)| index)
+                    .collect(),
+            })
+            .collect();
+
+        let mut tags: Vec<Indexed<Tag>> = source
+            .references
+            .tags
+            .iter()
+            .map(|tag| Indexed::new(&tag.name, tag))
+            .collect();
+        tags.sort_by(|left, right| natural_order(&right.item.name, &left.item.name));
+
+        Self {
+            branches,
+            remote_branches,
+            remotes,
+            stashes: source
+                .stashes
                 .iter()
-                .copied()
-                .filter(|branch| branch.remote == remote)
-                .collect();
-            if own.is_empty() && !filter.is_empty() {
-                continue;
-            }
-            rows.push(SidebarRow::Group {
-                key: key.clone(),
-                label: remote.to_string(),
-                depth: 0,
-                expanded,
-                is_remote: true,
-            });
-            if expanded {
-                let items = own.into_iter().map(|branch| {
-                    (
-                        branch.name.as_str(),
-                        SidebarReference::RemoteBranch(branch.clone()),
-                    )
-                });
-                push_tree(&mut rows, &key, 1, items, &tree);
-            }
+                .map(|stash| Indexed::new(&stash.message, stash))
+                .collect(),
+            tags,
+            submodules: source
+                .submodules
+                .iter()
+                .map(|submodule| Indexed::new(&submodule.path, submodule))
+                .collect(),
         }
     }
 
-    let stashes: Vec<&Stash> = source
-        .stashes
-        .iter()
-        .filter(|stash| matches(&stash.message))
-        .collect();
-    let total = source.stashes.len();
-    if total > 0 && push_section(&mut rows, Section::Stashes, stashes.len(), total, collapsed) {
-        rows.extend(stashes.into_iter().map(|stash| SidebarRow::Reference {
-            reference: SidebarReference::Stash(stash.clone()),
-            label: stash.message.clone(),
-            depth: 0,
-        }));
-    }
+    pub fn rows(&self, filter: &str, collapsed: &HashSet<String>) -> Vec<SidebarRow> {
+        let filter = filter.trim().to_lowercase();
+        let matches = |search: &str| filter.is_empty() || search.contains(&filter);
+        let tree = TreeOptions {
+            collapsed,
+            expand_everything: !filter.is_empty(),
+        };
+        let mut rows = Vec::new();
 
-    let mut tags: Vec<&Tag> = source
-        .references
-        .tags
-        .iter()
-        .filter(|tag| matches(&tag.name))
-        .collect();
-    tags.sort_by(|left, right| natural_order(&right.name, &left.name));
-    let total = source.references.tags.len();
-    if push_section(&mut rows, Section::Tags, tags.len(), total, collapsed) {
-        rows.extend(tags.into_iter().map(|tag| SidebarRow::Reference {
-            reference: SidebarReference::Tag(tag.clone()),
-            label: tag.name.clone(),
-            depth: 0,
-        }));
-    }
+        let branches: Vec<&Branch> = self
+            .branches
+            .iter()
+            .filter(|branch| matches(&branch.search))
+            .map(|branch| &branch.item)
+            .collect();
+        let total = self.branches.len();
+        if push_section(&mut rows, Section::Local, branches.len(), total, collapsed) {
+            let items = branches.into_iter().map(|branch| {
+                (
+                    branch.name.as_str(),
+                    SidebarReference::Branch(branch.clone()),
+                )
+            });
+            push_tree(&mut rows, Section::Local.key(), 0, items, &tree);
+        }
 
-    let submodules: Vec<&Submodule> = source
-        .submodules
-        .iter()
-        .filter(|submodule| matches(&submodule.path))
-        .collect();
-    let total = source.submodules.len();
-    let shown = submodules.len();
-    if total > 0 && push_section(&mut rows, Section::Submodules, shown, total, collapsed) {
-        rows.extend(
-            submodules
-                .into_iter()
-                .map(|submodule| SidebarRow::Reference {
-                    reference: SidebarReference::Submodule(submodule.clone()),
-                    label: submodule.path.clone(),
+        let shown_remote_branches: Vec<bool> = self
+            .remote_branches
+            .iter()
+            .map(|branch| matches(&branch.search))
+            .collect();
+        let shown = shown_remote_branches.iter().filter(|shown| **shown).count();
+        let total = self.remote_branches.len();
+        if push_section(&mut rows, Section::Remote, shown, total, collapsed) {
+            for remote in &self.remotes {
+                let key = format!("{}/{}", Section::Remote.key(), remote.name);
+                let expanded = tree.is_expanded(&key);
+                let own: Vec<&RemoteBranch> = remote
+                    .branches
+                    .iter()
+                    .filter(|index| shown_remote_branches[**index])
+                    .map(|index| &self.remote_branches[*index].item)
+                    .collect();
+                if own.is_empty() && !filter.is_empty() {
+                    continue;
+                }
+                rows.push(SidebarRow::Group {
+                    key: key.clone(),
+                    label: remote.name.clone(),
                     depth: 0,
-                }),
-        );
+                    expanded,
+                    is_remote: true,
+                });
+                if expanded {
+                    let items = own.into_iter().map(|branch| {
+                        (
+                            branch.name.as_str(),
+                            SidebarReference::RemoteBranch(branch.clone()),
+                        )
+                    });
+                    push_tree(&mut rows, &key, 1, items, &tree);
+                }
+            }
+        }
+
+        let stashes: Vec<&Stash> = self
+            .stashes
+            .iter()
+            .filter(|stash| matches(&stash.search))
+            .map(|stash| &stash.item)
+            .collect();
+        let total = self.stashes.len();
+        if total > 0 && push_section(&mut rows, Section::Stashes, stashes.len(), total, collapsed) {
+            rows.extend(stashes.into_iter().map(|stash| SidebarRow::Reference {
+                reference: SidebarReference::Stash(stash.clone()),
+                label: stash.message.clone(),
+                depth: 0,
+            }));
+        }
+
+        let tags: Vec<&Tag> = self
+            .tags
+            .iter()
+            .filter(|tag| matches(&tag.search))
+            .map(|tag| &tag.item)
+            .collect();
+        let total = self.tags.len();
+        if push_section(&mut rows, Section::Tags, tags.len(), total, collapsed) {
+            rows.extend(tags.into_iter().map(|tag| SidebarRow::Reference {
+                reference: SidebarReference::Tag(tag.clone()),
+                label: tag.name.clone(),
+                depth: 0,
+            }));
+        }
+
+        let submodules: Vec<&Submodule> = self
+            .submodules
+            .iter()
+            .filter(|submodule| matches(&submodule.search))
+            .map(|submodule| &submodule.item)
+            .collect();
+        let total = self.submodules.len();
+        let shown = submodules.len();
+        if total > 0 && push_section(&mut rows, Section::Submodules, shown, total, collapsed) {
+            rows.extend(
+                submodules
+                    .into_iter()
+                    .map(|submodule| SidebarRow::Reference {
+                        reference: SidebarReference::Submodule(submodule.clone()),
+                        label: submodule.path.clone(),
+                        depth: 0,
+                    }),
+            );
+        }
+        rows
     }
-    rows
 }
 
 struct TreeOptions<'a> {
@@ -428,7 +504,7 @@ mod tests {
             submodules: &[],
         };
         let collapsed = collapsed.iter().map(|key| key.to_string()).collect();
-        describe(&build_rows(&source, filter, &collapsed))
+        describe(&SidebarIndex::new(&source).rows(filter, &collapsed))
     }
 
     #[test]
@@ -496,6 +572,48 @@ mod tests {
     }
 
     #[test]
+    fn filters_the_same_index_again_without_losing_the_order() {
+        let references = references();
+        let remotes = remotes();
+        let source = SidebarSource {
+            references: &references,
+            remotes: &remotes,
+            stashes: &[],
+            submodules: &[],
+        };
+        let index = SidebarIndex::new(&source);
+        let collapsed = HashSet::new();
+        let everything = describe(&index.rows("", &collapsed));
+
+        assert_eq!(
+            describe(&index.rows("1.", &collapsed)),
+            vec![
+                "LOCAL 0/4",
+                "REMOTE 0/3",
+                "TAGS 3/3",
+                "1.10.0",
+                "1.9.1",
+                "1.2.0"
+            ]
+        );
+        assert_eq!(
+            describe(&index.rows("main", &collapsed)),
+            vec![
+                "LOCAL 1/4",
+                "main",
+                "REMOTE 2/3",
+                "[fork]",
+                "  main",
+                "[origin]",
+                "  main",
+                "TAGS 0/3"
+            ]
+        );
+        assert_eq!(describe(&index.rows("", &collapsed)), everything);
+        assert_eq!(everything, rows("", &[]));
+    }
+
+    #[test]
     fn lists_stashes_only_when_there_are_some() {
         let references = References::default();
         let stashes = vec![Stash {
@@ -511,7 +629,7 @@ mod tests {
             stashes: &stashes,
             submodules: &[],
         };
-        let rows = build_rows(&source, "", &HashSet::new());
+        let rows = SidebarIndex::new(&source).rows("", &HashSet::new());
 
         assert_eq!(
             describe(&rows),
@@ -543,7 +661,7 @@ mod tests {
             stashes: &[],
             submodules: &submodules,
         };
-        let rows = build_rows(&source, "", &HashSet::new());
+        let rows = SidebarIndex::new(&source).rows("", &HashSet::new());
 
         let Some(SidebarRow::Reference { reference, .. }) = rows.last() else {
             panic!("expected a submodule row");
