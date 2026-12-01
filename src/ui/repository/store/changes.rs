@@ -61,6 +61,7 @@ impl RepositoryStore {
         self.enqueue_operation(
             Operation {
                 label: "Committing",
+                uses_remote: false,
                 work: Box::new(move |repository| {
                     let branch = repository.current_branch();
                     let before = repository.head_id();
@@ -95,6 +96,7 @@ impl RepositoryStore {
         self.enqueue_operation(
             Operation {
                 label: "Updating the message",
+                uses_remote: false,
                 work: Box::new(move |repository| {
                     if repository.head_id().as_deref() != Some(commit.as_str()) {
                         return Err(GitError::Io(

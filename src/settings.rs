@@ -13,15 +13,30 @@ const SETTINGS_DIRECTORY: &str = "gitrsui";
 const SETTINGS_FILE: &str = "settings.json";
 const CONFIG_DIRECTORY_VARIABLE: &str = "GITRSUI_CONFIG_DIR";
 const RECENT_REPOSITORIES_LIMIT: usize = 12;
+const SETTINGS_VERSION: u32 = 1;
+const PREVIOUS_AUTO_FETCH_MINUTES: u32 = 5;
 
 pub type ProfileId = u64;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub version: u32,
     pub profiles: Vec<Profile>,
     pub active_profile: Option<ProfileId>,
     pub preferences: Preferences,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            profiles: Vec::new(),
+            active_profile: None,
+            preferences: Preferences::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +65,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: Appearance::default(),
-            auto_fetch_minutes: 5,
+            auto_fetch_minutes: 1,
             show_sidebar: true,
             show_details: true,
             sidebar_width: None,
@@ -391,10 +406,20 @@ impl Settings {
             }
             Err(error) => return (Self::default(), Some(set_aside(path, error.to_string()))),
         };
-        match serde_json::from_str(&content) {
-            Ok(settings) => (settings, None),
+        match serde_json::from_str::<Self>(&content) {
+            Ok(settings) => (settings.upgraded(), None),
             Err(error) => (Self::default(), Some(set_aside(path, error.to_string()))),
         }
+    }
+
+    fn upgraded(mut self) -> Self {
+        if self.version < SETTINGS_VERSION
+            && self.preferences.auto_fetch_minutes == PREVIOUS_AUTO_FETCH_MINUTES
+        {
+            self.preferences.auto_fetch_minutes = Preferences::default().auto_fetch_minutes;
+        }
+        self.version = SETTINGS_VERSION;
+        self
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -832,7 +857,62 @@ mod tests {
             serde_json::from_str(r#"{"profiles":[],"active_profile":null}"#).unwrap();
 
         assert_eq!(settings.preferences, Preferences::default());
-        assert_eq!(settings.preferences.auto_fetch_minutes, 5);
+        assert_eq!(settings.preferences.auto_fetch_minutes, 1);
+    }
+
+    fn upgraded(content: &str) -> Settings {
+        serde_json::from_str::<Settings>(content)
+            .unwrap()
+            .upgraded()
+    }
+
+    #[test]
+    fn settings_saved_with_the_previous_default_fetch_every_minute() {
+        let settings = upgraded(r#"{"preferences":{"auto_fetch_minutes":5}}"#);
+
+        assert_eq!(settings.preferences.auto_fetch_minutes, 1);
+        assert_eq!(settings.version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn settings_saved_before_the_upgrade_keep_any_other_fetch_interval() {
+        for minutes in [0, 1, 15, 30] {
+            let settings = upgraded(&format!(
+                r#"{{"preferences":{{"auto_fetch_minutes":{minutes}}}}}"#
+            ));
+            assert_eq!(settings.preferences.auto_fetch_minutes, minutes);
+        }
+    }
+
+    #[test]
+    fn settings_saved_after_the_upgrade_keep_five_minutes_when_chosen() {
+        let mut settings = Settings::default();
+        settings.preferences.auto_fetch_minutes = 5;
+        let saved = serde_json::to_string(&settings).unwrap();
+
+        assert!(saved.contains(r#""version":1"#));
+        assert_eq!(upgraded(&saved).preferences.auto_fetch_minutes, 5);
+    }
+
+    #[test]
+    fn upgrades_the_fetch_interval_once_when_loading_older_settings() {
+        let directory =
+            std::env::temp_dir().join(format!("gitrsui-upgraded-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::fs::write(&path, r#"{"preferences":{"auto_fetch_minutes":5}}"#).unwrap();
+
+        let (mut settings, problem) = Settings::load(&path);
+        assert_eq!(problem, None);
+        assert_eq!(settings.preferences.auto_fetch_minutes, 1);
+
+        settings.preferences.auto_fetch_minutes = 5;
+        settings.save(&path).unwrap();
+        let (reloaded, _) = Settings::load(&path);
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        assert_eq!(reloaded.preferences.auto_fetch_minutes, 5);
     }
 
     #[test]
