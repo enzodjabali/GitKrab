@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::AppMenuBar;
-use gpui_kit::component::{TitleBar, h_flex, status_bar::StatusBar, v_flex};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Sizable, TitleBar, h_flex, status_bar::StatusBar, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render,
     SharedString, Styled, Window, WindowBounds, WindowDecorations, WindowOptions, div,
@@ -11,8 +12,8 @@ use gpui_kit::{
 };
 
 use crate::brand::{APP_ID, APP_NAME, window_icon};
-use crate::git::Repository;
-use crate::settings::{ProfileId, SettingsStore};
+use crate::git::{GitResult, Repository};
+use crate::settings::{Profile, ProfileId, SettingsStore};
 use crate::theme::Palette;
 use crate::ui::onboarding::Onboarding;
 use crate::ui::profile_menu::ProfileMenu;
@@ -47,6 +48,7 @@ fn window_title(active: Option<&Path>) -> SharedString {
 }
 
 enum OpenedRepository {
+    Opening,
     Ready(Entity<RepositoryView>),
     Failed(SharedString),
 }
@@ -79,7 +81,24 @@ impl Workspace {
             .as_ref()?;
         match self.repositories.get(active)? {
             OpenedRepository::Ready(view) => Some(view.clone()),
-            OpenedRepository::Failed(_) => None,
+            OpenedRepository::Opening | OpenedRepository::Failed(_) => None,
+        }
+    }
+
+    pub fn add_opened(
+        &mut self,
+        repository: Repository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = repository.location().to_path_buf();
+        if !matches!(
+            self.repositories.get(&path),
+            Some(OpenedRepository::Ready(_))
+        ) {
+            let opened = Self::opened_repository(Ok(repository), window, cx);
+            self.repositories.insert(path, opened);
+            cx.notify();
         }
     }
 
@@ -104,7 +123,6 @@ impl Workspace {
         }
         let open: Vec<PathBuf> = profile.repositories().into_iter().cloned().collect();
         let active = profile.active_repository.clone();
-        let identity = profile.identity();
         self.repositories.retain(|path, _| open.contains(path));
 
         let title = window_title(active.as_deref());
@@ -125,16 +143,55 @@ impl Workspace {
         if let Some(path) = active
             && !self.repositories.contains_key(&path)
         {
-            let opened = match Repository::open(&path) {
-                Ok(repository) => {
-                    let repository = repository.with_identity(Some(identity));
-                    OpenedRepository::Ready(
-                        cx.new(|cx| RepositoryView::new(repository, window, cx)),
-                    )
-                }
-                Err(error) => OpenedRepository::Failed(error.to_string().into()),
-            };
+            Self::open_in_background(path.clone(), window, cx);
+            self.repositories.insert(path, OpenedRepository::Opening);
+        }
+    }
+
+    fn open_in_background(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |workspace, cx| {
+            let location = path.clone();
+            let opened = cx
+                .background_spawn(async move { Repository::open(&location) })
+                .await;
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.finish_opening(path, opened, window, cx)
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn finish_opening(
+        &mut self,
+        path: PathBuf,
+        opened: GitResult<Repository>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.repositories.get(&path),
+            Some(OpenedRepository::Opening)
+        ) {
+            let opened = Self::opened_repository(opened, window, cx);
             self.repositories.insert(path, opened);
+            cx.notify();
+        }
+    }
+
+    fn opened_repository(
+        opened: GitResult<Repository>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> OpenedRepository {
+        match opened {
+            Ok(repository) => {
+                let identity = SettingsStore::active_profile(cx).map(Profile::identity);
+                let repository = repository.with_identity(identity);
+                OpenedRepository::Ready(cx.new(|cx| RepositoryView::new(repository, window, cx)))
+            }
+            Err(error) => OpenedRepository::Failed(error.to_string().into()),
         }
     }
 
@@ -214,6 +271,19 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn render_opening(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = Palette::of(cx);
+        h_flex()
+            .size_full()
+            .justify_center()
+            .gap_2()
+            .bg(palette.canvas)
+            .text_color(palette.text_muted)
+            .child(Spinner::new().small())
+            .child("Opening the repository")
+            .into_any_element()
+    }
+
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let active =
             SettingsStore::active_profile(cx).and_then(|profile| profile.active_repository.clone());
@@ -223,7 +293,7 @@ impl Workspace {
         match self.repositories.get(&path) {
             Some(OpenedRepository::Ready(view)) => view.clone().into_any_element(),
             Some(OpenedRepository::Failed(message)) => self.render_failure(&path, message, cx),
-            None => div().into_any_element(),
+            Some(OpenedRepository::Opening) | None => self.render_opening(cx),
         }
     }
 
@@ -272,7 +342,94 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use gpui_kit::test::{TestAppContextExt, TestWindowExt};
+    use gpui_kit::{AnyWindowHandle, TestAppContext};
+
     use super::*;
+    use crate::git::test_support::TestRepository;
+    use crate::settings::{ProfileDraft, Settings};
+    use crate::{theme, ui};
+
+    fn state_of(workspace: &Workspace, path: &Path) -> &'static str {
+        match workspace.repositories.get(path) {
+            None => "absent",
+            Some(OpenedRepository::Opening) => "opening",
+            Some(OpenedRepository::Ready(_)) => "ready",
+            Some(OpenedRepository::Failed(_)) => "failed",
+        }
+    }
+
+    fn open_workspace_on(
+        tab: &Path,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Workspace>) {
+        let mut settings = Settings::default();
+        let profile = settings.add_profile(&ProfileDraft {
+            name: "Work".to_string(),
+            git_name: "Ada Lovelace".to_string(),
+            git_email: "ada@example.com".to_string(),
+        });
+        if let Some(profile) = settings.profile_mut(profile) {
+            profile.open_repository(tab);
+        }
+        cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(settings, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(window, cx))
+            })
+            .unwrap()
+        })
+    }
+
+    fn first_frame(
+        tab: &Path,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Workspace>, &'static str) {
+        let (handle, workspace) = open_workspace_on(tab, cx);
+        let state = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                state_of(workspace.read(cx), tab)
+            })
+            .unwrap();
+        (handle, workspace, state)
+    }
+
+    #[gpui_kit::test]
+    fn renders_a_restored_tab_without_waiting_for_its_repository(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+
+        let (_, _, state) = first_frame(test.repository.location(), cx);
+
+        assert_eq!(state, "opening");
+    }
+
+    #[gpui_kit::test]
+    async fn reports_a_restored_tab_that_is_no_longer_a_repository(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let missing = test.repository.location().join("missing");
+
+        let (handle, workspace, first) = first_frame(&missing, cx);
+        let watched = workspace.clone();
+        let path = missing.clone();
+        cx.wait_for(handle, Duration::from_secs(5), move |_, cx| {
+            state_of(watched.read(cx), &path) == "failed"
+        })
+        .await;
+        let message = workspace.read_with(cx, |workspace, _| {
+            match workspace.repositories.get(&missing) {
+                Some(OpenedRepository::Failed(message)) => message.to_string(),
+                _ => String::new(),
+            }
+        });
+
+        assert_eq!(first, "opening");
+        assert_eq!(message, Repository::open(&missing).unwrap_err().to_string());
+    }
 
     #[test]
     fn names_the_window_after_the_open_repository_and_the_application() {
