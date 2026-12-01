@@ -98,7 +98,7 @@ mod tests {
 
     fn cache(name: &str) -> DiskCache {
         let directory = std::env::temp_dir().join(format!(
-            "gitrsui-avatar-cache-{name}-{}",
+            "gitkrab-avatar-cache-{name}-{}",
             std::process::id()
         ));
         std::fs::remove_dir_all(&directory).ok();

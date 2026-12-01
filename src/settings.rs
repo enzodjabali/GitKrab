@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::git::Identity;
 use writer::SettingsWriter;
 
-const SETTINGS_DIRECTORY: &str = "gitrsui";
+const SETTINGS_DIRECTORY: &str = "gitkrab";
+const PREVIOUS_SETTINGS_DIRECTORY: &str = "gitrsui";
 const SETTINGS_FILE: &str = "settings.json";
-const CONFIG_DIRECTORY_VARIABLE: &str = "GITRSUI_CONFIG_DIR";
+const CONFIG_DIRECTORY_VARIABLE: &str = "GITKRAB_CONFIG_DIR";
 const RECENT_REPOSITORIES_LIMIT: usize = 12;
 const SETTINGS_VERSION: u32 = 1;
 const PREVIOUS_AUTO_FETCH_MINUTES: u32 = 5;
@@ -503,6 +504,7 @@ impl Global for SettingsStore {}
 
 impl SettingsStore {
     pub fn init(cx: &mut App) {
+        carry_over_previous_settings();
         let path = settings_path();
         let (settings, problem) = Settings::load(&path);
         let writable = !matches!(problem, Some(LoadProblem::Unreadable(_)));
@@ -642,6 +644,48 @@ pub fn config_directory() -> PathBuf {
 
 fn settings_path() -> PathBuf {
     config_directory().join(SETTINGS_FILE)
+}
+
+fn carry_over_previous_settings() {
+    if std::env::var_os(CONFIG_DIRECTORY_VARIABLE).is_some() {
+        return;
+    }
+    if let Some(parent) = dirs::config_dir() {
+        carry_over(
+            &parent.join(PREVIOUS_SETTINGS_DIRECTORY),
+            &parent.join(SETTINGS_DIRECTORY),
+        )
+        .ok();
+    }
+}
+
+fn carry_over(previous: &Path, current: &Path) -> std::io::Result<bool> {
+    if current.exists() || !previous.is_dir() {
+        return Ok(false);
+    }
+    let mut staging_name = current.file_name().unwrap_or_default().to_os_string();
+    staging_name.push(format!(".partial-{}", std::process::id()));
+    let staging = current.with_file_name(staging_name);
+    let copied = copy_folder(previous, &staging).and_then(|_| std::fs::rename(&staging, current));
+    if copied.is_err() {
+        std::fs::remove_dir_all(&staging).ok();
+    }
+    copied.map(|_| true)
+}
+
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&source, &target)?;
+        } else if source.is_file() {
+            std::fs::copy(&source, &target)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -897,7 +941,7 @@ mod tests {
     #[test]
     fn upgrades_the_fetch_interval_once_when_loading_older_settings() {
         let directory =
-            std::env::temp_dir().join(format!("gitrsui-upgraded-settings-{}", std::process::id()));
+            std::env::temp_dir().join(format!("gitkrab-upgraded-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("settings.json");
@@ -992,7 +1036,7 @@ mod tests {
     #[test]
     fn saves_and_loads_settings() {
         let directory =
-            std::env::temp_dir().join(format!("gitrsui-settings-{}", std::process::id()));
+            std::env::temp_dir().join(format!("gitkrab-settings-{}", std::process::id()));
         let path = directory.join("settings.json");
         let mut settings = Settings::default();
         settings.add_profile(&draft("Work"));
@@ -1008,7 +1052,7 @@ mod tests {
     #[test]
     fn keeps_an_unreadable_file_aside_instead_of_replacing_it() {
         let directory =
-            std::env::temp_dir().join(format!("gitrsui-broken-settings-{}", std::process::id()));
+            std::env::temp_dir().join(format!("gitkrab-broken-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("settings.json");
@@ -1037,5 +1081,82 @@ mod tests {
             r#"{"profiles":[{"id":1,"name":"Wo"#
         );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    fn config_parent(name: &str) -> PathBuf {
+        let parent = std::env::temp_dir().join(format!("gitkrab-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).unwrap();
+        parent
+    }
+
+    #[test]
+    fn carries_the_previous_settings_profiles_and_avatars_over_to_the_new_folder() {
+        let parent = config_parent("carried-over-settings");
+        let previous = parent.join(PREVIOUS_SETTINGS_DIRECTORY);
+        let current = parent.join(SETTINGS_DIRECTORY);
+        let mut settings = Settings::default();
+        let work = settings.add_profile(&draft("Work"));
+        settings.set_profile_avatar(work, Some("avatar-1-100.png".to_string()));
+        settings.save(&previous.join(SETTINGS_FILE)).unwrap();
+        std::fs::write(previous.join("avatar-1-100.png"), b"profile picture").unwrap();
+        std::fs::create_dir_all(previous.join("avatar-cache")).unwrap();
+        std::fs::write(previous.join("avatar-cache").join("ada.png"), b"cached").unwrap();
+
+        assert!(carry_over(&previous, &current).unwrap());
+
+        assert_eq!(
+            Settings::load(&current.join(SETTINGS_FILE)),
+            (settings.clone(), None)
+        );
+        assert_eq!(
+            std::fs::read(current.join("avatar-1-100.png")).unwrap(),
+            b"profile picture"
+        );
+        assert_eq!(
+            std::fs::read(current.join("avatar-cache").join("ada.png")).unwrap(),
+            b"cached"
+        );
+        assert_eq!(
+            Settings::load(&previous.join(SETTINGS_FILE)),
+            (settings, None)
+        );
+        let mut names: Vec<_> = std::fs::read_dir(&parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, [SETTINGS_DIRECTORY, PREVIOUS_SETTINGS_DIRECTORY]);
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn never_replaces_settings_already_in_the_new_folder() {
+        let parent = config_parent("kept-settings");
+        let previous = parent.join(PREVIOUS_SETTINGS_DIRECTORY);
+        let current = parent.join(SETTINGS_DIRECTORY);
+        std::fs::create_dir_all(&previous).unwrap();
+        std::fs::write(previous.join(SETTINGS_FILE), "{\"profiles\":[]}").unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join(SETTINGS_FILE), "{}").unwrap();
+
+        assert!(!carry_over(&previous, &current).unwrap());
+
+        assert_eq!(
+            std::fs::read_to_string(current.join(SETTINGS_FILE)).unwrap(),
+            "{}"
+        );
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn starts_fresh_when_there_were_no_previous_settings() {
+        let parent = config_parent("fresh-settings");
+        let current = parent.join(SETTINGS_DIRECTORY);
+
+        assert!(!carry_over(&parent.join(PREVIOUS_SETTINGS_DIRECTORY), &current).unwrap());
+
+        assert!(!current.exists());
+        std::fs::remove_dir_all(&parent).unwrap();
     }
 }

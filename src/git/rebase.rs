@@ -1,9 +1,9 @@
 use super::error::GitResult;
 use super::repository::Repository;
 
-const TODO_VARIABLE: &str = "GITRSUI_REBASE_TODO";
-const SEQUENCE_EDITOR: &str = "printf '%s' \"$GITRSUI_REBASE_TODO\" >";
-const MESSAGES_DIRECTORY: &str = "gitrsui-rebase";
+const TODO_VARIABLE: &str = "GITKRAB_REBASE_TODO";
+const SEQUENCE_EDITOR: &str = "printf '%s' \"$GITKRAB_REBASE_TODO\" >";
+const MESSAGES_DIRECTORY: &str = "gitkrab-rebase";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RebaseAction {
@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(lines[0], "pick aaa");
         assert_eq!(lines[1], "pick bbb");
         assert!(lines[2].starts_with("exec git commit --amend"));
-        assert!(lines[2].contains("gitrsui-rebase/message-1"));
+        assert!(lines[2].contains("gitkrab-rebase/message-1"));
         assert_eq!(lines[3], "squash ccc");
         assert_eq!(lines[4], "drop ddd");
     }

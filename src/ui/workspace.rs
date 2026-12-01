@@ -435,8 +435,8 @@ mod tests {
     fn names_the_window_after_the_open_repository_and_the_application() {
         assert_eq!(
             window_title(Some(Path::new("/home/dev/repos/demo"))),
-            "demo - Gitrsui"
+            "demo - GitKrab"
         );
-        assert_eq!(window_title(None), "Gitrsui");
+        assert_eq!(window_title(None), "GitKrab");
     }
 }

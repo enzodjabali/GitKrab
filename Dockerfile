@@ -17,5 +17,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libvulkan1 mesa-vulkan-drivers \
     fonts-noto-core fonts-noto-mono fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /app/target/release/gitrsui /usr/local/bin/gitrsui
-CMD ["gitrsui"]
+COPY --from=build /app/target/release/gitkrab /usr/local/bin/gitkrab
+CMD ["gitkrab"]

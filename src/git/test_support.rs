@@ -99,7 +99,7 @@ impl Drop for TestRepository {
 fn unique_directory() -> PathBuf {
     let number = NEXT_REPOSITORY.fetch_add(1, Ordering::Relaxed);
     let directory =
-        std::env::temp_dir().join(format!("gitrsui-test-{}-{number}", std::process::id()));
+        std::env::temp_dir().join(format!("gitkrab-test-{}-{number}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     directory
 }

@@ -17,7 +17,7 @@ on:
 
 env:
   VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0' }}
-  IMAGE: ghcr.io/${{ github.repository }}
+  IMAGE: ghcr.io/${{ github.repository_owner }}/gitkrab
 
 jobs:
   docker:
@@ -101,7 +101,7 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build the Package
-        run: packaging/linux/build-deb.sh "$VERSION" ${{ matrix.architecture }} target/${{ matrix.target }}/release/gitrsui dist
+        run: packaging/linux/build-deb.sh "$VERSION" ${{ matrix.architecture }} target/${{ matrix.target }}/release/gitkrab dist
 
       - name: Keep the Package
         uses: actions/upload-artifact@v4

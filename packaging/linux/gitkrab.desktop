@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Gitrsui
+Name=GitKrab
 GenericName=Git Client
 Comment=Browse, commit, branch and sync Git repositories
-Exec=gitrsui
-Icon=gitrsui
+Exec=gitkrab
+Icon=gitkrab
 Terminal=false
 Categories=Development;RevisionControl;
 Keywords=git;version control;commit;branch;merge;rebase;
-StartupWMClass=gitrsui
+StartupWMClass=gitkrab

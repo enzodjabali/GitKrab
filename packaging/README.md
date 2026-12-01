@@ -2,13 +2,13 @@
 
 Pushing a version tag to GitHub runs `.github/workflows/build.yml`. It publishes the release of
 the tag with its notes, attaches these files to it and pushes the Docker image
-`ghcr.io/enzodjabali/gitrsui` with the version and `latest` tags:
+`ghcr.io/enzodjabali/gitkrab` with the version and `latest` tags:
 
 | File | System |
 | --- | --- |
-| `gitrsui_<version>_amd64.deb`, `gitrsui_<version>_arm64.deb` | Debian and Ubuntu |
-| `Gitrsui-<version>-x64-setup.exe` | Windows 10 and 11, x64 |
-| `Gitrsui-<version>.dmg` | macOS 11 and later, Apple silicon and Intel |
+| `gitkrab_<version>_amd64.deb`, `gitkrab_<version>_arm64.deb` | Debian and Ubuntu |
+| `GitKrab-<version>-x64-setup.exe` | Windows 10 and 11, x64 |
+| `GitKrab-<version>.dmg` | macOS 11 and later, Apple silicon and Intel |
 
 The Linux packages are built in a Debian 12 container, the installer on `windows-latest` and the
 disk image on `macos-latest`. A pull request that changes the packaging builds every file without
@@ -21,7 +21,7 @@ and `MACOS_RUNNER` hold the label of a runner on that system. A Windows runner n
 Rust for MSVC, the Windows SDK and Inno Setup 6.3 or later. A macOS runner needs Git, Node.js, Rust
 with rustup, Python 3 and the Xcode command line tools.
 
-Gitrsui needs Git on every system.
+GitKrab needs Git on every system.
 
 ## Debian and Ubuntu
 
@@ -29,8 +29,8 @@ With `dpkg-dev` installed:
 
 ```bash
 cargo build --release --locked
-packaging/linux/build-deb.sh 1.0.0 amd64 target/release/gitrsui dist
-sudo apt install ./dist/gitrsui_1.0.0_amd64.deb
+packaging/linux/build-deb.sh 1.0.0 amd64 target/release/gitkrab dist
+sudo apt install ./dist/gitkrab_1.0.0_amd64.deb
 ```
 
 ## Windows

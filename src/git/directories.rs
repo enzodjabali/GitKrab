@@ -161,7 +161,7 @@ mod tests {
             "Add a nested module",
         );
         test.write("notes/drafts/today.md", "untracked\n");
-        test.write("target/debug/gitrsui", "binary\n");
+        test.write("target/debug/gitkrab", "binary\n");
         test.write("node_modules/left-pad/index.js", "module\n");
 
         let directories = test.repository.watched_directories().unwrap();

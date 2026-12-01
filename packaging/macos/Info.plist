@@ -5,17 +5,17 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Gitrsui</string>
+	<string>GitKrab</string>
 	<key>CFBundleExecutable</key>
-	<string>gitrsui</string>
+	<string>gitkrab</string>
 	<key>CFBundleIconFile</key>
-	<string>Gitrsui</string>
+	<string>GitKrab</string>
 	<key>CFBundleIdentifier</key>
-	<string>fr.pointvision.gitrsui</string>
+	<string>com.edj-labs.gitkrab</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Gitrsui</string>
+	<string>GitKrab</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
