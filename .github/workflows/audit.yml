@@ -1,0 +1,23 @@
+name: Code Audit
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'audit-*'
+  schedule:
+    - cron: '0 6 * * 1'
+
+jobs:
+  audit:
+    name: Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit the Dependencies
+        run: cargo audit
