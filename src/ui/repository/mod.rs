@@ -47,8 +47,8 @@ pub use toolbar::TOOLBAR_HEIGHT;
 use toolbar::render_toolbar;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
-const SETTLE_DELAY: Duration = Duration::from_millis(300);
-const REFRESH_SPACING: Duration = Duration::from_secs(1);
+const SETTLE_DELAY: Duration = Duration::from_millis(120);
+const REFRESH_SPACING: Duration = Duration::from_millis(500);
 const LOADING_RECHECK: Duration = Duration::from_millis(100);
 const SECONDS_PER_MINUTE: u64 = 60;
 const SIDEBAR_WIDTH: f32 = 250.;
