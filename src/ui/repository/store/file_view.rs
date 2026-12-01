@@ -101,15 +101,10 @@ impl RepositoryStore {
         let Some(revision) = revisions.get(index) else {
             return;
         };
-        self.opened_diff = Some(OpenedDiff {
-            change: revision.change.clone(),
-            source: DiffSource::Commit(revision.commit.id.clone()),
-            parsed: None,
-            hunks: Vec::new(),
-            not_text: false,
-            deleting_side: None,
-            working_file: None,
-        });
+        self.opened_diff = Some(OpenedDiff::new(
+            revision.change.clone(),
+            DiffSource::Commit(revision.commit.id.clone()),
+        ));
         self.inspection.forget_blame();
         self.diff_revision += 1;
         self.load_patch(cx);
@@ -199,7 +194,7 @@ impl RepositoryStore {
         let Some(opened) = &self.opened_diff else {
             return;
         };
-        if self.inspection.blame.is_some() {
+        if self.inspection.blame.is_some() || opened.is_binary() {
             return;
         }
         let is_deleted = opened.change.kind == ChangeKind::Deleted;
@@ -236,19 +231,14 @@ mod tests {
     use crate::git::FileChange;
 
     fn opened(path: &str, commit: &str) -> OpenedDiff {
-        OpenedDiff {
-            change: FileChange {
+        OpenedDiff::new(
+            FileChange {
                 path: path.to_string(),
                 old_path: None,
                 kind: ChangeKind::Modified,
             },
-            source: DiffSource::Commit(commit.to_string()),
-            parsed: None,
-            hunks: Vec::new(),
-            not_text: false,
-            deleting_side: None,
-            working_file: None,
-        }
+            DiffSource::Commit(commit.to_string()),
+        )
     }
 
     #[test]

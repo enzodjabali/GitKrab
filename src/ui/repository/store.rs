@@ -4,6 +4,7 @@ mod commit_files;
 mod diff;
 mod file_view;
 mod operations;
+mod preview;
 mod remotes;
 mod search;
 
@@ -18,6 +19,7 @@ use crate::undo::UndoableAction;
 
 pub use diff::{DiffSource, OpenedDiff};
 pub use file_view::{FileView, Loadable};
+pub use preview::{FilePreview, PreviewContent, PreviewImage, PreviewSide, forget_opened_files};
 pub use search::CommitSearch;
 
 use commit_files::CommitFiles;

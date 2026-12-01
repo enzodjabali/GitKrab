@@ -1,0 +1,676 @@
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::{AppContext, Context, DevicePixels, RenderImage, SvgRenderer, SvgSize, size};
+use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits};
+
+use crate::brand::APP_ID;
+use crate::file_kind::FileKind;
+use crate::git::{ChangeKind, Commit, FileChange, FileVersion, Repository, Stash, VersionBytes};
+
+use super::{DiffSource, RepositoryStore, StoreEvent};
+
+const IMAGE_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+const STASH_UNTRACKED_PARENT: usize = 2;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreviewLimits {
+    bytes: u64,
+    pixels: u64,
+    texture_side: u32,
+}
+
+impl PreviewLimits {
+    pub(super) const DEFAULT: Self = Self {
+        bytes: 64 * 1024 * 1024,
+        pixels: 50_000_000,
+        texture_side: 3072,
+    };
+}
+
+pub struct FilePreview {
+    pub before: Option<PreviewSide>,
+    pub after: Option<PreviewSide>,
+}
+
+pub struct PreviewSide {
+    pub version: FileVersion,
+    pub size: u64,
+    pub description: String,
+    pub content: PreviewContent,
+}
+
+pub enum PreviewContent {
+    Image(PreviewImage),
+    Binary,
+    TooLarge,
+    Unreadable(String),
+}
+
+pub struct PreviewImage {
+    pub image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewVersions {
+    pub before: Option<FileVersion>,
+    pub after: Option<FileVersion>,
+}
+
+impl FilePreview {
+    pub fn sides(&self) -> impl Iterator<Item = &PreviewSide> {
+        self.before.iter().chain(&self.after)
+    }
+
+    pub fn images(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
+        self.sides().filter_map(|side| match &side.content {
+            PreviewContent::Image(image) => Some(&image.image),
+            _ => None,
+        })
+    }
+
+    pub fn shows_images(&self) -> bool {
+        self.images().next().is_some()
+    }
+
+    pub(super) fn versions(&self) -> PreviewVersions {
+        PreviewVersions {
+            before: self.before.as_ref().map(|side| side.version.clone()),
+            after: self.after.as_ref().map(|side| side.version.clone()),
+        }
+    }
+
+    pub(super) fn load(
+        repository: &Repository,
+        versions: PreviewVersions,
+        svg_renderer: &SvgRenderer,
+        limits: PreviewLimits,
+    ) -> Self {
+        let load = |version| PreviewSide::load(repository, version, svg_renderer, limits);
+        Self {
+            before: versions.before.map(load),
+            after: versions.after.map(load),
+        }
+    }
+}
+
+impl PreviewSide {
+    fn load(
+        repository: &Repository,
+        version: FileVersion,
+        svg_renderer: &SvgRenderer,
+        limits: PreviewLimits,
+    ) -> Self {
+        let path = version.path.clone();
+        let (size, description, content) = match repository.read_version(&version, limits.bytes) {
+            Ok(VersionBytes {
+                size,
+                bytes: Some(bytes),
+            }) => {
+                let kind = FileKind::of(&path, &bytes);
+                let content = match kind {
+                    FileKind::Image(format) => decode_image(&bytes, format, limits),
+                    FileKind::Svg => decode_drawing(&bytes, svg_renderer, limits),
+                    FileKind::Pdf | FileKind::Other => PreviewContent::Binary,
+                };
+                (size, kind.description(&path, &bytes), content)
+            }
+            Ok(VersionBytes { size, bytes: None }) => {
+                let content = match FileKind::from_path(&path) {
+                    FileKind::Image(_) | FileKind::Svg => PreviewContent::TooLarge,
+                    FileKind::Pdf | FileKind::Other => PreviewContent::Binary,
+                };
+                (size, FileKind::Other.description(&path, &[]), content)
+            }
+            Err(error) => (
+                0,
+                FileKind::Other.description(&path, &[]),
+                PreviewContent::Unreadable(format!("This version could not be read: {error}")),
+            ),
+        };
+        Self {
+            version,
+            size,
+            description,
+            content,
+        }
+    }
+}
+
+impl PreviewVersions {
+    pub(super) fn of(
+        change: &FileChange,
+        source: &DiffSource,
+        commit: Option<&Commit>,
+        stash: Option<&Stash>,
+        head: Option<&str>,
+    ) -> Option<Self> {
+        match (source, commit, stash) {
+            (DiffSource::Commit(_), Some(_), Some(stash)) => {
+                Some(match stash.parents.get(STASH_UNTRACKED_PARENT) {
+                    Some(untracked) if change.kind == ChangeKind::Untracked => {
+                        Self::of_commit(change, None, untracked)
+                    }
+                    _ => Self::of_commit(change, first_parent(&stash.parents), &stash.id),
+                })
+            }
+            (DiffSource::Commit(_), Some(commit), None) => Some(Self::of_commit(
+                change,
+                first_parent(&commit.parents),
+                &commit.id,
+            )),
+            (DiffSource::Staged, _, _) => Some(Self::of_staged(change, head)),
+            (DiffSource::Unstaged, _, _) => Some(Self::of_unstaged(change)),
+            _ => None,
+        }
+    }
+
+    fn of_commit(change: &FileChange, base: Option<&str>, target: &str) -> Self {
+        Self {
+            before: base
+                .filter(|_| has_before(change))
+                .map(|base| FileVersion::in_commit(base, before_path(change))),
+            after: has_after(change).then(|| FileVersion::in_commit(target, &change.path)),
+        }
+    }
+
+    fn of_staged(change: &FileChange, head: Option<&str>) -> Self {
+        Self {
+            before: head
+                .filter(|_| has_before(change))
+                .map(|head| FileVersion::in_commit(head, before_path(change))),
+            after: has_after(change).then(|| FileVersion::in_index(&change.path)),
+        }
+    }
+
+    fn of_unstaged(change: &FileChange) -> Self {
+        Self {
+            before: has_before(change).then(|| FileVersion::in_index(before_path(change))),
+            after: has_after(change).then(|| FileVersion::in_working_tree(&change.path)),
+        }
+    }
+}
+
+fn first_parent(parents: &[String]) -> Option<&str> {
+    parents.first().map(String::as_str)
+}
+
+fn has_before(change: &FileChange) -> bool {
+    !matches!(change.kind, ChangeKind::Added | ChangeKind::Untracked)
+}
+
+fn has_after(change: &FileChange) -> bool {
+    change.kind != ChangeKind::Deleted
+}
+
+fn before_path(change: &FileChange) -> &str {
+    change.old_path.as_deref().unwrap_or(&change.path)
+}
+
+fn decode_image(bytes: &[u8], format: ImageFormat, limits: PreviewLimits) -> PreviewContent {
+    match read_image(bytes, format, limits) {
+        Ok(Some(image)) => PreviewContent::Image(image),
+        Ok(None) => PreviewContent::TooLarge,
+        Err(error) => unreadable_image(error),
+    }
+}
+
+fn unreadable_image(error: impl std::fmt::Display) -> PreviewContent {
+    PreviewContent::Unreadable(format!("This image could not be read: {error}"))
+}
+
+fn read_image(
+    bytes: &[u8],
+    format: ImageFormat,
+    limits: PreviewLimits,
+) -> image::ImageResult<Option<PreviewImage>> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut decoding = Limits::default();
+    decoding.max_alloc = Some(IMAGE_MEMORY_LIMIT);
+    reader.limits(decoding);
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > limits.pixels {
+        return Ok(None);
+    }
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
+    if width.max(height) > limits.texture_side {
+        image = image.thumbnail(limits.texture_side, limits.texture_side);
+    }
+    let mut pixels = image.into_rgba8();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Some(PreviewImage {
+        image: Arc::new(RenderImage::new(vec![Frame::new(pixels)])),
+        width,
+        height,
+    }))
+}
+
+fn decode_drawing(
+    bytes: &[u8],
+    svg_renderer: &SvgRenderer,
+    limits: PreviewLimits,
+) -> PreviewContent {
+    let natural = match usvg::Tree::from_data(bytes, &usvg::Options::default()) {
+        Ok(tree) => tree.size(),
+        Err(error) => return unreadable_image(error),
+    };
+    let (width, height) = (natural.width(), natural.height());
+    let scale = (limits.texture_side as f32 / width.max(height)).min(2.);
+    let target = size(
+        DevicePixels((width * scale).round().max(1.) as i32),
+        DevicePixels((height * scale).round().max(1.) as i32),
+    );
+    let parsed = match svg_renderer.parse_svg(bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => return unreadable_image(error),
+    };
+    match svg_renderer.render_parsed(&parsed, SvgSize::ExactSize(target)) {
+        Ok(image) => PreviewContent::Image(PreviewImage {
+            image,
+            width: width.round().max(1.) as u32,
+            height: height.round().max(1.) as u32,
+        }),
+        Err(error) => unreadable_image(error),
+    }
+}
+
+pub fn opened_files_folder() -> PathBuf {
+    std::env::temp_dir().join(format!("{APP_ID}-{}", std::process::id()))
+}
+
+pub fn forget_opened_files() {
+    let _ = std::fs::remove_dir_all(opened_files_folder());
+}
+
+impl RepositoryStore {
+    pub fn open_file_version(&mut self, version: FileVersion, cx: &mut Context<Self>) {
+        let repository = self.repository.clone();
+        cx.spawn(async move |store, cx| {
+            let exported = cx
+                .background_spawn(async move {
+                    repository.export_version(&version, &opened_files_folder())
+                })
+                .await;
+            store
+                .update(cx, |_, cx| match exported {
+                    Ok(path) => cx.open_with_system(&path),
+                    Err(error) => cx.emit(StoreEvent::Failed(
+                        format!("The file could not be opened: {error}").into(),
+                    )),
+                })
+                .ok();
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::test_support::TestRepository;
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 128];
+
+    fn change(path: &str, old_path: Option<&str>, kind: ChangeKind) -> FileChange {
+        FileChange {
+            path: path.to_string(),
+            old_path: old_path.map(str::to_string),
+            kind,
+        }
+    }
+
+    fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    fn commit_bytes(test: &TestRepository, path: &str, content: &[u8], message: &str) -> Commit {
+        test.write_bytes(path, content);
+        test.git(&["add", "--all"]);
+        test.git(&["commit", "--quiet", "--message", message]);
+        head_commit(test, "HEAD")
+    }
+
+    fn head_commit(test: &TestRepository, revision: &str) -> Commit {
+        test.repository
+            .log(&[revision.to_string()], 1)
+            .unwrap()
+            .remove(0)
+    }
+
+    fn load_with(
+        test: &TestRepository,
+        versions: Option<PreviewVersions>,
+        limits: PreviewLimits,
+    ) -> FilePreview {
+        let svg_renderer = SvgRenderer::new(Arc::new(()));
+        FilePreview::load(
+            &test.repository,
+            versions.expect("the source has versions to compare"),
+            &svg_renderer,
+            limits,
+        )
+    }
+
+    fn load(test: &TestRepository, versions: Option<PreviewVersions>) -> FilePreview {
+        load_with(test, versions, PreviewLimits::DEFAULT)
+    }
+
+    fn image_size(side: Option<&PreviewSide>) -> Option<(u32, u32)> {
+        match &side?.content {
+            PreviewContent::Image(image) => Some((image.width, image.height)),
+            _ => None,
+        }
+    }
+
+    fn in_commit(change: &FileChange, commit: &Commit) -> Option<PreviewVersions> {
+        PreviewVersions::of(
+            change,
+            &DiffSource::Commit(commit.id.clone()),
+            Some(commit),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn loads_both_versions_of_an_image_changed_in_a_commit() {
+        let test = TestRepository::new();
+        commit_bytes(&test, "assets/logo.png", &png(4, 3, RED), "Add the logo");
+        let commit = commit_bytes(&test, "assets/logo.png", &png(8, 6, BLUE), "Grow the logo");
+        let modified = change("assets/logo.png", None, ChangeKind::Modified);
+
+        let preview = load(&test, in_commit(&modified, &commit));
+
+        assert_eq!(image_size(preview.before.as_ref()), Some((4, 3)));
+        assert_eq!(image_size(preview.after.as_ref()), Some((8, 6)));
+        let after = preview.after.as_ref().unwrap();
+        assert_eq!(after.description, "PNG image");
+        assert_eq!(after.size, png(8, 6, BLUE).len() as u64);
+        assert_eq!(preview.images().count(), 2);
+    }
+
+    #[test]
+    fn loads_the_index_and_the_working_tree_for_staged_and_unstaged_images() {
+        let test = TestRepository::new();
+        let head = commit_bytes(&test, "logo.png", &png(2, 2, RED), "Add the logo");
+        test.write_bytes("logo.png", &png(3, 3, RED));
+        test.git(&["add", "logo.png"]);
+        test.write_bytes("logo.png", &png(5, 5, RED));
+        let modified = change("logo.png", None, ChangeKind::Modified);
+
+        let staged = load(
+            &test,
+            PreviewVersions::of(&modified, &DiffSource::Staged, None, None, Some(&head.id)),
+        );
+        let unstaged = load(
+            &test,
+            PreviewVersions::of(&modified, &DiffSource::Unstaged, None, None, None),
+        );
+
+        assert_eq!(image_size(staged.before.as_ref()), Some((2, 2)));
+        assert_eq!(image_size(staged.after.as_ref()), Some((3, 3)));
+        assert_eq!(image_size(unstaged.before.as_ref()), Some((3, 3)));
+        assert_eq!(image_size(unstaged.after.as_ref()), Some((5, 5)));
+    }
+
+    #[test]
+    fn shows_only_the_old_version_of_a_deleted_image() {
+        let test = TestRepository::new();
+        commit_bytes(&test, "old.png", &png(2, 2, RED), "Add the image");
+        commit_bytes(&test, "kept.png", &png(6, 6, RED), "Add another image");
+        test.git(&["rm", "--quiet", "old.png"]);
+        test.git(&["commit", "--quiet", "--message", "Remove the image"]);
+        let removal = head_commit(&test, "HEAD");
+        std::fs::remove_file(test.repository.root().join("kept.png")).unwrap();
+
+        let committed = load(
+            &test,
+            in_commit(&change("old.png", None, ChangeKind::Deleted), &removal),
+        );
+        let unstaged = load(
+            &test,
+            PreviewVersions::of(
+                &change("kept.png", None, ChangeKind::Deleted),
+                &DiffSource::Unstaged,
+                None,
+                None,
+                None,
+            ),
+        );
+
+        assert_eq!(image_size(committed.before.as_ref()), Some((2, 2)));
+        assert!(committed.after.is_none());
+        assert_eq!(image_size(unstaged.before.as_ref()), Some((6, 6)));
+        assert!(unstaged.after.is_none());
+    }
+
+    #[test]
+    fn reads_the_untracked_images_of_a_stash() {
+        let test = TestRepository::new();
+        commit_bytes(&test, "logo.png", &png(2, 2, RED), "Add the logo");
+        test.write_bytes("logo.png", &png(4, 4, RED));
+        test.write_bytes("new.png", &png(7, 7, BLUE));
+        test.repository.stash_push("Images").unwrap();
+        let stash = test.repository.stashes().unwrap().remove(0);
+        let commit = head_commit(&test, &stash.id);
+        let source = DiffSource::Commit(stash.id.clone());
+        let versions = |change: &FileChange| {
+            PreviewVersions::of(change, &source, Some(&commit), Some(&stash), None)
+        };
+
+        let modified = load(
+            &test,
+            versions(&change("logo.png", None, ChangeKind::Modified)),
+        );
+        let untracked = load(
+            &test,
+            versions(&change("new.png", None, ChangeKind::Untracked)),
+        );
+
+        assert_eq!(image_size(modified.before.as_ref()), Some((2, 2)));
+        assert_eq!(image_size(modified.after.as_ref()), Some((4, 4)));
+        assert!(untracked.before.is_none());
+        assert_eq!(image_size(untracked.after.as_ref()), Some((7, 7)));
+    }
+
+    #[test]
+    fn has_nothing_to_compare_for_a_conflict() {
+        let conflicted = change("logo.png", None, ChangeKind::Conflicted);
+
+        assert_eq!(
+            PreviewVersions::of(&conflicted, &DiffSource::Conflict, None, None, Some("head")),
+            None
+        );
+    }
+
+    #[test]
+    fn describes_other_binary_files_without_decoding_them() {
+        let test = TestRepository::new();
+        let commit = commit_bytes(&test, "dist/package.zip", b"PK\x03\x04\x00\x00", "Add");
+
+        let preview = load(
+            &test,
+            in_commit(
+                &change("dist/package.zip", None, ChangeKind::Added),
+                &commit,
+            ),
+        );
+
+        let after = preview.after.as_ref().unwrap();
+        assert!(matches!(after.content, PreviewContent::Binary));
+        assert_eq!(after.description, "ZIP archive");
+        assert_eq!(after.size, 6);
+        assert!(!preview.shows_images());
+    }
+
+    #[test]
+    fn renders_a_drawing_at_its_own_size() {
+        let test = TestRepository::new();
+        let drawing = br##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"><rect width="30" height="20" fill="#08f"/></svg>"##;
+        let commit = commit_bytes(&test, "badge.svg", drawing, "Add the badge");
+
+        let preview = load(
+            &test,
+            in_commit(&change("badge.svg", None, ChangeKind::Added), &commit),
+        );
+
+        assert_eq!(image_size(preview.after.as_ref()), Some((30, 20)));
+        assert_eq!(preview.after.as_ref().unwrap().description, "SVG image");
+    }
+
+    #[test]
+    fn reports_an_image_that_cannot_be_decoded() {
+        let test = TestRepository::new();
+        let mut broken = png(4, 4, RED);
+        broken.truncate(30);
+        let commit = commit_bytes(&test, "broken.png", &broken, "Add a broken image");
+
+        let preview = load(
+            &test,
+            in_commit(&change("broken.png", None, ChangeKind::Added), &commit),
+        );
+
+        assert!(matches!(
+            preview.after.unwrap().content,
+            PreviewContent::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn stops_at_the_size_and_pixel_limits() {
+        let test = TestRepository::new();
+        test.write_bytes("large.png", &png(64, 64, RED));
+        test.write_bytes("large.zip", &[b'P'; 4096]);
+        let commit = commit_bytes(&test, "small.png", &png(8, 8, RED), "Add files");
+        let side = |path: &str, limits: PreviewLimits| {
+            load_with(
+                &test,
+                in_commit(&change(path, None, ChangeKind::Added), &commit),
+                limits,
+            )
+            .after
+            .unwrap()
+        };
+        let few_bytes = PreviewLimits {
+            bytes: 200,
+            ..PreviewLimits::DEFAULT
+        };
+        let few_pixels = PreviewLimits {
+            pixels: 1000,
+            ..PreviewLimits::DEFAULT
+        };
+        let small_texture = PreviewLimits {
+            texture_side: 16,
+            ..PreviewLimits::DEFAULT
+        };
+
+        let over_bytes = side("large.png", few_bytes);
+        assert!(matches!(over_bytes.content, PreviewContent::TooLarge));
+        assert_eq!(over_bytes.size, png(64, 64, RED).len() as u64);
+        assert_eq!(over_bytes.description, "PNG image");
+        assert!(matches!(
+            side("large.zip", few_bytes).content,
+            PreviewContent::Binary
+        ));
+        assert!(matches!(
+            side("large.png", few_pixels).content,
+            PreviewContent::TooLarge
+        ));
+        assert_eq!(
+            image_size(Some(&side("small.png", few_pixels))),
+            Some((8, 8))
+        );
+        let PreviewContent::Image(scaled) = side("large.png", small_texture).content else {
+            panic!("the image is shown");
+        };
+        assert_eq!((scaled.width, scaled.height), (64, 64));
+        assert_eq!(
+            scaled.image.size(0),
+            size(DevicePixels(16), DevicePixels(16))
+        );
+    }
+
+    #[test]
+    fn compares_a_commit_with_its_parent() {
+        let modified = change("logo.png", None, ChangeKind::Modified);
+        let renamed = change("new.png", Some("old.png"), ChangeKind::Renamed);
+        let added = change("logo.png", None, ChangeKind::Added);
+        let deleted = change("logo.png", None, ChangeKind::Deleted);
+
+        assert_eq!(
+            PreviewVersions::of_commit(&modified, Some("parent"), "commit"),
+            PreviewVersions {
+                before: Some(FileVersion::in_commit("parent", "logo.png")),
+                after: Some(FileVersion::in_commit("commit", "logo.png")),
+            }
+        );
+        assert_eq!(
+            PreviewVersions::of_commit(&renamed, Some("parent"), "commit").before,
+            Some(FileVersion::in_commit("parent", "old.png"))
+        );
+        assert_eq!(
+            PreviewVersions::of_commit(&added, Some("parent"), "commit"),
+            PreviewVersions {
+                before: None,
+                after: Some(FileVersion::in_commit("commit", "logo.png")),
+            }
+        );
+        assert_eq!(
+            PreviewVersions::of_commit(&deleted, Some("parent"), "commit"),
+            PreviewVersions {
+                before: Some(FileVersion::in_commit("parent", "logo.png")),
+                after: None,
+            }
+        );
+        assert_eq!(
+            PreviewVersions::of_commit(&modified, None, "root").before,
+            None
+        );
+    }
+
+    #[test]
+    fn compares_staged_changes_with_head_and_unstaged_ones_with_the_index() {
+        let modified = change("logo.png", None, ChangeKind::Modified);
+        let untracked = change("new.png", None, ChangeKind::Untracked);
+        let deleted = change("logo.png", None, ChangeKind::Deleted);
+
+        assert_eq!(
+            PreviewVersions::of_staged(&modified, Some("head")),
+            PreviewVersions {
+                before: Some(FileVersion::in_commit("head", "logo.png")),
+                after: Some(FileVersion::in_index("logo.png")),
+            }
+        );
+        assert_eq!(PreviewVersions::of_staged(&modified, None).before, None);
+        assert_eq!(
+            PreviewVersions::of_unstaged(&modified),
+            PreviewVersions {
+                before: Some(FileVersion::in_index("logo.png")),
+                after: Some(FileVersion::in_working_tree("logo.png")),
+            }
+        );
+        assert_eq!(
+            PreviewVersions::of_unstaged(&untracked),
+            PreviewVersions {
+                before: None,
+                after: Some(FileVersion::in_working_tree("new.png")),
+            }
+        );
+        assert_eq!(PreviewVersions::of_unstaged(&deleted).after, None);
+    }
+}

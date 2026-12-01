@@ -181,7 +181,15 @@ impl Render for BlameView {
                 .gap_2()
                 .text_color(palette.text_muted)
         };
-        match self.store.read(cx).blame() {
+        let store = self.store.read(cx);
+        if store.opened_diff().is_some_and(|opened| opened.is_binary()) {
+            return centered()
+                .child(
+                    "Blame follows the lines of a text file, so it is not shown for binary files",
+                )
+                .into_any_element();
+        }
+        match store.blame() {
             None | Some(Loadable::Loading) => centered()
                 .child(Spinner::new().small())
                 .child("Loading the blame")

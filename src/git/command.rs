@@ -1,7 +1,8 @@
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use super::askpass;
 use super::error::{GitError, GitResult};
@@ -138,17 +139,16 @@ impl GitCommand {
             let _ = writer.join();
         }
 
-        let code = output.status.code().unwrap_or(-1);
-        if self.accepted_exit_codes.contains(&code) {
-            return Ok(output.stdout);
-        }
+        finish(&self.accepted_exit_codes, description, output)
+    }
 
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Err(GitError::CommandFailed {
-            command: description,
-            message: if stderr.is_empty() { stdout } else { stderr },
-        })
+    pub fn write_output(self, file: File) -> GitResult<()> {
+        let description = self.describe();
+        let mut command = self.build();
+        command.stdout(Stdio::from(file));
+        let child = command.spawn().map_err(|error| self.spawn_error(error))?;
+        let output = child.wait_with_output()?;
+        finish(&self.accepted_exit_codes, description, output).map(|_| ())
     }
 
     fn spawn_error(&self, error: std::io::Error) -> GitError {
@@ -205,6 +205,20 @@ impl Default for GitCommand {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn finish(accepted_exit_codes: &[i32], description: String, output: Output) -> GitResult<Vec<u8>> {
+    let code = output.status.code().unwrap_or(-1);
+    if accepted_exit_codes.contains(&code) {
+        return Ok(output.stdout);
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Err(GitError::CommandFailed {
+        command: description,
+        message: if stderr.is_empty() { stdout } else { stderr },
+    })
 }
 
 #[cfg(windows)]

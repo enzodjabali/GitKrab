@@ -3,8 +3,10 @@ use std::sync::Arc;
 use gpui_kit::component::diff::{DiffFile, DiffParseError};
 use gpui_kit::{AppContext, Context};
 
+use crate::file_kind::FileKind;
 use crate::git::{ConflictSide, FileChange, GitResult, Hunk, WorkingFileStamp};
 
+use super::preview::{FilePreview, PreviewLimits, PreviewVersions};
 use super::{RepositoryStore, StoreEvent};
 
 const DIFF_CONTEXT_LINES: usize = 50_000;
@@ -24,7 +26,31 @@ pub struct OpenedDiff {
     pub hunks: Vec<Hunk>,
     pub not_text: bool,
     pub deleting_side: Option<ConflictSide>,
+    pub preview: Option<Arc<FilePreview>>,
     pub(super) working_file: Option<WorkingFileStamp>,
+}
+
+impl OpenedDiff {
+    pub(super) fn new(change: FileChange, source: DiffSource) -> Self {
+        Self {
+            change,
+            source,
+            parsed: None,
+            hunks: Vec::new(),
+            not_text: false,
+            deleting_side: None,
+            preview: None,
+            working_file: None,
+        }
+    }
+
+    pub fn is_binary(&self) -> bool {
+        self.not_text
+            || self
+                .parsed
+                .as_ref()
+                .is_some_and(|parsed| parsed.is_binary())
+    }
 }
 
 #[derive(Clone)]
@@ -50,6 +76,21 @@ impl ParsedPatch {
     fn reads(&self, text: &str, conflicted_path: Option<&str>) -> bool {
         self.conflicted_path.as_deref() == conflicted_path && *self.text == *text
     }
+
+    fn is_binary(&self) -> bool {
+        self.files
+            .as_ref()
+            .is_ok_and(|files| files.iter().any(DiffFile::is_binary))
+    }
+
+    fn wants_preview(&self, path: &str) -> bool {
+        self.is_binary() || matches!(FileKind::from_path(path), FileKind::Svg | FileKind::Pdf)
+    }
+}
+
+enum PreviewUpdate {
+    Keep,
+    Replace(Option<Arc<FilePreview>>),
 }
 
 fn parse_if_changed(
@@ -83,15 +124,7 @@ impl RepositoryStore {
     }
 
     pub fn open_diff(&mut self, change: FileChange, source: DiffSource, cx: &mut Context<Self>) {
-        self.opened_diff = Some(OpenedDiff {
-            change,
-            source,
-            parsed: None,
-            hunks: Vec::new(),
-            not_text: false,
-            deleting_side: None,
-            working_file: None,
-        });
+        self.opened_diff = Some(OpenedDiff::new(change, source));
         self.reset_file_view();
         self.diff_revision += 1;
         self.load_patch(cx);
@@ -170,10 +203,19 @@ impl RepositoryStore {
             DiffSource::Commit(id) => self.find_stash(id).cloned(),
             _ => None,
         };
+        let versions = PreviewVersions::of(
+            &change,
+            &source,
+            commit.as_ref(),
+            stash.as_ref(),
+            self.snapshot.head_id.as_deref(),
+        );
+        let shown_versions = opened.preview.as_ref().map(|preview| preview.versions());
+        let svg_renderer = cx.svg_renderer();
         let previous = opened.parsed.clone();
         let conflicted_path = (source == DiffSource::Conflict).then(|| change.path.clone());
         cx.spawn(async move |store, cx| {
-            let loaded: GitResult<(LoadedPatch, Option<ParsedPatch>)> = cx
+            let loaded: GitResult<(LoadedPatch, Option<ParsedPatch>, PreviewUpdate)> = cx
                 .background_spawn(async move {
                     let mut loaded = match (&source, &commit) {
                         (DiffSource::Commit(_), Some(commit)) => match &stash {
@@ -217,7 +259,26 @@ impl RepositoryStore {
                     }?;
                     let text = std::mem::take(&mut loaded.patch);
                     let parsed = parse_if_changed(previous.as_ref(), text, conflicted_path);
-                    Ok((loaded, parsed))
+                    let wanted = parsed
+                        .as_ref()
+                        .or(previous.as_ref())
+                        .is_some_and(|patch| patch.wants_preview(&change.path));
+                    let preview = match versions.filter(|_| wanted) {
+                        Some(versions)
+                            if parsed.is_some() || shown_versions.as_ref() != Some(&versions) =>
+                        {
+                            PreviewUpdate::Replace(Some(Arc::new(FilePreview::load(
+                                &repository,
+                                versions,
+                                &svg_renderer,
+                                PreviewLimits::DEFAULT,
+                            ))))
+                        }
+                        Some(_) => PreviewUpdate::Keep,
+                        None if shown_versions.is_some() => PreviewUpdate::Replace(None),
+                        None => PreviewUpdate::Keep,
+                    };
+                    Ok((loaded, parsed, preview))
                 })
                 .await;
             store
@@ -227,8 +288,10 @@ impl RepositoryStore {
                     }
                     let mut blame_outdated = false;
                     match (loaded, &mut store.opened_diff) {
-                        (Ok((loaded, parsed)), Some(opened)) => {
+                        (Ok((loaded, parsed, preview)), Some(opened)) => {
+                            let preview_replaced = matches!(preview, PreviewUpdate::Replace(_));
                             let changed = parsed.is_some()
+                                || preview_replaced
                                 || opened.hunks != loaded.hunks
                                 || opened.not_text != loaded.not_text
                                 || opened.deleting_side != loaded.deleting_side;
@@ -238,6 +301,9 @@ impl RepositoryStore {
                             if changed {
                                 if let Some(parsed) = parsed {
                                     opened.parsed = Some(parsed);
+                                }
+                                if let PreviewUpdate::Replace(preview) = preview {
+                                    opened.preview = preview;
                                 }
                                 opened.hunks = loaded.hunks;
                                 opened.not_text = loaded.not_text;

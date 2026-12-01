@@ -1,5 +1,6 @@
 pub mod askpass;
 mod blame;
+mod blob;
 mod branch;
 mod changes;
 mod command;
@@ -25,6 +26,7 @@ mod tag;
 pub mod test_support;
 
 pub use blame::{Blame, BlameCommit, WorkingFileStamp};
+pub use blob::{FileVersion, VersionBytes};
 pub use branch::ResetMode;
 pub use changes::DiscardSnapshot;
 pub use conflict::{ConflictSide, PendingOperation};

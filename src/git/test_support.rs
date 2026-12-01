@@ -64,6 +64,10 @@ impl TestRepository {
     }
 
     pub fn write(&self, path: &str, content: &str) {
+        self.write_bytes(path, content.as_bytes());
+    }
+
+    pub fn write_bytes(&self, path: &str, content: &[u8]) {
         let target = self.root.join(path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).unwrap();
