@@ -45,12 +45,12 @@ const LABEL_MAX_WIDTH: f32 = 150.;
 const TIME_WIDTH: f32 = 110.;
 const SUMMARY_MIN_WIDTH: f32 = 120.;
 const MESSAGE_SPACING: f32 = 26.5;
-const LOAD_MORE_MARGIN: usize = 50;
+const LOAD_MORE_MARGIN: usize = 400;
 const PAGE_ROWS: isize = 20;
 const WORKING_TREE_TITLE: &str = "// WIP";
 const SEARCH_WIDTH: f32 = 260.;
 const SEARCH_MIN_WIDTH: f32 = 100.;
-const SEARCH_DELAY: Duration = Duration::from_millis(150);
+const SEARCH_DELAY: Duration = Duration::from_millis(60);
 const UNMATCHED_OPACITY: f32 = 0.35;
 const LABEL_LIST_MAX_WIDTH: f32 = 400.;
 const LABEL_LIST_PADDING: f32 = 4.;
@@ -66,6 +66,7 @@ pub struct GraphView {
     search_input: Entity<InputState>,
     search_is_open: bool,
     pending_search: Option<Task<()>>,
+    search_waiting: bool,
     label_list: LabelList,
     label_list_timer: Option<Task<()>>,
     label_menu: Option<LabelMenu>,
@@ -106,6 +107,7 @@ impl GraphView {
             search_input,
             search_is_open: false,
             pending_search: None,
+            search_waiting: false,
             label_list: LabelList::default(),
             label_list_timer: None,
             label_menu: None,
@@ -125,6 +127,7 @@ impl GraphView {
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_is_open = false;
         self.pending_search = None;
+        self.search_waiting = false;
         self.search_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.store.update(cx, |store, cx| store.clear_search(cx));
@@ -151,9 +154,12 @@ impl GraphView {
     }
 
     fn search_after_delay(&mut self, cx: &mut Context<Self>) {
+        self.search_waiting = true;
+        cx.notify();
         self.pending_search = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(SEARCH_DELAY).await;
             view.update(cx, |view, cx| {
+                view.search_waiting = false;
                 let query = view.search_input.read(cx).value();
                 view.store
                     .update(cx, |store, cx| store.search_commits(&query, cx));
@@ -177,7 +183,7 @@ impl GraphView {
     fn render_search(&self, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
         let search = self.store.read(cx).search();
         let position = match (search.current(), search.count()) {
-            _ if search.is_running() => "...".to_string(),
+            _ if self.search_waiting || search.is_running() => "...".to_string(),
             _ if !search.is_active() => String::new(),
             (_, 0) => "No results".to_string(),
             (Some(current), count) => format!("{} of {count}", current + 1),
