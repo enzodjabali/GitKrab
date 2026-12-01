@@ -1,8 +1,8 @@
 # Packages
 
-Pushing a version tag builds the Debian and Ubuntu packages and attaches them to the release of the
-tag. The Windows installer and the macOS disk image are built only once the repository variables
-`WINDOWS_RUNNER` and `MACOS_RUNNER` hold the label of a Windows and of a macOS runner:
+Pushing a version tag to GitHub runs `.github/workflows/build.yml`. It publishes the release of
+the tag with its notes, attaches these files to it and pushes the Docker image
+`ghcr.io/enzodjabali/gitrsui` with the version and `latest` tags:
 
 | File | System |
 | --- | --- |
@@ -10,9 +10,16 @@ tag. The Windows installer and the macOS disk image are built only once the repo
 | `Gitrsui-<version>-x64-setup.exe` | Windows 10 and 11, x64 |
 | `Gitrsui-<version>.dmg` | macOS 11 and later, Apple silicon and Intel |
 
-The Linux packages are built in a Debian 12 container on `ubuntu-latest`. A Windows runner needs
-Git, Node.js, Rust for MSVC, the Windows SDK and Inno Setup 6.3 or later. A macOS runner needs Git,
-Node.js, Rust with rustup, Python 3 and the Xcode command line tools.
+The Linux packages are built in a Debian 12 container, the installer on `windows-latest` and the
+disk image on `macos-latest`. A pull request that changes the packaging builds every file without
+publishing anything. `packaging/release-notes.py` writes the notes from the `feat` and `fix` merges
+since the previous version.
+
+The Gitea workflow in `.gitea/workflows/build.yml` does the same on Gitea. There, the Windows
+installer and the macOS disk image are built only once the repository variables `WINDOWS_RUNNER`
+and `MACOS_RUNNER` hold the label of a runner on that system. A Windows runner needs Git, Node.js,
+Rust for MSVC, the Windows SDK and Inno Setup 6.3 or later. A macOS runner needs Git, Node.js, Rust
+with rustup, Python 3 and the Xcode command line tools.
 
 Gitrsui needs Git on every system.
 

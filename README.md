@@ -10,6 +10,6 @@ docker compose up --build
 ```
 
 ## Install
-Each release offers packages for Debian and Ubuntu, on amd64 and arm64. Windows and macOS installers will follow.
-Download the `.deb` for your architecture from a release, then run `sudo apt install ./gitrsui_<version>_<architecture>.deb`.
+Each [release](https://github.com/enzodjabali/gitrsui/releases) offers packages for Debian and Ubuntu on amd64 and arm64, a Windows installer and a macOS disk image.
+On Debian and Ubuntu, download the `.deb` for your architecture, then run `sudo apt install ./gitrsui_<version>_<architecture>.deb`.
 [packaging/README.md](packaging/README.md) explains how the packages are built.
