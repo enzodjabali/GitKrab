@@ -4,18 +4,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::diff::{
-    Diff, DiffAnnotation, DiffConflictResolution, DiffEvent, DiffFile, DiffLinePosition, DiffMode,
-    DiffSide, DiffState,
+    Diff, DiffAnnotation, DiffConflictResolution, DiffEvent, DiffFile, DiffLinePosition,
+    DiffLineRange, DiffMode, DiffSide, DiffState,
 };
+use gpui_kit::component::input::SelectAll;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, RenderImage,
-    SharedString, Styled, Subscription, Task, Window, canvas, div, px,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, RenderImage, SharedString, Styled, Subscription, Task, Window, canvas, div, px,
 };
 
 use crate::git::{ConflictSide, FileVersion, Hunk, HunkLine, HunkSide, short_id};
@@ -59,6 +61,7 @@ struct DiffViewport {
     row_height: Pixels,
     hunks: Rc<[Hunk]>,
     first_hunk: Option<(usize, Pixels)>,
+    bounds: Bounds<Pixels>,
 }
 
 impl DiffViewport {
@@ -146,6 +149,17 @@ fn shown_line(side: HunkSide, line: usize, hunks: &[Hunk]) -> Option<usize> {
         .or_else(|| spans.last().map(|span| *span.end()))
 }
 
+fn side_under(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<DiffSide> {
+    if !bounds.contains(&position) {
+        return None;
+    }
+    Some(if position.x < bounds.left() + bounds.size.width / 2. {
+        DiffSide::Original
+    } else {
+        DiffSide::Modified
+    })
+}
+
 fn diff_side(side: HunkSide) -> DiffSide {
     match side {
         HunkSide::Original => DiffSide::Original,
@@ -166,6 +180,7 @@ pub struct DiffPanel {
     document: Option<(Arc<Document>, Entity<PdfView>)>,
     copied: Option<VersionSide>,
     copied_reset: Task<()>,
+    clicked_side: Option<DiffSide>,
     painted_images: Vec<Arc<RenderImage>>,
     file: Option<(String, DiffSource)>,
     shown: Option<(String, DiffSource)>,
@@ -209,6 +224,7 @@ impl DiffPanel {
             document: None,
             copied: None,
             copied_reset: Task::ready(()),
+            clicked_side: None,
             painted_images: Vec::new(),
             file: None,
             shown: None,
@@ -272,6 +288,7 @@ impl DiffPanel {
             self.document_side = VersionSide::After;
             self.copied = None;
             self.copied_reset = Task::ready(());
+            self.clicked_side = None;
             self.file = file.clone();
         }
         let shown = file.filter(|_| matches!(content, DiffContent::Ready));
@@ -414,6 +431,7 @@ impl DiffPanel {
             move |bounds, window, cx| {
                 let mut viewport = viewport.borrow_mut();
                 viewport.top = bounds.top();
+                viewport.bounds = bounds;
                 viewport.row_height = code_font_size(window, cx) * DIFF_ROW_HEIGHT_PER_FONT_SIZE;
             },
             |_, _, _, _| {},
@@ -422,6 +440,41 @@ impl DiffPanel {
         .top_0()
         .left_0()
         .size_full()
+    }
+
+    fn selects_one_side(&self, cx: &Context<Self>) -> bool {
+        self.layout == DiffLayout::Split && self.shows_text_versions(cx)
+    }
+
+    fn note_clicked_side(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.selects_one_side(cx) {
+            let bounds = self.viewport.borrow().bounds;
+            self.clicked_side = side_under(bounds, event.position).or(self.clicked_side);
+        }
+    }
+
+    fn select_clicked_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selects_one_side(cx) || !self.state.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let Some(side) = self.clicked_side else {
+            return;
+        };
+        let Some(path) = self
+            .state
+            .read(cx)
+            .files()
+            .first()
+            .map(|file| file.path().clone())
+        else {
+            return;
+        };
+        cx.stop_propagation();
+        TextSelection::clear(window, cx);
+        self.state.update(cx, |state, cx| {
+            state.set_selected_lines(None, cx);
+            state.set_selected_lines(Some(DiffLineRange::new(path, side, 1, usize::MAX)), cx);
+        });
     }
 
     fn conflicted_path(&self, cx: &Context<Self>) -> Option<String> {
@@ -1205,6 +1258,12 @@ impl Render for DiffPanel {
                     .relative()
                     .flex_1()
                     .overflow_hidden()
+                    .capture_any_mouse_down(
+                        cx.listener(|panel, event, _, cx| panel.note_clicked_side(event, cx)),
+                    )
+                    .capture_action(cx.listener(|panel, _: &SelectAll, window, cx| {
+                        panel.select_clicked_side(window, cx)
+                    }))
                     .child(body)
                     .child(self.track_viewport()),
             );
@@ -1314,7 +1373,24 @@ mod tests {
             row_height: px(20.),
             hunks: hunks.into(),
             first_hunk: None,
+            bounds: Bounds::default(),
         }
+    }
+
+    #[test]
+    fn finds_the_side_under_the_pointer_in_the_split_layout() {
+        let bounds = Bounds {
+            origin: gpui_kit::point(px(250.), px(240.)),
+            size: gpui_kit::size(px(970.), px(700.)),
+        };
+        let at = |x: f32, y: f32| side_under(bounds, gpui_kit::point(px(x), px(y)));
+
+        assert_eq!(at(260., 300.), Some(DiffSide::Original));
+        assert_eq!(at(734., 900.), Some(DiffSide::Original));
+        assert_eq!(at(736., 300.), Some(DiffSide::Modified));
+        assert_eq!(at(1210., 939.), Some(DiffSide::Modified));
+        assert_eq!(at(240., 300.), None);
+        assert_eq!(at(500., 200.), None);
     }
 
     fn viewport_with_hunk(hunk: &Hunk, rows_above_hunk: f32) -> DiffViewport {
