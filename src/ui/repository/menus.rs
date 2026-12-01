@@ -12,6 +12,7 @@ use crate::ui::repository::dialogs::{
     open_create_tag_dialog, open_remote_url_dialog, open_rename_branch_dialog,
     open_rename_remote_dialog, open_set_upstream_dialog,
 };
+use crate::ui::repository::file_manager;
 use crate::ui::repository::menu_entries::{
     MenuAction, MenuEntry, MenuSection, branch_sections, commit_sections, remote_branch_sections,
     tag_sections,
@@ -47,6 +48,20 @@ fn copy(label: impl Into<SharedString>, text: String) -> PopupMenuItem {
     })
 }
 
+pub fn show_in_file_manager(store: &Store, path: String) -> PopupMenuItem {
+    let store = store.clone();
+    PopupMenuItem::new("Show in the file manager").on_click(move |_, _, cx| {
+        let root = store.read(cx).repository().root().to_path_buf();
+        file_manager::show_in_file_manager(root, path.clone(), cx);
+    })
+}
+
+pub fn folder_items(menu: PopupMenu, store: &Store, path: &str) -> PopupMenu {
+    let path = path.trim_end_matches('/').to_string();
+    menu.item(show_in_file_manager(store, path.clone()))
+        .item(copy("Copy the path", path))
+}
+
 pub fn submodule_menu(
     menu: PopupMenu,
     store: &Store,
@@ -68,6 +83,7 @@ pub fn submodule_menu(
         store.update_submodules(Some(path.clone()), cx)
     }))
     .separator()
+    .item(show_in_file_manager(store, submodule.path.clone()))
     .item(copy("Copy the path", submodule.path.clone()))
 }
 
@@ -119,17 +135,14 @@ pub fn file_view_items(
     let is_on_disk = !matches!(source, DiffSource::Commit(_)) && change.kind != ChangeKind::Deleted;
     let menu = if is_on_disk {
         let opened = change.path.clone();
-        let revealed = change.path.clone();
         menu.item(run("Open the file", store, move |store, cx| {
             cx.open_with_system(&store.repository().root().join(&opened));
-        }))
-        .item(run("Show in the file manager", store, move |store, cx| {
-            cx.reveal_path(&store.repository().root().join(&revealed));
         }))
     } else {
         menu
     };
-    menu.item(copy("Copy the path", change.path.clone()))
+    menu.item(show_in_file_manager(store, change.path.clone()))
+        .item(copy("Copy the path", change.path.clone()))
 }
 
 pub fn branch_menu(

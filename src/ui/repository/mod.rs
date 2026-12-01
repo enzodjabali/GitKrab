@@ -6,6 +6,7 @@ mod dialogs;
 mod diff_panel;
 mod file_history;
 mod file_list;
+mod file_manager;
 mod file_preview;
 mod file_rows;
 mod graph_canvas;
