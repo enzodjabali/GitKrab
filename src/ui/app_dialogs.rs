@@ -7,7 +7,7 @@ use gpui_kit::component::{StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::{App, IntoElement, ParentElement, Styled, Window, div, px};
 
 use crate::actions::SHORTCUTS;
-use crate::brand::{APP_NAME, logo};
+use crate::brand::{APP_NAME, PUBLISHER, logo};
 use crate::settings::{Appearance, SettingsStore};
 use crate::theme::{Palette, set_appearance};
 use crate::ui::dialog::TitleWithClose;
@@ -197,6 +197,12 @@ pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
                             .text_sm()
                             .text_color(palette.text_muted)
                             .child("A Git client built with Rust and GPUI"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(format!("© 2026 {PUBLISHER}")),
                     ),
             )
             .footer(close_footer())

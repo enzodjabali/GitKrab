@@ -1,8 +1,8 @@
 # Packages
 
 Pushing a version tag to GitHub runs `.github/workflows/build.yml`. It publishes the release of
-the tag with its notes, attaches these files to it and pushes the Docker image
-`ghcr.io/enzodjabali/gitkrab` with the version and `latest` tags:
+the tag with its notes, attaches these files to it and pushes the Docker image `gitkrab` to the
+GitHub container registry of the repository owner, with the version and `latest` tags:
 
 | File | System |
 | --- | --- |

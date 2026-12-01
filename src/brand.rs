@@ -6,6 +6,7 @@ use gpui_kit::{AssetSource, Img, Pixels, Result, SharedString, Styled, Window, i
 
 pub const APP_NAME: &str = "GitKrab";
 pub const APP_ID: &str = "gitkrab";
+pub const PUBLISHER: &str = "edj-labs";
 
 struct Logo {
     pixels: f32,
