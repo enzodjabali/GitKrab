@@ -17,6 +17,7 @@ mod rebase;
 mod refs;
 mod remote;
 mod repository;
+mod reword;
 mod search;
 mod stash;
 mod status;

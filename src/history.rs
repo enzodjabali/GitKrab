@@ -310,6 +310,45 @@ impl Snapshot {
         false
     }
 
+    pub fn commits_changed_by_rewording(&self, id: &str) -> Option<usize> {
+        let head_id = self.head_id.as_deref()?;
+        if self.pending.is_some() {
+            return None;
+        }
+        if id == head_id {
+            return Some(1);
+        }
+        if !matches!(self.head, Some(Head::Branch(_))) {
+            return None;
+        }
+        let target = self.row_index(id)?;
+        let mut descendants: HashMap<&str, &[String]> = HashMap::new();
+        for row in self.rows[..=target].iter().rev() {
+            if let HistoryRow::Commit { commit, .. } = row
+                && (commit.id == id
+                    || commit
+                        .parents
+                        .iter()
+                        .any(|parent| descendants.contains_key(parent.as_str())))
+            {
+                descendants.insert(commit.id.as_str(), commit.parents.as_slice());
+            }
+        }
+        if !descendants.contains_key(head_id) {
+            return None;
+        }
+        let mut pending = vec![head_id];
+        let mut changed = HashSet::new();
+        while let Some(commit) = pending.pop() {
+            if let Some(parents) = descendants.get(commit)
+                && changed.insert(commit)
+            {
+                pending.extend(parents.iter().map(String::as_str));
+            }
+        }
+        Some(changed.len())
+    }
+
     pub fn row_index(&self, id: &str) -> Option<usize> {
         self.rows.iter().position(|row| row.id() == Some(id))
     }
@@ -605,6 +644,111 @@ mod tests {
         assert!(snapshot.linear_commits_from("d").is_some());
         assert!(snapshot.linear_commits_from("c").is_none());
         assert!(snapshot.linear_commits_from("b").is_none());
+    }
+
+    fn on_branch(snapshot: Snapshot) -> Snapshot {
+        Snapshot {
+            head: Some(Head::Branch("main".to_string())),
+            ..snapshot
+        }
+    }
+
+    #[test]
+    fn counts_the_reworded_commit_and_every_later_commit_of_the_branch() {
+        let snapshot = on_branch(snapshot_of(
+            vec![
+                commit("d", &["c"]),
+                commit("x", &["b"]),
+                commit("c", &["b"]),
+                commit("b", &["a"]),
+                commit("a", &[]),
+            ],
+            "d",
+        ));
+
+        assert_eq!(snapshot.commits_changed_by_rewording("d"), Some(1));
+        assert_eq!(snapshot.commits_changed_by_rewording("c"), Some(2));
+        assert_eq!(snapshot.commits_changed_by_rewording("b"), Some(3));
+        assert_eq!(snapshot.commits_changed_by_rewording("a"), Some(4));
+        assert_eq!(snapshot.commits_changed_by_rewording("x"), None);
+        assert_eq!(snapshot.commits_changed_by_rewording("missing"), None);
+    }
+
+    #[test]
+    fn counts_only_the_merged_commits_that_come_after_the_reworded_one() {
+        let snapshot = on_branch(snapshot_of(
+            vec![
+                commit("e", &["m"]),
+                commit("m", &["c", "s"]),
+                commit("s", &["a"]),
+                commit("c", &["b"]),
+                commit("b", &["a"]),
+                commit("a", &[]),
+            ],
+            "e",
+        ));
+
+        assert_eq!(snapshot.commits_changed_by_rewording("b"), Some(4));
+        assert_eq!(snapshot.commits_changed_by_rewording("s"), Some(3));
+        assert_eq!(snapshot.commits_changed_by_rewording("m"), Some(2));
+        assert_eq!(snapshot.commits_changed_by_rewording("a"), Some(6));
+    }
+
+    #[test]
+    fn rewords_only_the_head_when_detached_and_nothing_during_another_operation() {
+        let commits = vec![commit("b", &["a"]), commit("a", &[])];
+        let detached = Snapshot {
+            head: Some(Head::Detached("b".to_string())),
+            ..snapshot_of(commits.clone(), "b")
+        };
+        let busy = Snapshot {
+            pending: Some(PendingOperation::Merge),
+            ..on_branch(snapshot_of(commits.clone(), "b"))
+        };
+        let unborn = Snapshot {
+            head: Some(Head::Unborn("main".to_string())),
+            head_id: None,
+            ..snapshot_of(commits, "b")
+        };
+
+        assert_eq!(detached.commits_changed_by_rewording("b"), Some(1));
+        assert_eq!(detached.commits_changed_by_rewording("a"), None);
+        assert_eq!(busy.commits_changed_by_rewording("b"), None);
+        assert_eq!(busy.commits_changed_by_rewording("a"), None);
+        assert_eq!(unborn.commits_changed_by_rewording("a"), None);
+    }
+
+    #[test]
+    fn counts_as_many_commits_as_a_reword_changes() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["switch", "--quiet", "--create", "side"]);
+        test.commit_file("b.txt", "b\n", "Side");
+        test.git(&["switch", "--quiet", "main"]);
+        let target = test.commit_file("c.txt", "c\n", "Target");
+        test.commit_file("d.txt", "d\n", "Main");
+        test.git(&["merge", "--quiet", "--no-ff", "--no-edit", "side"]);
+        test.commit_file("e.txt", "e\n", "Last");
+        test.write("f.txt", "f\n");
+        test.git(&["stash", "--quiet", "--include-untracked"]);
+        let snapshot = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
+        let stash = snapshot.stashes[0].id.clone();
+        let ids = |test: &TestRepository| -> HashSet<String> {
+            test.git(&["rev-list", "main"])
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        let before = ids(&test);
+
+        let counted = snapshot.commits_changed_by_rewording(&target);
+        test.repository
+            .reword_commit("main", &target, "Target, reworded")
+            .unwrap();
+
+        assert_eq!(counted, Some(4));
+        assert_eq!(Some(before.difference(&ids(&test)).count()), counted);
+        assert_eq!(snapshot.commits_changed_by_rewording(&stash), None);
     }
 
     fn label_names(row: &HistoryRow) -> Vec<&str> {

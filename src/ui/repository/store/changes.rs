@@ -93,19 +93,41 @@ impl RepositoryStore {
     }
 
     pub fn update_message(&mut self, commit: String, message: String, cx: &mut Context<Self>) {
+        let planned_head = self.snapshot.head_id.clone();
         self.enqueue_operation(
             Operation {
                 label: "Updating the message",
                 uses_remote: false,
                 work: Box::new(move |repository| {
-                    if repository.head_id().as_deref() != Some(commit.as_str()) {
+                    let branch = repository.current_branch();
+                    let from = repository
+                        .head_id()
+                        .filter(|head| Some(head) == planned_head.as_ref());
+                    let Some(from) = from else {
                         return Err(GitError::Io(
-                            "This commit is no longer the last one of the branch, its message was not changed"
+                            "The branch moved since the message was edited, it was not changed"
                                 .to_string(),
                         ));
+                    };
+                    repository.ensure_no_operation_before_rewording()?;
+                    match &branch {
+                        _ if from == commit => repository.amend_message(&message)?,
+                        Some(name) => {
+                            repository.reword_commit(name, &commit, &message)?;
+                        }
+                        None => {
+                            return Err(GitError::Io(
+                                "Check out a branch to change the message of an older commit"
+                                    .to_string(),
+                            ));
+                        }
                     }
-                    repository.amend_message(&message)?;
-                    Ok(Effect::HistoryChanged)
+                    Ok(match repository.head_id() {
+                        Some(to) if to != from => {
+                            Effect::Recorded(UndoableAction::Reword { branch, from, to })
+                        }
+                        _ => Effect::Nothing,
+                    })
                 }),
                 on_success: Box::new(|store, _| store.select_head_after_refresh = true),
                 on_failure: None,

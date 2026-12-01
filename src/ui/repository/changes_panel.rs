@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus};
-use crate::theme::{ActionColors, Palette};
+use crate::theme::Palette;
 use crate::ui::clickable::Clickable;
 use crate::ui::dialog::destructive_footer;
 use crate::ui::repository::file_list::{file_row, folder_row};
@@ -518,7 +518,7 @@ impl ChangesPanel {
                         Button::new(button)
                             .small()
                             .outline()
-                            .custom(tinted_button(colors, cx))
+                            .custom(colors.button(cx))
                             .when(count > 0, |button| {
                                 button.bg(colors.fill).border_color(colors.border)
                             })
@@ -806,14 +806,6 @@ fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: 
                 true
             })
     });
-}
-
-fn tinted_button(colors: ActionColors, cx: &App) -> ButtonCustomVariant {
-    ButtonCustomVariant::new(cx)
-        .color(colors.border)
-        .foreground(colors.text)
-        .hover(colors.hovered())
-        .active(colors.pressed())
 }
 
 #[cfg(test)]
