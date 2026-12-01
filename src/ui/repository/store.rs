@@ -39,6 +39,8 @@ pub enum Selection {
 pub enum StoreEvent {
     Failed(SharedString),
     Succeeded(SharedString),
+    Informed(SharedString),
+    Warned(SharedString),
     Revealed,
     Committed,
     CommitRequested,

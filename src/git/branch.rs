@@ -20,6 +20,20 @@ impl ResetMode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchMove {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteBranchCheckout {
+    pub switched: bool,
+    pub fast_forward: Option<BranchMove>,
+    pub ahead: usize,
+    pub behind: usize,
+}
+
 impl Repository {
     pub fn resolve(&self, revision: &str) -> GitResult<String> {
         let id = self
@@ -85,26 +99,67 @@ impl Repository {
         }
     }
 
-    pub fn checkout_remote_branch(&self, branch: &RemoteBranch) -> GitResult<bool> {
-        let local_exists = self
-            .git()
-            .args(["show-ref", "--verify", "--quiet"])
-            .arg(format!("refs/heads/{}", branch.name))
-            .run()
-            .is_ok();
-        if local_exists {
-            if self.current_branch().as_deref() == Some(branch.name.as_str()) {
-                return Ok(false);
+    pub fn checkout_remote_branch(&self, branch: &RemoteBranch) -> GitResult<RemoteBranchCheckout> {
+        let Ok(local) = self.branch_tip(&branch.name) else {
+            self.ensure_no_pending_operation()?;
+            self.git()
+                .args(["checkout", "--quiet", "-b", &branch.name, "--track"])
+                .arg(branch.full_name())
+                .run()?;
+            return Ok(RemoteBranchCheckout {
+                switched: true,
+                ..RemoteBranchCheckout::default()
+            });
+        };
+        let remote = self.resolve(&branch.reference())?;
+        let (ahead, behind) = self.divergence(&local, &remote)?;
+        let switched = self.current_branch().as_deref() != Some(branch.name.as_str());
+        let fast_forward = (ahead == 0 && behind > 0).then_some(BranchMove {
+            from: local,
+            to: remote,
+        });
+        match (&fast_forward, switched) {
+            (Some(moved), true) => self.switch_keeping_changes(Some(&branch.name), &moved.to)?,
+            (Some(moved), false) => {
+                self.ensure_no_pending_operation()?;
+                self.fast_forward(&moved.to)?;
             }
-            self.checkout(&branch.name)?;
-            return Ok(true);
+            (None, true) => self.checkout(&branch.name)?,
+            (None, false) => {}
         }
-        self.ensure_no_pending_operation()?;
+        Ok(RemoteBranchCheckout {
+            switched,
+            behind: if fast_forward.is_some() { 0 } else { behind },
+            fast_forward,
+            ahead,
+        })
+    }
+
+    fn divergence(&self, local: &str, remote: &str) -> GitResult<(usize, usize)> {
+        let output = self
+            .git()
+            .args(["rev-list", "--left-right", "--count"])
+            .arg(format!("{local}...{remote}"))
+            .text()?;
+        let counts: Vec<usize> = output
+            .split_whitespace()
+            .filter_map(|count| count.parse().ok())
+            .collect();
+        match counts[..] {
+            [ahead, behind] => Ok((ahead, behind)),
+            _ => Err(GitError::Io(format!(
+                "Unexpected commit counts from git: {}",
+                output.trim()
+            ))),
+        }
+    }
+
+    pub fn move_branch(&self, name: &str, target: &str, expected: &str) -> GitResult<()> {
         self.git()
-            .args(["checkout", "--quiet", "-b", &branch.name, "--track"])
-            .arg(branch.full_name())
-            .run()?;
-        Ok(true)
+            .args(["update-ref", "--"])
+            .arg(format!("refs/heads/{name}"))
+            .args([target, expected])
+            .run()
     }
 
     pub fn create_branch(&self, name: &str, start_point: &str, checkout: bool) -> GitResult<()> {
@@ -296,49 +351,291 @@ mod tests {
         assert_eq!(head(&test), Head::Detached(first));
     }
 
-    #[test]
-    fn checks_out_a_remote_branch_unless_its_local_branch_is_already_checked_out() {
+    fn published_main() -> (TestRepository, String) {
         let test = TestRepository::with_remote();
-        test.commit_file("a.txt", "a\n", "First");
+        let first = test.commit_file("a.txt", "a\n", "First");
         test.repository
             .push_branch("origin", "main", "main", true, false)
             .unwrap();
+        (test, first)
+    }
+
+    fn push_from_elsewhere(test: &TestRepository, path: &str, content: &str) -> String {
+        let elsewhere = test.clone_remote();
+        let tip = elsewhere.commit_file(path, content, "Pushed from elsewhere");
+        elsewhere
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+        test.repository.fetch_all().unwrap();
+        tip
+    }
+
+    fn origin_main(test: &TestRepository) -> RemoteBranch {
+        RemoteBranch {
+            remote: "origin".to_string(),
+            name: "main".to_string(),
+            target: test.repository.resolve("refs/remotes/origin/main").unwrap(),
+        }
+    }
+
+    fn upstream_of(test: &TestRepository, branch: &str) -> String {
+        test.git(&[
+            "for-each-ref",
+            "--format=%(upstream:short)",
+            &format!("refs/heads/{branch}"),
+        ])
+        .trim()
+        .to_string()
+    }
+
+    #[test]
+    fn fast_forwards_the_checked_out_branch_to_its_remote_branch() {
+        let (test, first) = published_main();
+        let tip = push_from_elsewhere(&test, "b.txt", "b\n");
+
+        let checkout = test
+            .repository
+            .checkout_remote_branch(&origin_main(&test))
+            .unwrap();
+
+        assert_eq!(
+            checkout,
+            RemoteBranchCheckout {
+                switched: false,
+                fast_forward: Some(BranchMove {
+                    from: first,
+                    to: tip.clone(),
+                }),
+                ahead: 0,
+                behind: 0,
+            }
+        );
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.head_id(), Some(tip));
+        assert_eq!(test.read("b.txt"), "b\n");
+    }
+
+    #[test]
+    fn checks_out_and_fast_forwards_a_branch_that_is_behind_its_remote_branch() {
+        let (test, first) = published_main();
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        let tip = push_from_elsewhere(&test, "b.txt", "b\n");
+
+        let checkout = test
+            .repository
+            .checkout_remote_branch(&origin_main(&test))
+            .unwrap();
+
+        assert!(checkout.switched);
+        assert_eq!(
+            checkout.fast_forward,
+            Some(BranchMove {
+                from: first,
+                to: tip.clone(),
+            })
+        );
+        assert_eq!((checkout.ahead, checkout.behind), (0, 0));
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), tip);
+        assert_eq!(upstream_of(&test, "main"), "origin/main");
+        assert_eq!(test.read("b.txt"), "b\n");
+    }
+
+    #[test]
+    fn checks_out_a_branch_that_diverged_from_its_remote_branch_without_moving_it() {
+        let (test, _) = published_main();
+        push_from_elsewhere(&test, "b.txt", "b\n");
+        let local = test.commit_file("c.txt", "c\n", "Local work");
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+
+        let checkout = test
+            .repository
+            .checkout_remote_branch(&origin_main(&test))
+            .unwrap();
+
+        assert_eq!(
+            checkout,
+            RemoteBranchCheckout {
+                switched: true,
+                fast_forward: None,
+                ahead: 1,
+                behind: 1,
+            }
+        );
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.head_id(), Some(local));
+    }
+
+    #[test]
+    fn checks_out_a_branch_that_is_ahead_of_its_remote_branch_without_moving_it() {
+        let (test, _) = published_main();
+        test.commit_file("b.txt", "b\n", "Local work");
+        let local = test.commit_file("c.txt", "c\n", "More local work");
+        test.repository
+            .create_branch("feature", "HEAD~2", true)
+            .unwrap();
+
+        let checkout = test
+            .repository
+            .checkout_remote_branch(&origin_main(&test))
+            .unwrap();
+
+        assert_eq!(
+            checkout,
+            RemoteBranchCheckout {
+                switched: true,
+                fast_forward: None,
+                ahead: 2,
+                behind: 0,
+            }
+        );
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.head_id(), Some(local));
+    }
+
+    #[test]
+    fn leaves_a_checked_out_branch_that_matches_its_remote_branch_alone() {
+        let (test, first) = published_main();
+        test.git(&["tag", "main"]);
+
+        let checkout = test
+            .repository
+            .checkout_remote_branch(&origin_main(&test))
+            .unwrap();
+
+        assert_eq!(checkout, RemoteBranchCheckout::default());
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.head_id(), Some(first));
+    }
+
+    #[test]
+    fn checks_out_a_branch_named_like_a_tag_that_matches_its_remote_branch() {
+        let (test, first) = published_main();
+        test.git(&["tag", "main"]);
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        test.commit_file("b.txt", "b\n", "Feature work");
+
+        let checkout = test
+            .repository
+            .checkout_remote_branch(&origin_main(&test))
+            .unwrap();
+
+        assert!(checkout.switched);
+        assert_eq!(checkout.fast_forward, None);
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.head_id(), Some(first));
+    }
+
+    #[test]
+    fn creates_a_tracking_branch_when_no_local_branch_has_the_remote_branch_name() {
+        let (test, _) = published_main();
         test.repository.create_branch("dev", "HEAD", true).unwrap();
         let tip = test.commit_file("b.txt", "b\n", "Dev work");
         test.repository
-            .push_branch("origin", "dev", "dev", true, false)
+            .push_branch("origin", "dev", "dev", false, false)
             .unwrap();
+        test.repository.checkout("main").unwrap();
+        test.repository.delete_branch("dev", true).unwrap();
         let origin_dev = RemoteBranch {
             remote: "origin".to_string(),
             name: "dev".to_string(),
-            target: tip,
-        };
-        let dev_upstream = |test: &TestRepository| {
-            test.git(&[
-                "for-each-ref",
-                "--format=%(upstream:short)",
-                "refs/heads/dev",
-            ])
-            .trim()
-            .to_string()
+            target: tip.clone(),
         };
 
-        assert!(!test.repository.checkout_remote_branch(&origin_dev).unwrap());
-        assert_eq!(head(&test), Head::Branch("dev".to_string()));
+        let checkout = test.repository.checkout_remote_branch(&origin_dev).unwrap();
 
-        test.git(&["tag", "dev", "main"]);
-        assert!(!test.repository.checkout_remote_branch(&origin_dev).unwrap());
+        assert_eq!(
+            checkout,
+            RemoteBranchCheckout {
+                switched: true,
+                ..RemoteBranchCheckout::default()
+            }
+        );
         assert_eq!(head(&test), Head::Branch("dev".to_string()));
+        assert_eq!(test.repository.head_id(), Some(tip));
+        assert_eq!(upstream_of(&test, "dev"), "origin/dev");
+    }
 
-        test.repository.checkout("main").unwrap();
-        assert!(test.repository.checkout_remote_branch(&origin_dev).unwrap());
-        assert_eq!(head(&test), Head::Branch("dev".to_string()));
+    #[test]
+    fn refuses_to_fast_forward_over_local_changes_to_the_files_it_brings() {
+        let (test, first) = published_main();
+        push_from_elsewhere(&test, "a.txt", "remote\n");
+        test.write("a.txt", "local\n");
 
-        test.repository.checkout("main").unwrap();
-        test.repository.delete_branch("dev", true).unwrap();
-        assert!(test.repository.checkout_remote_branch(&origin_dev).unwrap());
-        assert_eq!(head(&test), Head::Branch("dev".to_string()));
-        assert_eq!(dev_upstream(&test), "origin/dev");
+        let refused = test.repository.checkout_remote_branch(&origin_main(&test));
+
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("would be overwritten")
+        );
+        assert_eq!(test.repository.head_id(), Some(first.clone()));
+        assert_eq!(test.read("a.txt"), "local\n");
+
+        test.repository
+            .create_branch("feature", "HEAD", false)
+            .unwrap();
+        test.git(&["switch", "--quiet", "feature"]);
+        let refused = test.repository.checkout_remote_branch(&origin_main(&test));
+
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("would be overwritten")
+        );
+        assert_eq!(head(&test), Head::Branch("feature".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), first);
+        assert_eq!(test.read("a.txt"), "local\n");
+    }
+
+    #[test]
+    fn fast_forwards_while_keeping_unrelated_local_changes() {
+        let (test, _) = published_main();
+        test.repository
+            .create_branch("feature", "HEAD", true)
+            .unwrap();
+        let tip = push_from_elsewhere(&test, "b.txt", "b\n");
+        test.write("a.txt", "local\n");
+
+        test.repository
+            .checkout_remote_branch(&origin_main(&test))
+            .unwrap();
+
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.head_id(), Some(tip));
+        assert_eq!(test.read("a.txt"), "local\n");
+        assert_eq!(test.read("b.txt"), "b\n");
+    }
+
+    #[test]
+    fn moves_a_branch_only_from_the_expected_commit() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("a.txt", "b\n", "Second");
+        test.repository
+            .create_branch("feature", &first, false)
+            .unwrap();
+
+        assert!(
+            test.repository
+                .move_branch("feature", &second, &second)
+                .is_err()
+        );
+        assert_eq!(test.repository.branch_tip("feature").unwrap(), first);
+
+        test.repository
+            .move_branch("feature", &second, &first)
+            .unwrap();
+        assert_eq!(test.repository.branch_tip("feature").unwrap(), second);
     }
 
     #[test]

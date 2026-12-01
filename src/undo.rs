@@ -1,6 +1,6 @@
 use crate::git::{
-    DiscardSnapshot, FileChange, GitError, GitResult, PatchTarget, RemoteBranch, RemoteState,
-    Repository, ResetMode,
+    DiscardSnapshot, FileChange, GitError, GitResult, PatchTarget, RemoteBranch,
+    RemoteBranchCheckout, RemoteState, Repository, ResetMode,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +60,12 @@ pub enum UndoableAction {
         from: String,
         to: String,
     },
+    CheckoutAndFastForward {
+        from: CheckoutTarget,
+        branch: String,
+        before: String,
+        after: String,
+    },
 }
 
 impl UndoableAction {
@@ -76,6 +82,7 @@ impl UndoableAction {
             UndoableAction::RemoveRemote { .. } => "remote removal",
             UndoableAction::Rebase { .. } => "rebase",
             UndoableAction::FastForward { .. } => "fast-forward",
+            UndoableAction::CheckoutAndFastForward { .. } => "checkout and fast-forward",
         }
     }
 
@@ -136,6 +143,21 @@ impl UndoableAction {
             | UndoableAction::FastForward { branch, from, to } => {
                 expect_head(repository, branch, Some(to))?;
                 repository.switch_keeping_changes(branch.as_deref(), from)?;
+            }
+            UndoableAction::CheckoutAndFastForward {
+                from,
+                branch,
+                before,
+                after,
+            } => {
+                expect_head(repository, &Some(branch.clone()), Some(after))?;
+                checkout(repository, from)?;
+                if let Err(error) = repository.move_branch(branch, before, after) {
+                    return Err(match repository.checkout(branch) {
+                        Ok(()) => error,
+                        Err(kept) => GitError::Io(format!("{error}\n{kept}")),
+                    });
+                }
             }
         }
         Ok(self)
@@ -214,7 +236,45 @@ impl UndoableAction {
                 repository.switch_keeping_changes(branch.as_deref(), to)?;
                 Ok(self)
             }
+            UndoableAction::CheckoutAndFastForward {
+                ref branch,
+                ref before,
+                ref after,
+                ..
+            } => {
+                if repository.branch_tip(branch).ok().as_deref() != Some(before.as_str()) {
+                    return Err(repository_changed());
+                }
+                repository.switch_keeping_changes(Some(branch), after)?;
+                Ok(self)
+            }
         }
+    }
+}
+
+pub fn remote_checkout_action(
+    from: CheckoutTarget,
+    branch: &str,
+    checkout: RemoteBranchCheckout,
+) -> Option<UndoableAction> {
+    let branch = branch.to_string();
+    match (checkout.switched, checkout.fast_forward) {
+        (false, None) => None,
+        (true, None) => Some(UndoableAction::Checkout {
+            from,
+            to: CheckoutTarget::Branch(branch),
+        }),
+        (false, Some(moved)) => Some(UndoableAction::FastForward {
+            branch: Some(branch),
+            from: moved.from,
+            to: moved.to,
+        }),
+        (true, Some(moved)) => Some(UndoableAction::CheckoutAndFastForward {
+            from,
+            branch,
+            before: moved.from,
+            after: moved.to,
+        }),
     }
 }
 
@@ -1120,6 +1180,170 @@ mod tests {
         assert_eq!(checked_out(&test), "refs/heads/main\n");
         assert_eq!(test.repository.branch_tip("main").unwrap(), tip);
         assert_eq!(test.git(&["branch", "--list", "heads/*"]), "");
+    }
+
+    fn main_behind_origin() -> (TestRepository, RemoteBranch, String, String) {
+        let test = TestRepository::with_remote();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let elsewhere = test.clone_remote();
+        let tip = elsewhere.commit_file("b.txt", "b\n", "Pushed from elsewhere");
+        elsewhere
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+        test.repository.fetch_all().unwrap();
+        let origin_main = RemoteBranch {
+            remote: "origin".to_string(),
+            name: "main".to_string(),
+            target: tip.clone(),
+        };
+        (test, origin_main, first, tip)
+    }
+
+    fn checkout_from_feature(test: &TestRepository, origin_main: &RemoteBranch) -> UndoableAction {
+        let checkout = test.repository.checkout_remote_branch(origin_main).unwrap();
+        let from = CheckoutTarget::Branch("feature".to_string());
+        remote_checkout_action(from, &origin_main.name, checkout).unwrap()
+    }
+
+    #[test]
+    fn undoes_and_redoes_checking_out_and_fast_forwarding_a_branch_in_one_step() {
+        let (test, origin_main, first, tip) = main_behind_origin();
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        test.write("a.txt", "local edit\n");
+
+        let action = checkout_from_feature(&test, &origin_main);
+        assert_eq!(
+            action,
+            UndoableAction::CheckoutAndFastForward {
+                from: CheckoutTarget::Branch("feature".to_string()),
+                branch: "main".to_string(),
+                before: first.clone(),
+                after: tip.clone(),
+            }
+        );
+        assert_eq!(action.label(), "checkout and fast-forward");
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(head(&test), Head::Branch("feature".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), first);
+        assert!(!test.repository.root().join("b.txt").exists());
+        assert_eq!(test.read("a.txt"), "local edit\n");
+
+        let action = action.redo(&test.repository).unwrap();
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), tip);
+        assert_eq!(test.read("b.txt"), "b\n");
+        assert_eq!(test.read("a.txt"), "local edit\n");
+
+        action.undo(&test.repository).unwrap();
+        assert_eq!(head(&test), Head::Branch("feature".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), first);
+    }
+
+    #[test]
+    fn refuses_to_undo_a_checkout_and_fast_forward_once_the_branch_moved() {
+        let (test, origin_main, _, _) = main_behind_origin();
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        let action = checkout_from_feature(&test, &origin_main);
+        let later = test.commit_file("c.txt", "c\n", "Later work");
+
+        assert!(action.clone().undo(&test.repository).is_err());
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), later);
+    }
+
+    #[test]
+    fn refuses_to_undo_a_checkout_and_fast_forward_over_conflicting_edits() {
+        let (test, origin_main, _, tip) = main_behind_origin();
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        let action = checkout_from_feature(&test, &origin_main);
+        test.write("b.txt", "edited\n");
+
+        assert!(action.undo(&test.repository).is_err());
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), tip);
+        assert_eq!(test.read("b.txt"), "edited\n");
+    }
+
+    #[test]
+    fn refuses_to_redo_a_checkout_and_fast_forward_once_the_branch_moved() {
+        let (test, origin_main, _, _) = main_behind_origin();
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+        let action = checkout_from_feature(&test, &origin_main);
+        let action = action.undo(&test.repository).unwrap();
+        test.git(&["switch", "--quiet", "main"]);
+        let later = test.commit_file("c.txt", "c\n", "Later work");
+        test.git(&["switch", "--quiet", "feature"]);
+
+        assert!(action.redo(&test.repository).is_err());
+        assert_eq!(head(&test), Head::Branch("feature".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), later);
+    }
+
+    #[test]
+    fn undoes_the_fast_forward_of_the_checked_out_branch_to_its_remote_branch() {
+        let (test, origin_main, first, tip) = main_behind_origin();
+        let checkout = test
+            .repository
+            .checkout_remote_branch(&origin_main)
+            .unwrap();
+        let from = CheckoutTarget::Branch("main".to_string());
+        let action = remote_checkout_action(from, "main", checkout).unwrap();
+        assert_eq!(
+            action,
+            UndoableAction::FastForward {
+                branch: Some("main".to_string()),
+                from: first.clone(),
+                to: tip.clone(),
+            }
+        );
+
+        let action = action.undo(&test.repository).unwrap();
+        assert_eq!(head(&test), Head::Branch("main".to_string()));
+        assert_eq!(test.repository.head_id(), Some(first));
+
+        action.redo(&test.repository).unwrap();
+        assert_eq!(test.repository.head_id(), Some(tip));
+    }
+
+    #[test]
+    fn undoing_the_checkout_of_a_diverged_branch_only_switches_back() {
+        let (test, origin_main, _, _) = main_behind_origin();
+        let local = test.commit_file("c.txt", "c\n", "Local work");
+        test.git(&["switch", "--quiet", "--create", "feature"]);
+
+        let action = checkout_from_feature(&test, &origin_main);
+        assert_eq!(
+            action,
+            UndoableAction::Checkout {
+                from: CheckoutTarget::Branch("feature".to_string()),
+                to: CheckoutTarget::Branch("main".to_string()),
+            }
+        );
+
+        action.undo(&test.repository).unwrap();
+        assert_eq!(head(&test), Head::Branch("feature".to_string()));
+        assert_eq!(test.repository.branch_tip("main").unwrap(), local);
+    }
+
+    #[test]
+    fn records_nothing_when_the_checked_out_branch_already_matches_its_remote_branch() {
+        let (test, origin_main, _, _) = main_behind_origin();
+        test.repository
+            .fast_forward("refs/remotes/origin/main")
+            .unwrap();
+
+        let checkout = test
+            .repository
+            .checkout_remote_branch(&origin_main)
+            .unwrap();
+        let from = CheckoutTarget::Branch("main".to_string());
+
+        assert_eq!(remote_checkout_action(from, "main", checkout), None);
     }
 
     #[test]

@@ -1,8 +1,11 @@
 use gpui_kit::Context;
 
-use crate::git::{Branch, GitError, Head, RebaseStep, RemoteBranch, ResetMode};
+use crate::git::{
+    Branch, GitError, Head, RebaseStep, RemoteBranch, RemoteBranchCheckout, ResetMode,
+};
 use crate::undo::{
-    CheckoutTarget, UndoableAction, delete_branch, delete_branch_and_remote, reset_with_snapshot,
+    CheckoutTarget, UndoableAction, delete_branch, delete_branch_and_remote,
+    remote_checkout_action, reset_with_snapshot,
 };
 
 use super::operations::Effect;
@@ -68,13 +71,14 @@ impl RepositoryStore {
             return;
         };
         self.enqueue_effect("Checking out", cx, move |repository| {
-            if !repository.checkout_remote_branch(&branch)? {
-                return Ok(Effect::Nothing);
-            }
-            Ok(Effect::Recorded(UndoableAction::Checkout {
-                from,
-                to: CheckoutTarget::Branch(branch.name),
-            }))
+            let checkout = repository.checkout_remote_branch(&branch)?;
+            let event = standing_notice(&branch, &checkout);
+            let recorded = remote_checkout_action(from, &branch.name, checkout);
+            Ok(match (event, recorded) {
+                (Some(event), recorded) => Effect::Noticed { recorded, event },
+                (None, Some(action)) => Effect::Recorded(action),
+                (None, None) => Effect::Nothing,
+            })
         });
     }
 
@@ -232,5 +236,75 @@ impl RepositoryStore {
             Head::Branch(name) | Head::Unborn(name) => Some(CheckoutTarget::Branch(name.clone())),
             Head::Detached(id) => Some(CheckoutTarget::Commit(id.clone())),
         }
+    }
+}
+
+fn standing_notice(branch: &RemoteBranch, checkout: &RemoteBranchCheckout) -> Option<StoreEvent> {
+    let local = &branch.name;
+    let remote = branch.full_name();
+    match (checkout.ahead, checkout.behind) {
+        (0, _) => None,
+        (ahead, 0) => {
+            let them = if ahead == 1 { "it" } else { "them" };
+            Some(StoreEvent::Informed(
+                format!(
+                    "{local} is {ahead} {} ahead of {remote}. Push to publish {them}.",
+                    commits(ahead)
+                )
+                .into(),
+            ))
+        }
+        (ahead, behind) => Some(StoreEvent::Warned(
+            format!(
+                "{local} has diverged from {remote} with {ahead} local and {behind} remote commits. Pull to merge or rebase them."
+            )
+            .into(),
+        )),
+    }
+}
+
+fn commits(count: usize) -> &'static str {
+    if count == 1 { "commit" } else { "commits" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice(ahead: usize, behind: usize) -> Option<String> {
+        let branch = RemoteBranch {
+            remote: "origin".to_string(),
+            name: "main".to_string(),
+            target: String::new(),
+        };
+        let checkout = RemoteBranchCheckout {
+            ahead,
+            behind,
+            ..RemoteBranchCheckout::default()
+        };
+        standing_notice(&branch, &checkout).map(|event| match event {
+            StoreEvent::Informed(message) => format!("info: {message}"),
+            StoreEvent::Warned(message) => format!("warning: {message}"),
+            _ => "other".to_string(),
+        })
+    }
+
+    #[test]
+    fn tells_when_a_branch_is_ahead_of_or_diverged_from_its_remote_branch() {
+        assert_eq!(notice(0, 0), None);
+        assert_eq!(
+            notice(1, 0).as_deref(),
+            Some("info: main is 1 commit ahead of origin/main. Push to publish it.")
+        );
+        assert_eq!(
+            notice(3, 0).as_deref(),
+            Some("info: main is 3 commits ahead of origin/main. Push to publish them.")
+        );
+        assert_eq!(
+            notice(2, 1).as_deref(),
+            Some(
+                "warning: main has diverged from origin/main with 2 local and 1 remote commits. Pull to merge or rebase them."
+            )
+        );
     }
 }

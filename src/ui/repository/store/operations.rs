@@ -12,6 +12,10 @@ pub(super) enum Effect {
     Undone(UndoableAction),
     Redone(UndoableAction),
     HistoryChanged,
+    Noticed {
+        recorded: Option<UndoableAction>,
+        event: StoreEvent,
+    },
 }
 
 pub(super) type Work = Box<dyn FnOnce(&Repository) -> GitResult<Effect> + Send>;
@@ -194,7 +198,7 @@ impl RepositoryStore {
                     store.activity = None;
                     match outcome {
                         Ok(effect) => {
-                            store.apply_effect(effect);
+                            store.apply_effect(effect, cx);
                             on_success(store, cx);
                         }
                         Err(error) => match on_failure {
@@ -210,12 +214,15 @@ impl RepositoryStore {
         .detach();
     }
 
-    fn apply_effect(&mut self, effect: Effect) {
+    fn apply_effect(&mut self, effect: Effect, cx: &mut Context<Self>) {
         match effect {
             Effect::Nothing => {}
-            Effect::Recorded(action) => {
-                self.undo_stack.push(action);
-                self.redo_stack.clear();
+            Effect::Recorded(action) => self.record(action),
+            Effect::Noticed { recorded, event } => {
+                if let Some(action) = recorded {
+                    self.record(action);
+                }
+                cx.emit(event);
             }
             Effect::Undone(action) => self.redo_stack.push(action),
             Effect::Redone(action) => self.undo_stack.push(action),
@@ -224,5 +231,10 @@ impl RepositoryStore {
                 self.redo_stack.clear();
             }
         }
+    }
+
+    fn record(&mut self, action: UndoableAction) {
+        self.undo_stack.push(action);
+        self.redo_stack.clear();
     }
 }

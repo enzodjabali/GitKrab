@@ -212,6 +212,12 @@ impl RepositoryView {
             StoreEvent::Succeeded(message) => {
                 window.push_notification(Notification::success(message.clone()), cx);
             }
+            StoreEvent::Informed(message) => {
+                window.push_notification(Notification::info(message.clone()), cx);
+            }
+            StoreEvent::Warned(message) => {
+                window.push_notification(Notification::warning(message.clone()), cx);
+            }
             StoreEvent::UpstreamNeeded(branch) => {
                 open_upstream_dialog(self.store.clone(), branch.clone(), window, cx);
             }
