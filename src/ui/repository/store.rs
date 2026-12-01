@@ -5,6 +5,7 @@ mod diff;
 mod file_view;
 mod operations;
 mod preview;
+mod rejected_push;
 mod remotes;
 mod search;
 
@@ -24,6 +25,7 @@ pub use preview::{
     ClipboardForm, FilePreview, PreviewContent, PreviewImage, PreviewSide, VersionSide,
     copy_support, forget_opened_files,
 };
+pub use rejected_push::RejectedPush;
 pub use search::CommitSearch;
 
 use commit_files::CommitFiles;
@@ -52,10 +54,6 @@ pub enum StoreEvent {
     DiffOpened,
     MessageEditRequested(String),
     UpstreamNeeded(String),
-    PushRejected {
-        target: PushTarget,
-        set_upstream: bool,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +107,7 @@ pub struct RepositoryStore {
     undo_stack: Vec<UndoableAction>,
     redo_stack: Vec<UndoableAction>,
     commit_summary: String,
+    rejected_push: Option<RejectedPush>,
 }
 
 impl EventEmitter<StoreEvent> for RepositoryStore {}
@@ -140,6 +139,7 @@ impl RepositoryStore {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             commit_summary: String::new(),
+            rejected_push: None,
         };
         store.refresh(cx);
         store
@@ -334,6 +334,13 @@ impl RepositoryStore {
     fn apply(&mut self, snapshot: Snapshot) {
         self.snapshot_revisions = self.snapshot_revisions.after(&self.snapshot, &snapshot);
         self.snapshot = Arc::new(snapshot);
+        if self
+            .rejected_push
+            .as_ref()
+            .is_some_and(|rejected| rejected.is_settled_by(&self.snapshot))
+        {
+            self.rejected_push = None;
+        }
         if std::mem::take(&mut self.select_head_after_refresh)
             && let Some(head) = self.snapshot.head_id.clone()
         {
