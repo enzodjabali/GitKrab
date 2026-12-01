@@ -91,7 +91,7 @@ fn build_todo(steps: &[RebaseStep]) -> String {
                 let file = message_file(index);
                 todo.push_str(&format!("pick {commit}\n"));
                 todo.push_str(&format!(
-                    "exec git commit --amend --quiet --file \"$(git rev-parse --git-path {MESSAGES_DIRECTORY}/{file})\"\n"
+                    "exec git commit --amend --allow-empty --quiet --file \"$(git rev-parse --git-path {MESSAGES_DIRECTORY}/{file})\"\n"
                 ));
             }
         }
@@ -145,6 +145,27 @@ mod tests {
             "With a body."
         );
         assert_eq!(test.read("c.txt"), "c");
+    }
+
+    #[test]
+    fn rewords_a_commit_without_changes() {
+        let test = TestRepository::new();
+        let base = test.commit_file("a.txt", "a", "First");
+        test.git(&["commit", "--quiet", "--allow-empty", "--message", "Empty"]);
+        let empty = test.repository.head_id().unwrap();
+        let third = test.commit_file("c.txt", "c", "Third");
+        let reworded = RebaseStep {
+            commit: empty,
+            action: RebaseAction::Reword,
+            message: "Empty, reworded".to_string(),
+        };
+
+        test.repository
+            .rebase_interactively(Some(&base), &[reworded, step(&third, RebaseAction::Pick)])
+            .unwrap();
+
+        assert_eq!(test.repository.pending_operation(), None);
+        assert_eq!(summaries(&test), vec!["First", "Empty, reworded", "Third"]);
     }
 
     #[test]

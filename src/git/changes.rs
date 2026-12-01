@@ -367,7 +367,7 @@ impl Repository {
                         .to_string(),
                 ));
             }
-            Some(_) => command.arg("--amend"),
+            Some(_) => command.args(["--amend", "--allow-empty"]),
             None => command,
         };
         command.input(message).run()
@@ -380,7 +380,15 @@ impl Repository {
 
     pub fn amend_message(&self, message: &str) -> GitResult<()> {
         self.git()
-            .args(["commit", "--quiet", "--amend", "--only", "--file", "-"])
+            .args([
+                "commit",
+                "--quiet",
+                "--amend",
+                "--only",
+                "--allow-empty",
+                "--file",
+                "-",
+            ])
             .input(message)
             .run()
     }
@@ -1508,6 +1516,73 @@ mod tests {
         assert!(error.to_string().contains("nothing was amended"), "{error}");
         assert_eq!(test.git(&["rev-parse", "HEAD"]).trim(), first);
         assert_eq!(test.repository.head_message().unwrap(), "First");
+        assert_eq!(paths(&status(&test).staged), vec!["a.txt"]);
+    }
+
+    #[test]
+    fn amends_a_commit_whose_changes_were_all_taken_back() {
+        let test = TestRepository::new();
+        let first = test.commit_file("all/ong-tcs.yaml", "replicas: 1\n", "First");
+        let amended = test.commit_file("all/ong-tcs.yaml", "replicas: 2\n", "Update");
+        test.write("all/ong-tcs.yaml", "replicas: 1\n");
+        test.repository
+            .stage(&["all/ong-tcs.yaml".to_string()])
+            .unwrap();
+
+        test.repository
+            .commit("Update, amended", Some(&amended))
+            .unwrap();
+
+        let head = test.repository.head_id().unwrap();
+        assert_ne!(head, amended);
+        assert_eq!(test.git(&["rev-parse", "HEAD~1"]).trim(), first);
+        assert_eq!(test.repository.head_message().unwrap(), "Update, amended");
+        assert!(
+            test.git(&["diff", "--name-only", "HEAD~1", "HEAD"])
+                .is_empty()
+        );
+        assert!(status(&test).is_clean());
+    }
+
+    #[test]
+    fn amends_a_commit_without_changes() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["commit", "--quiet", "--allow-empty", "--message", "Empty"]);
+        let amended = test.repository.head_id().unwrap();
+
+        test.repository
+            .commit("Empty, reworded", Some(&amended))
+            .unwrap();
+
+        assert_eq!(test.repository.head_message().unwrap(), "Empty, reworded");
+        assert_eq!(test.git(&["rev-list", "--count", "HEAD"]).trim(), "2");
+    }
+
+    #[test]
+    fn refuses_a_new_commit_without_changes() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+
+        assert!(test.repository.commit("Nothing", None).is_err());
+        assert_eq!(test.repository.head_id(), Some(first));
+    }
+
+    #[test]
+    fn updates_the_message_of_a_commit_without_changes() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.git(&["commit", "--quiet", "--allow-empty", "--message", "Empty"]);
+        test.write("a.txt", "a changed\n");
+        test.repository.stage(&["a.txt".to_string()]).unwrap();
+
+        test.repository.amend_message("Empty, reworded").unwrap();
+
+        assert_eq!(test.repository.head_message().unwrap(), "Empty, reworded");
+        assert!(
+            test.git(&["diff", "--name-only", "HEAD~1", "HEAD"])
+                .is_empty()
+        );
         assert_eq!(paths(&status(&test).staged), vec!["a.txt"]);
     }
 
