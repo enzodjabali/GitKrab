@@ -36,6 +36,8 @@ pub struct Preferences {
     pub auto_fetch_minutes: u32,
     pub show_sidebar: bool,
     pub show_details: bool,
+    pub sidebar_width: Option<u32>,
+    pub details_width: Option<u32>,
 }
 
 impl Default for Preferences {
@@ -45,6 +47,8 @@ impl Default for Preferences {
             auto_fetch_minutes: 5,
             show_sidebar: true,
             show_details: true,
+            sidebar_width: None,
+            details_width: None,
         }
     }
 }
@@ -764,6 +768,23 @@ mod tests {
 
         assert_eq!(settings.preferences, Preferences::default());
         assert_eq!(settings.preferences.auto_fetch_minutes, 5);
+    }
+
+    #[test]
+    fn keeps_the_side_panel_widths_across_restarts() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"preferences":{"appearance":"dark","show_sidebar":true}}"#)
+                .unwrap();
+        assert_eq!(settings.preferences.sidebar_width, None);
+        assert_eq!(settings.preferences.details_width, None);
+
+        let mut settings = settings;
+        settings.preferences.sidebar_width = Some(214);
+        settings.preferences.details_width = Some(402);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.preferences.sidebar_width, Some(214));
+        assert_eq!(loaded.preferences.details_width, Some(402));
     }
 
     #[test]
