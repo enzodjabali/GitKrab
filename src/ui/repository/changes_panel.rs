@@ -22,7 +22,7 @@ use crate::ui::dialog::destructive_footer;
 use crate::ui::repository::file_list::{file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
 use crate::ui::repository::menus::file_view_items;
-use crate::ui::repository::store::{DiffSource, RepositoryStore, StoreEvent};
+use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection, StoreEvent};
 use crate::ui::segmented::SegmentedControl;
 
 const ROW_GROUP: &str = "change-row";
@@ -50,6 +50,7 @@ pub struct ChangesPanel {
     staged_collapsed: HashSet<String>,
     unstaged: Vec<FileRow>,
     staged: Vec<FileRow>,
+    listed_revision: Option<usize>,
     unstaged_scroll: UniformListScrollHandle,
     staged_scroll: UniformListScrollHandle,
     summary: Entity<InputState>,
@@ -70,7 +71,7 @@ impl ChangesPanel {
         let subscriptions = vec![
             cx.observe_in(&store, window, |panel, _, window, cx| {
                 panel.leave_amending_when_head_moves(window, cx);
-                panel.rebuild(cx);
+                panel.follow_store(cx);
             }),
             cx.subscribe_in(&store, window, Self::on_store_event),
             cx.subscribe_in(&summary, window, Self::on_summary_event),
@@ -83,6 +84,7 @@ impl ChangesPanel {
             staged_collapsed: HashSet::new(),
             unstaged: Vec::new(),
             staged: Vec::new(),
+            listed_revision: None,
             unstaged_scroll: UniformListScrollHandle::new(),
             staged_scroll: UniformListScrollHandle::new(),
             summary,
@@ -91,8 +93,19 @@ impl ChangesPanel {
             draft: None,
             _subscriptions: subscriptions,
         };
-        panel.rebuild(cx);
+        panel.follow_store(cx);
         panel
+    }
+
+    fn follow_store(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let revision = store.snapshot_revisions().status;
+        let shown = *store.selection() == Selection::WorkingTree;
+        if shown && self.listed_revision != Some(revision) {
+            self.listed_revision = Some(revision);
+            self.rebuild(cx);
+        }
+        cx.notify();
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {

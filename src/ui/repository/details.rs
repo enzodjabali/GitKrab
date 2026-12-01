@@ -46,6 +46,7 @@ pub struct DetailsPanel {
     mode: FileListMode,
     collapsed: HashSet<String>,
     files: Vec<ListedFile>,
+    listed: Option<(Selection, usize)>,
     editor: Option<MessageEditor>,
     scroll_handle: UniformListScrollHandle,
     _subscription: Subscription,
@@ -53,18 +54,41 @@ pub struct DetailsPanel {
 
 impl DetailsPanel {
     pub fn new(store: Entity<RepositoryStore>, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&store, |panel, _, cx| panel.rebuild(cx));
+        let subscription = cx.observe(&store, |panel, _, cx| panel.follow_store(cx));
         let mut panel = Self {
             store,
             mode: FileListMode::default(),
             collapsed: HashSet::new(),
             files: Vec::new(),
+            listed: None,
             editor: None,
             scroll_handle: UniformListScrollHandle::new(),
             _subscription: subscription,
         };
-        panel.rebuild(cx);
+        panel.follow_store(cx);
         panel
+    }
+
+    fn follow_store(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let listed = (store.selection().clone(), store.commit_changes_revision());
+        if self.listed.as_ref() != Some(&listed) {
+            self.listed = Some(listed);
+            self.rebuild(cx);
+        }
+        let selected = self
+            .store
+            .read(cx)
+            .selected_commit()
+            .map(|commit| commit.id.as_str());
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| Some(editor.commit.as_str()) != selected)
+        {
+            self.editor = None;
+        }
+        cx.notify();
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -86,14 +110,6 @@ impl DetailsPanel {
             Selection::WorkingTree | Selection::Nothing => {}
         }
         self.files = files;
-        let selected = store.selected_commit().map(|commit| commit.id.as_str());
-        if self
-            .editor
-            .as_ref()
-            .is_some_and(|editor| Some(editor.commit.as_str()) != selected)
-        {
-            self.editor = None;
-        }
         cx.notify();
     }
 
