@@ -11,6 +11,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
+use crate::avatars::Forge;
 use crate::git::{FileRevision, short_id};
 use crate::theme::Palette;
 use crate::time::{now, relative_time};
@@ -52,11 +53,19 @@ impl FileHistoryList {
             _ => None,
         };
         let current_time = now();
+        let forge = Forge::of_remotes(&store.snapshot().remotes);
         range
             .filter_map(|index| {
                 let revision = revisions.get(index)?;
                 let selected = shown == Some(revision.commit.id.as_str());
-                Some(self.render_row(index, revision, selected, current_time, &palette, cx))
+                Some(self.render_row(
+                    index,
+                    revision,
+                    selected,
+                    (current_time, forge.as_ref()),
+                    &palette,
+                    cx,
+                ))
             })
             .collect()
     }
@@ -66,7 +75,7 @@ impl FileHistoryList {
         index: usize,
         revision: &FileRevision,
         selected: bool,
-        current_time: i64,
+        (current_time, forge): (i64, Option<&Forge>),
         palette: &Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -83,7 +92,11 @@ impl FileHistoryList {
             .cursor_pointer()
             .when(selected, |row| row.bg(palette.selection))
             .when(!selected, |row| row.hover(move |row| row.bg(hover)))
-            .child(Avatar::new(commit.author_email.clone()).diameter(px(26.)))
+            .child(
+                Avatar::new(commit.author_email.clone())
+                    .commit(forge.cloned(), commit.id.clone())
+                    .diameter(px(26.)),
+            )
             .child(
                 v_flex()
                     .flex_1()

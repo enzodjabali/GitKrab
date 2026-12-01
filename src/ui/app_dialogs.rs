@@ -2,6 +2,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::{App, IntoElement, ParentElement, Styled, Window, div, px};
 
@@ -91,6 +92,15 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
                 )
             },
         );
+        let remote_avatars = Switch::new("remote-avatars")
+            .cursor_pointer()
+            .checked(preferences.show_remote_avatars)
+            .on_click(|shown, _, cx| {
+                let shown = *shown;
+                SettingsStore::update_preferences(cx, |preferences| {
+                    preferences.show_remote_avatars = shown;
+                });
+            });
         dialog
             .title_with_close("Preferences")
             .width(px(PREFERENCES_WIDTH))
@@ -107,6 +117,12 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
                         "Fetch automatically",
                         "How often remotes are fetched in the background.",
                         auto_fetch,
+                        &palette,
+                    ))
+                    .child(setting(
+                        "Show avatars from the remote and Gravatar",
+                        "Pictures of commit authors come from the repository's host, GitHub and Gravatar. When off, no request is made.",
+                        remote_avatars,
                         &palette,
                     ))
                     .child(setting(

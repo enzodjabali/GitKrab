@@ -20,7 +20,7 @@ use gpui_kit::{
     anchored, canvas, deferred, div, point, px, uniform_list,
 };
 
-use crate::avatars::AvatarStore;
+use crate::avatars::{AuthorOrigin, AvatarStore, Forge};
 use crate::git::{ChangeKind, Commit, WorkingStatus};
 use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
@@ -543,6 +543,7 @@ impl GraphView {
         let listed = self.label_list.shown().map(|shown| shown.index);
         let list_room = window.viewport_size().height - px(WINDOW_MARGIN * 2.);
         let summary_focused = self.summary_input.focus_handle(cx).is_focused(window);
+        let forge = Forge::of_remotes(&snapshot.remotes);
         range
             .filter_map(|index| {
                 let row = snapshot.rows.get(index)?;
@@ -552,8 +553,14 @@ impl GraphView {
                     search.is_active() && !row.id().is_some_and(|id| search.contains(id));
                 content.list_room = (listed == Some(index)).then_some(list_room);
                 content.dotted = working_line.and_then(|line| line.segment(index));
-                if let NodeKind::Author(email, image) = &mut content.node {
-                    *image = AvatarStore::for_email(email, NODE_AVATAR_DIAMETER, cx);
+                if let (NodeKind::Author(email, image), Some(commit)) =
+                    (&mut content.node, row.id())
+                {
+                    let origin = AuthorOrigin {
+                        forge: forge.as_ref(),
+                        commit,
+                    };
+                    *image = AvatarStore::for_author(email, Some(origin), NODE_AVATAR_DIAMETER, cx);
                 }
                 let summary_field = matches!(row, HistoryRow::WorkingTree)
                     .then(|| self.render_summary_field(index, summary_focused, &palette, cx));

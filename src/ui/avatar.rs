@@ -5,7 +5,7 @@ use gpui_kit::{
     Window, canvas, fill, hsla, point, px, size,
 };
 
-use crate::avatars::AvatarStore;
+use crate::avatars::{AuthorOrigin, AvatarStore, Forge};
 use crate::settings::Profile;
 use crate::theme::Palette;
 
@@ -87,7 +87,7 @@ pub fn paint_avatar(
 }
 
 enum Picture {
-    Author,
+    Author(Option<(Option<Forge>, String)>),
     Profile(Option<String>),
     Image(Option<Arc<RenderImage>>),
 }
@@ -104,12 +104,17 @@ impl Avatar {
         Self {
             seed: seed.into(),
             diameter: px(28.),
-            picture: Picture::Author,
+            picture: Picture::Author(None),
         }
     }
 
     pub fn profile(profile: &Profile) -> Self {
         Self::new(profile.git_email.clone()).profile_file(profile.avatar.clone())
+    }
+
+    pub fn commit(mut self, forge: Option<Forge>, commit: impl Into<String>) -> Self {
+        self.picture = Picture::Author(Some((forge, commit.into())));
+        self
     }
 
     pub fn profile_file(mut self, file: Option<String>) -> Self {
@@ -133,7 +138,13 @@ impl RenderOnce for Avatar {
         let background = Palette::of(cx).avatar;
         let diameter = f32::from(self.diameter);
         let image = match self.picture {
-            Picture::Author => AvatarStore::for_email(&self.seed, diameter, cx),
+            Picture::Author(origin) => {
+                let origin = origin.as_ref().map(|(forge, commit)| AuthorOrigin {
+                    forge: forge.as_ref(),
+                    commit,
+                });
+                AvatarStore::for_author(&self.seed, origin, diameter, cx)
+            }
             Picture::Profile(file) => {
                 file.and_then(|file| AvatarStore::profile_image(&file, diameter, cx))
             }
