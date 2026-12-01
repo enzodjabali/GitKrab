@@ -44,6 +44,8 @@ jobs:
 
       - name: Build and Push the Image
         uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           build-args: VERSION=${{ env.VERSION }}
@@ -104,7 +106,7 @@ jobs:
       - name: Keep the Package
         uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.architecture }}
+          name: package-linux-${{ matrix.architecture }}
           path: dist/*.deb
           if-no-files-found: error
 
@@ -128,7 +130,7 @@ jobs:
       - name: Keep the Installer
         uses: actions/upload-artifact@v4
         with:
-          name: windows
+          name: package-windows
           path: dist/*.exe
           if-no-files-found: error
 
@@ -150,7 +152,7 @@ jobs:
       - name: Keep the Disk Image
         uses: actions/upload-artifact@v4
         with:
-          name: macos
+          name: package-macos
           path: dist/*.dmg
           if-no-files-found: error
 
@@ -161,7 +163,7 @@ jobs:
       - linux
       - windows
       - macos
-    if: always() && needs.notes.result == 'success'
+    if: always() && (needs.notes.result == 'success' || github.ref_type != 'tag')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -169,10 +171,12 @@ jobs:
       - name: Collect the Packages
         uses: actions/download-artifact@v4
         with:
+          pattern: package-*
           path: dist
           merge-multiple: true
 
       - name: Attach the Packages to the Release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$VERSION" dist/* --clobber --repo "$GITHUB_REPOSITORY"
