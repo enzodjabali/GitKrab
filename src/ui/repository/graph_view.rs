@@ -29,7 +29,7 @@ use crate::ui::repository::graph_canvas::{
     BAND_INSET, GraphColumn, NodeKind, ROW_HEIGHT, RowPainter,
 };
 use crate::ui::repository::label_list::{
-    CLOSE_DELAY, LabelList, LabelRow, OPEN_DELAY, Timer, remotes_tooltip, trailing_icons,
+    LabelList, LabelRow, Pending, remotes_tooltip, trailing_icons,
 };
 use crate::ui::repository::menus::{
     branch_menu, commit_menu, remote_branch_menu, stash_menu, tag_menu, working_tree_menu,
@@ -66,7 +66,7 @@ pub struct GraphView {
     search_is_open: bool,
     pending_search: Option<Task<()>>,
     label_list: LabelList,
-    label_list_timer: Option<Task<()>>,
+    label_list_change: Option<Task<()>>,
     label_menu: Option<LabelMenu>,
     _subscriptions: Vec<Subscription>,
 }
@@ -106,7 +106,7 @@ impl GraphView {
             search_is_open: false,
             pending_search: None,
             label_list: LabelList::default(),
-            label_list_timer: None,
+            label_list_change: None,
             label_menu: None,
             _subscriptions: subscriptions,
         }
@@ -286,49 +286,36 @@ impl GraphView {
     }
 
     fn point_labels(&mut self, row: LabelRow, hovered: bool, cx: &mut Context<Self>) {
-        let timer = self.label_list.point_labels(row, hovered);
-        self.start_label_timer(timer, cx);
+        let pending = self.label_list.point_labels(row, hovered);
+        self.schedule_label_change(pending, cx);
     }
 
     fn press_labels(&mut self, pressed: bool, cx: &mut Context<Self>) {
-        let timer = self.label_list.press_labels(pressed);
-        self.start_label_timer(timer, cx);
+        let pending = self.label_list.press_labels(pressed);
+        self.schedule_label_change(pending, cx);
     }
 
     fn point_label_list(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        let timer = self.label_list.point_list(hovered);
-        self.start_label_timer(timer, cx);
+        let pending = self.label_list.point_list(hovered);
+        self.schedule_label_change(pending, cx);
     }
 
-    fn start_label_timer(&mut self, timer: Timer, cx: &mut Context<Self>) {
-        self.label_list_timer = match timer {
-            Timer::Open => Some(Self::change_labels_after(
-                OPEN_DELAY,
-                LabelList::show_pointed,
-                cx,
-            )),
-            Timer::Close => Some(Self::change_labels_after(
-                CLOSE_DELAY,
-                LabelList::close_unless_held,
-                cx,
-            )),
-            Timer::Stop => None,
+    fn schedule_label_change(&mut self, pending: Pending, cx: &mut Context<Self>) {
+        let change: fn(&mut LabelList) = match pending {
+            Pending::Open => LabelList::show_pointed,
+            Pending::Close => LabelList::close_unless_held,
+            Pending::Stop => {
+                self.label_list_change = None;
+                return;
+            }
         };
-    }
-
-    fn change_labels_after(
-        delay: Duration,
-        change: fn(&mut LabelList),
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
-        cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(delay).await;
+        self.label_list_change = Some(cx.spawn(async move |view, cx| {
             view.update(cx, |view, cx| {
                 change(&mut view.label_list);
                 cx.notify();
             })
             .ok();
-        })
+        }));
     }
 
     fn dismiss_label_list(&mut self, cx: &mut Context<Self>) {
@@ -336,7 +323,7 @@ impl GraphView {
             cx.notify();
         }
         self.label_list.dismiss();
-        self.label_list_timer = None;
+        self.label_list_change = None;
     }
 
     fn open_label_menu(
@@ -365,8 +352,8 @@ impl GraphView {
             previous_focus,
             _dismissed: dismissed,
         });
-        let timer = self.label_list.set_menu_open(true);
-        self.start_label_timer(timer, cx);
+        let pending = self.label_list.set_menu_open(true);
+        self.schedule_label_change(pending, cx);
         cx.notify();
     }
 
@@ -377,8 +364,8 @@ impl GraphView {
         {
             previous_focus.focus(window, cx);
         }
-        let timer = self.label_list.set_menu_open(false);
-        self.start_label_timer(timer, cx);
+        let pending = self.label_list.set_menu_open(false);
+        self.schedule_label_change(pending, cx);
         cx.notify();
     }
 
@@ -416,7 +403,7 @@ impl GraphView {
         });
         if moved {
             self.label_list.dismiss();
-            self.label_list_timer = None;
+            self.label_list_change = None;
         }
         let listed = self.label_list.shown().map(|shown| shown.index);
         let list_room = window.viewport_size().height - px(WINDOW_MARGIN * 2.);
