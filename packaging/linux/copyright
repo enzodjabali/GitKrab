@@ -1,8 +1,8 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: Gitrsui
-Upstream-Contact: Enzo DJABALI <enzo.djabali@giepointvision.fr>
+Upstream-Name: GitKrab
+Upstream-Contact: edj-labs
 
 Files: *
-Copyright: 2026 Enzo DJABALI
+Copyright: 2026 edj-labs
 License: proprietary
  All rights reserved.

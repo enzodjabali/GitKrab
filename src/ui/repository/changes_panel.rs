@@ -10,13 +10,13 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, Focusable, Hsla, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus};
-use crate::theme::Palette;
+use crate::theme::{ActionColors, Palette};
 use crate::ui::clickable::Clickable;
 use crate::ui::dialog::destructive_footer;
 use crate::ui::repository::file_list::{file_row, folder_row};
@@ -494,6 +494,10 @@ impl ChangesPanel {
                 self.staged_scroll.clone(),
             ),
         };
+        let colors = match area {
+            Area::Unstaged => palette.stage,
+            Area::Staged => palette.unstage,
+        };
         let store = self.store.clone();
         v_flex()
             .flex_1()
@@ -514,13 +518,9 @@ impl ChangesPanel {
                         Button::new(button)
                             .small()
                             .outline()
-                            .custom(match area {
-                                Area::Unstaged => {
-                                    tinted_button(palette.stage, palette.stage_text, cx)
-                                }
-                                Area::Staged => {
-                                    tinted_button(palette.unstage, palette.unstage_text, cx)
-                                }
+                            .custom(tinted_button(colors, cx))
+                            .when(count > 0, |button| {
+                                button.bg(colors.fill).border_color(colors.border)
                             })
                             .label(button)
                             .clickable_when(count > 0)
@@ -808,12 +808,12 @@ fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: 
     });
 }
 
-fn tinted_button(color: Hsla, text: Hsla, cx: &App) -> ButtonCustomVariant {
+fn tinted_button(colors: ActionColors, cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
-        .color(color)
-        .foreground(text)
-        .hover(color.opacity(0.3))
-        .active(color.opacity(0.4))
+        .color(colors.border)
+        .foreground(colors.text)
+        .hover(colors.hovered())
+        .active(colors.pressed())
 }
 
 #[cfg(test)]

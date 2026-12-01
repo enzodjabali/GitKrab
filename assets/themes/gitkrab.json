@@ -1,8 +1,8 @@
 {
-  "name": "Gitrsui",
+  "name": "GitKrab",
   "themes": [
     {
-      "name": "Gitrsui Dark",
+      "name": "GitKrab Dark",
       "mode": "dark",
       "font.size": 14,
       "mono_font.size": 14,
@@ -160,7 +160,7 @@
       }
     },
     {
-      "name": "Gitrsui Light",
+      "name": "GitKrab Light",
       "mode": "light",
       "font.size": 14,
       "mono_font.size": 14,

@@ -28,11 +28,13 @@ use crate::ui::folder_browser::pick_save_path;
 use crate::ui::repository::blame_view::BlameView;
 use crate::ui::repository::file_history::FileHistoryList;
 use crate::ui::repository::file_list::{change_color, change_icon};
-use crate::ui::repository::file_preview::{SAVE_LABEL, notice, render_file_preview, side_caption};
+use crate::ui::repository::file_preview::{
+    VERSION_LABELS, VersionLabels, notice, render_file_preview, side_caption,
+};
 use crate::ui::repository::pdf_view::PdfView;
 use crate::ui::repository::store::{
-    CLIPBOARD_HOLDS_IMAGES, ClipboardForm, DiffSource, FilePreview, FileView, PreviewContent,
-    PreviewSide, RepositoryStore, VersionSide,
+    ClipboardForm, DiffSource, FilePreview, FileView, PreviewContent, PreviewSide, RepositoryStore,
+    VersionSide, copy_support,
 };
 use crate::ui::segmented::SegmentedControl;
 
@@ -909,7 +911,7 @@ impl DiffPanel {
                 &name,
                 &self.store,
                 &palette,
-                &|side, shown, save_label| self.version_action(side, shown, save_label, cx),
+                &|side, shown, labels| self.version_action(side, shown, labels, cx),
             ),
             None => div().into_any_element(),
         }
@@ -1005,7 +1007,13 @@ impl DiffPanel {
             .on_click(cx.listener(move |panel, _, _, cx| panel.copy_version(side, form, cx)))
     }
 
-    fn save_button(&self, side: VersionSide, label: &'static str, cx: &Context<Self>) -> Button {
+    fn save_button(
+        &self,
+        side: VersionSide,
+        label: &'static str,
+        missing_package: Option<&'static str>,
+        cx: &Context<Self>,
+    ) -> Button {
         let id = match side {
             VersionSide::Before => "save-before",
             VersionSide::After => "save-after",
@@ -1015,6 +1023,11 @@ impl DiffPanel {
             .small()
             .icon(IconName::Download)
             .label(label)
+            .when_some(missing_package, |button, package| {
+                button.tooltip(format!(
+                    "Install the {package} package to copy images and files to the clipboard"
+                ))
+            })
             .on_click(cx.listener(move |panel, _, window, cx| panel.save_version(side, window, cx)))
     }
 
@@ -1022,18 +1035,22 @@ impl DiffPanel {
         &self,
         side: VersionSide,
         shown: &PreviewSide,
-        save_label: &'static str,
+        labels: VersionLabels,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         self.compared_version(side, cx)?;
-        match shown.content {
-            PreviewContent::Unreadable(_) => None,
-            PreviewContent::Image(_) if CLIPBOARD_HOLDS_IMAGES => Some(
-                self.copy_button(side, ClipboardForm::Image, "Copy", cx)
-                    .into_any_element(),
-            ),
-            _ => Some(self.save_button(side, save_label, cx).into_any_element()),
+        if matches!(shown.content, PreviewContent::Unreadable(_)) {
+            return None;
         }
+        let support = copy_support();
+        Some(match support.form(&shown.content) {
+            Some(form) => self
+                .copy_button(side, form, labels.copy, cx)
+                .into_any_element(),
+            None => self
+                .save_button(side, labels.save, support.missing_package, cx)
+                .into_any_element(),
+        })
     }
 
     fn shows_text_versions(&self, cx: &Context<Self>) -> bool {
@@ -1154,7 +1171,7 @@ impl DiffPanel {
         let Some((version, side)) = self.chosen_side(preview) else {
             return div().into_any_element();
         };
-        let action = self.version_action(version, side, SAVE_LABEL, cx);
+        let action = self.version_action(version, side, VERSION_LABELS, cx);
         let body = match (&side.content, &self.document) {
             (PreviewContent::Document(_), Some((_, view))) => view.clone().into_any_element(),
             (content, _) => h_flex()

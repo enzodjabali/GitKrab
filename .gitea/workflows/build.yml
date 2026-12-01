@@ -23,7 +23,7 @@ jobs:
           docker_registry: packages.in.pointvision.fr
           docker_username: ${{ secrets.REGISTRY_USERNAME }}
           docker_password: ${{ secrets.REGISTRY_PASSWORD }}
-          image_name: pointvision/gitrsui
+          image_name: pointvision/gitkrab
           image_tag: ${{ github.ref_name }}
           args: --build-arg VERSION='${{ github.ref_name }}'
           autotag: false
@@ -65,7 +65,7 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build the Package
-        run: packaging/linux/build-deb.sh "$VERSION" ${{ matrix.architecture }} target/${{ matrix.target }}/release/gitrsui dist
+        run: packaging/linux/build-deb.sh "$VERSION" ${{ matrix.architecture }} target/${{ matrix.target }}/release/gitkrab dist
 
       - name: Upload the Package to the Release
         env:

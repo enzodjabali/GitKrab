@@ -455,7 +455,7 @@ mod tests {
         assert!(!Repository::is_valid_branch_name("-main"));
         assert!(!Repository::is_valid_branch_name("@"));
 
-        let parent = std::env::temp_dir().join(format!("gitrsui-cleanup-{}", std::process::id()));
+        let parent = std::env::temp_dir().join(format!("gitkrab-cleanup-{}", std::process::id()));
         let fresh = parent.join("fresh");
         let empty = parent.join("empty");
         std::fs::create_dir_all(empty.join(".git")).unwrap();
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn validates_the_target_folder() {
-        let parent = std::env::temp_dir().join(format!("gitrsui-target-{}", std::process::id()));
+        let parent = std::env::temp_dir().join(format!("gitkrab-target-{}", std::process::id()));
         std::fs::create_dir_all(parent.join("taken")).unwrap();
         std::fs::write(parent.join("taken").join("file"), "").unwrap();
         std::fs::create_dir_all(parent.join("empty")).unwrap();

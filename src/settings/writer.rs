@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn flushing_waits_until_the_last_settings_are_on_disk() {
         let directory =
-            std::env::temp_dir().join(format!("gitrsui-settings-writer-{}", std::process::id()));
+            std::env::temp_dir().join(format!("gitkrab-settings-writer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let path = directory.join("settings.json");
         let target = path.clone();

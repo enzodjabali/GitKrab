@@ -123,7 +123,7 @@ mod tests {
 
     impl Machine {
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("gitrsui-{name}-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("gitkrab-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             Self { root }
         }

@@ -3,9 +3,9 @@ use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Window, rgb};
 
 use crate::settings::Appearance;
 
-const THEME_FILE: &str = include_str!("../assets/themes/gitrsui.json");
-const DARK_THEME: &str = "Gitrsui Dark";
-const LIGHT_THEME: &str = "Gitrsui Light";
+const THEME_FILE: &str = include_str!("../assets/themes/gitkrab.json");
+const DARK_THEME: &str = "GitKrab Dark";
+const LIGHT_THEME: &str = "GitKrab Light";
 const MONO_REFERENCE_REM: f32 = 16.;
 const LANE_COLORS: [u32; 10] = [
     0x15a0bf, 0x0669f7, 0x8e00c2, 0xc517b6, 0xd90171, 0xcd0101, 0xf25d2e, 0xf2ca33, 0x7bd938,
@@ -30,10 +30,8 @@ pub struct Palette {
     pub accent: Hsla,
     pub avatar: Hsla,
     pub danger: Hsla,
-    pub stage: Hsla,
-    pub stage_text: Hsla,
-    pub unstage: Hsla,
-    pub unstage_text: Hsla,
+    pub stage: ActionColors,
+    pub unstage: ActionColors,
     pub added: Hsla,
     pub modified: Hsla,
     pub renamed: Hsla,
@@ -42,6 +40,31 @@ pub struct Palette {
     pub text_strong: Hsla,
     pub text_muted: Hsla,
     pub lanes: [Hsla; LANE_COLORS.len()],
+}
+
+#[derive(Clone, Copy)]
+pub struct ActionColors {
+    pub fill: Hsla,
+    pub border: Hsla,
+    pub text: Hsla,
+}
+
+impl ActionColors {
+    fn new(fill: u32, border: u32, text: u32) -> Self {
+        Self {
+            fill: rgb(fill).into(),
+            border: rgb(border).into(),
+            text: rgb(text).into(),
+        }
+    }
+
+    pub fn hovered(&self) -> Hsla {
+        mix(self.fill, self.border, 0.25)
+    }
+
+    pub fn pressed(&self) -> Hsla {
+        mix(self.fill, self.border, 0.45)
+    }
 }
 
 impl Global for Palette {}
@@ -73,10 +96,8 @@ impl Palette {
             accent: rgb(0x4fb6d6).into(),
             avatar: rgb(0x1c1e23).into(),
             danger: rgb(0xe5675c).into(),
-            stage: rgb(0x3dd16b).into(),
-            stage_text: rgb(0x6ad485).into(),
-            unstage: rgb(0xf04c56).into(),
-            unstage_text: rgb(0xf2737a).into(),
+            stage: ActionColors::new(0x3a5044, 0x5f9d6e, 0xd3e0d7),
+            unstage: ActionColors::new(0x543a40, 0xa4575b, 0xe3d3d6),
             added: rgb(0x58b96a).into(),
             modified: rgb(0xde9b43).into(),
             renamed: rgb(0x5aa0e6).into(),
@@ -106,10 +127,8 @@ impl Palette {
             accent: rgb(0x0f7fa3).into(),
             avatar: rgb(0x2b2f36).into(),
             danger: rgb(0xc93c32).into(),
-            stage: rgb(0x1f9d45).into(),
-            stage_text: rgb(0x17703a).into(),
-            unstage: rgb(0xd23a43).into(),
-            unstage_text: rgb(0xa8232b).into(),
+            stage: ActionColors::new(0xdcefe1, 0x4c9a61, 0x1d5e30),
+            unstage: ActionColors::new(0xf6dfe1, 0xc45a60, 0x7d2930),
             added: rgb(0x2f8545).into(),
             modified: rgb(0xb5741d).into(),
             renamed: rgb(0x2a6fbd).into(),

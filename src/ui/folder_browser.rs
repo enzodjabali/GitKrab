@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn lists_folders_sorted_and_marks_repositories() {
-        let root = std::env::temp_dir().join(format!("gitrsui-folders-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("gitkrab-folders-{}", std::process::id()));
         std::fs::create_dir_all(root.join("beta").join(GIT_DIRECTORY)).unwrap();
         std::fs::create_dir_all(root.join("Alpha")).unwrap();
         std::fs::create_dir_all(root.join(".hidden")).unwrap();
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn lists_the_wanted_files_after_the_folders() {
-        let root = std::env::temp_dir().join(format!("gitrsui-files-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("gitkrab-files-{}", std::process::id()));
         std::fs::create_dir_all(root.join("pictures")).unwrap();
         for file in ["b.PNG", "a.jpg", "notes.txt", ".hidden.png"] {
             std::fs::write(root.join(file), "").unwrap();

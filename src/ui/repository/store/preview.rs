@@ -14,6 +14,8 @@ use crate::git::{
     ChangeKind, Commit, FileChange, FileVersion, Repository, SaveTarget, Stash, VersionBytes,
 };
 use crate::pdf::Document;
+#[cfg(target_os = "linux")]
+use crate::system_clipboard::{put_file, put_image};
 
 use super::{DiffSource, RepositoryStore, StoreEvent};
 
@@ -21,7 +23,7 @@ const IMAGE_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
 const STASH_UNTRACKED_PARENT: usize = 2;
 const COPY_LIMIT: u64 = 64 * 1024 * 1024;
 
-pub const CLIPBOARD_HOLDS_IMAGES: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+const CLIPBOARD_HOLDS_IMAGES: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VersionSide {
@@ -33,6 +35,62 @@ pub enum VersionSide {
 pub enum ClipboardForm {
     Text,
     Image,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopySupport {
+    pub images: bool,
+    pub files: bool,
+    pub missing_package: Option<&'static str>,
+}
+
+impl CopySupport {
+    pub fn form(self, content: &PreviewContent) -> Option<ClipboardForm> {
+        match content {
+            PreviewContent::Unreadable(_) => None,
+            PreviewContent::Image(_) if self.images => Some(ClipboardForm::Image),
+            PreviewContent::Image(_) => None,
+            _ if self.files => Some(ClipboardForm::File),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn copy_support() -> CopySupport {
+    use crate::system_clipboard::Support;
+    match crate::system_clipboard::support() {
+        Support::Ready(_) => CopySupport {
+            images: true,
+            files: true,
+            missing_package: None,
+        },
+        Support::Missing { package } => CopySupport {
+            images: false,
+            files: false,
+            missing_package: Some(package),
+        },
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn copy_support() -> CopySupport {
+    CopySupport {
+        images: CLIPBOARD_HOLDS_IMAGES,
+        files: false,
+        missing_package: None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn put_image(_: Vec<u8>, _: &str, _: &SvgRenderer) -> Result<(), String> {
+    Err("Images cannot be copied here".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn put_file(_: &std::path::Path) -> Result<(), String> {
+    Err("Files cannot be copied here".to_string())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -330,24 +388,54 @@ fn decode_drawing(
     }
 }
 
+fn copy_version(
+    repository: &Repository,
+    version: &FileVersion,
+    form: ClipboardForm,
+    svg_renderer: &SvgRenderer,
+) -> Result<Option<ClipboardItem>, String> {
+    match form {
+        ClipboardForm::Text => clipboard_item(repository, version, form, COPY_LIMIT).map(Some),
+        ClipboardForm::Image if CLIPBOARD_HOLDS_IMAGES => {
+            clipboard_item(repository, version, form, COPY_LIMIT).map(Some)
+        }
+        ClipboardForm::Image => {
+            let bytes = read_for_copy(repository, version, COPY_LIMIT)?;
+            put_image(bytes, &version.path, svg_renderer).map(|()| None)
+        }
+        ClipboardForm::File => {
+            let copy = repository
+                .export_copy(version, &opened_files_folder())
+                .map_err(|error| format!("This version could not be copied: {error}"))?;
+            put_file(&copy).map(|()| None)
+        }
+    }
+}
+
+fn read_for_copy(
+    repository: &Repository,
+    version: &FileVersion,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    match repository.read_version(version, limit) {
+        Ok(VersionBytes {
+            bytes: Some(bytes), ..
+        }) => Ok(bytes),
+        Ok(VersionBytes { size, bytes: None }) => Err(format!(
+            "This version is too large to be copied ({})",
+            format_size(size)
+        )),
+        Err(error) => Err(format!("This version could not be read: {error}")),
+    }
+}
+
 fn clipboard_item(
     repository: &Repository,
     version: &FileVersion,
     form: ClipboardForm,
     limit: u64,
 ) -> Result<ClipboardItem, String> {
-    let bytes = match repository.read_version(version, limit) {
-        Ok(VersionBytes {
-            bytes: Some(bytes), ..
-        }) => bytes,
-        Ok(VersionBytes { size, bytes: None }) => {
-            return Err(format!(
-                "This version is too large to be copied ({})",
-                format_size(size)
-            ));
-        }
-        Err(error) => return Err(format!("This version could not be read: {error}")),
-    };
+    let bytes = read_for_copy(repository, version, limit)?;
     match form {
         ClipboardForm::Text => Ok(ClipboardItem::new_string(
             String::from_utf8_lossy(&bytes).into_owned(),
@@ -356,6 +444,7 @@ fn clipboard_item(
             Some(format) => Ok(ClipboardItem::new_image(&Image::from_bytes(format, bytes))),
             None => Err("This version is not an image that can be copied".to_string()),
         },
+        ClipboardForm::File => Err("This version cannot be copied as a file here".to_string()),
     }
 }
 
@@ -420,18 +509,20 @@ impl RepositoryStore {
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let repository = self.repository.clone();
+        let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |store, cx| {
-            let item = cx
-                .background_spawn(
-                    async move { clipboard_item(&repository, &version, form, COPY_LIMIT) },
-                )
+            let copied = cx
+                .background_spawn(async move {
+                    copy_version(&repository, &version, form, &svg_renderer)
+                })
                 .await;
             store
-                .update(cx, |_, cx| match item {
-                    Ok(item) => {
+                .update(cx, |_, cx| match copied {
+                    Ok(Some(item)) => {
                         cx.write_to_clipboard(item);
                         true
                     }
+                    Ok(None) => true,
                     Err(message) => {
                         cx.emit(StoreEvent::Failed(message.into()));
                         false
@@ -856,6 +947,51 @@ mod tests {
             panic!("the badge is copied as an image");
         };
         assert_eq!(image.format, gpui_kit::ImageFormat::Svg);
+    }
+
+    #[test]
+    fn copies_what_the_clipboard_of_the_system_can_hold() {
+        let picture = || {
+            PreviewContent::Image(PreviewImage {
+                image: Arc::new(RenderImage::new(vec![Frame::new(image::RgbaImage::new(
+                    1, 1,
+                ))])),
+                width: 1,
+                height: 1,
+            })
+        };
+        let everything = CopySupport {
+            images: true,
+            files: true,
+            missing_package: None,
+        };
+        let images_only = CopySupport {
+            files: false,
+            ..everything
+        };
+        let nothing = CopySupport {
+            images: false,
+            files: false,
+            missing_package: Some("wl-clipboard"),
+        };
+
+        assert_eq!(everything.form(&picture()), Some(ClipboardForm::Image));
+        assert_eq!(
+            everything.form(&PreviewContent::Binary),
+            Some(ClipboardForm::File)
+        );
+        assert_eq!(
+            everything.form(&PreviewContent::TooLarge),
+            Some(ClipboardForm::File)
+        );
+        assert_eq!(
+            everything.form(&PreviewContent::Unreadable("broken".to_string())),
+            None
+        );
+        assert_eq!(images_only.form(&picture()), Some(ClipboardForm::Image));
+        assert_eq!(images_only.form(&PreviewContent::Binary), None);
+        assert_eq!(nothing.form(&picture()), None);
+        assert_eq!(nothing.form(&PreviewContent::TooLarge), None);
     }
 
     #[test]
