@@ -180,6 +180,10 @@ impl RepositoryStore {
         &self.snapshot
     }
 
+    pub fn shared_snapshot(&self) -> &Arc<Snapshot> {
+        &self.snapshot
+    }
+
     pub fn snapshot_revisions(&self) -> SnapshotRevisions {
         self.snapshot_revisions
     }

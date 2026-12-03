@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dialog::DialogFooter;
@@ -57,20 +59,25 @@ pub fn with_reference_drop(
     drop_color: Hsla,
 ) -> Stateful<Div> {
     let store = store.clone();
+    let reference = Rc::new(reference);
     let hovered = reference.clone();
     let target = reference.clone();
     element
-        .on_drag(reference, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-        .drag_over::<DraggedReference>(move |style, dragged, _, _| {
+        .on_drag(reference, |dragged, _, _, cx| {
+            cx.new(|_| DraggedReference::clone(dragged))
+        })
+        .drag_over::<Rc<DraggedReference>>(move |style, dragged, _, _| {
             if dragged.can_drop_on(&hovered) {
                 style.bg(drop_color)
             } else {
                 style
             }
         })
-        .on_drop(move |dragged: &DraggedReference, window, cx| {
+        .on_drop(move |dragged: &Rc<DraggedReference>, window, cx| {
             if dragged.can_drop_on(&target) {
-                open_drop_dialog(store.clone(), dragged.clone(), target.clone(), window, cx);
+                let source = DraggedReference::clone(dragged);
+                let target = DraggedReference::clone(&target);
+                open_drop_dialog(store.clone(), source, target, window, cx);
             }
         })
 }

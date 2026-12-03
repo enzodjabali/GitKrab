@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    BorderStyle, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, RenderImage, SharedString,
-    Window, fill, linear_color_stop, linear_gradient, point, px, quad, size,
+    BorderStyle, Bounds, ContentMask, Hsla, PathBuilder, Pixels, Point, RenderImage, Window, fill,
+    linear_color_stop, linear_gradient, point, px, quad, size,
 };
 
 use crate::graph::GraphRow;
@@ -31,9 +31,9 @@ const OVERFLOW_SHADE_OPACITY: f32 = 0.8;
 const PINNED_DIMMING: f32 = 0.45;
 const SCROLL_THUMB_MIN_WIDTH: f32 = 24.;
 
-#[derive(Clone)]
-pub enum NodeKind {
-    Author(SharedString, Option<Arc<RenderImage>>),
+#[derive(Clone, Copy)]
+pub enum NodeKind<'a> {
+    Author(&'a str, Option<&'a Arc<RenderImage>>),
     Merge,
     WorkingTree,
     Stash,
@@ -174,6 +174,12 @@ impl GraphColumn {
         self.lanes_left() + lane_center(lane) - px(self.first_lane as f32 * LANE_WIDTH)
     }
 
+    fn shows_line_between(&self, from: Pixels, to: Pixels) -> bool {
+        let half_width = px(LINE_WIDTH / 2.);
+        from.min(to) - half_width < self.lanes_right()
+            && from.max(to) + half_width > self.lanes_left()
+    }
+
     pub fn node_x(&self, lane: usize) -> (Pixels, bool) {
         let (count, _) = self.shown();
         if lane < self.first_lane {
@@ -186,9 +192,9 @@ impl GraphColumn {
     }
 }
 
-pub struct RowPainter {
-    pub graph: GraphRow,
-    pub node: NodeKind,
+pub struct RowPainter<'a> {
+    pub graph: &'a GraphRow,
+    pub node: NodeKind<'a>,
     pub palette: Palette,
     pub graph_left: Pixels,
     pub column: GraphColumn,
@@ -197,7 +203,7 @@ pub struct RowPainter {
     pub selected: bool,
 }
 
-impl RowPainter {
+impl RowPainter<'_> {
     pub fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let graph_left = bounds.left() + self.graph_left;
         let lanes = Bounds::from_corners(
@@ -331,48 +337,75 @@ impl RowPainter {
         let corner = |x: Pixels| px(CORNER_RADIUS).min((x - node.x).abs());
 
         for lane in &self.graph.passing {
-            let x = self.lane_x(bounds, *lane);
-            let dotted = self.is_dotted(*lane, Segment::Passing);
-            stroke(window, self.palette.lane(*lane), dotted, |path| {
-                path.move_to(point(x, top));
-                path.line_to(point(x, bottom));
-            });
+            self.paint_straight(bounds, *lane, Segment::Passing, top, bottom, window);
         }
 
         for lane in &self.graph.incoming {
-            let x = self.lane_x(bounds, *lane);
-            let dotted = self.is_dotted(*lane, Segment::Incoming);
-            stroke(window, self.palette.lane(*lane), dotted, |path| {
-                path.move_to(point(x, top));
-                if *lane == self.graph.lane {
-                    path.line_to(point(x, node.y));
-                } else {
+            if *lane == self.graph.lane {
+                self.paint_straight(bounds, *lane, Segment::Incoming, top, node.y, window);
+            } else if self.joins_shown_lanes(*lane) {
+                let x = self.lane_x(bounds, *lane);
+                let dotted = self.is_dotted(*lane, Segment::Incoming);
+                stroke(window, self.palette.lane(*lane), dotted, |path| {
                     let radius = corner(x);
                     let toward_node = if x > node.x { -radius } else { radius };
+                    path.move_to(point(x, top));
                     path.line_to(point(x, node.y - radius));
                     path.curve_to(point(x + toward_node, node.y), point(x, node.y));
                     path.line_to(node);
-                }
-            });
+                });
+            }
         }
 
         for lane in &self.graph.outgoing {
-            let x = self.lane_x(bounds, *lane);
-            let dotted = self.is_dotted(*lane, Segment::Outgoing);
-            stroke(window, self.palette.lane(*lane), dotted, |path| {
-                if *lane == self.graph.lane {
-                    path.move_to(point(x, node.y));
-                    path.line_to(point(x, bottom));
-                } else {
-                    path.move_to(node);
+            if *lane == self.graph.lane {
+                self.paint_straight(bounds, *lane, Segment::Outgoing, node.y, bottom, window);
+            } else if self.joins_shown_lanes(*lane) {
+                let x = self.lane_x(bounds, *lane);
+                let dotted = self.is_dotted(*lane, Segment::Outgoing);
+                stroke(window, self.palette.lane(*lane), dotted, |path| {
                     let radius = corner(x);
                     let toward_node = if x > node.x { -radius } else { radius };
+                    path.move_to(node);
                     path.line_to(point(x + toward_node, node.y));
                     path.curve_to(point(x, node.y + radius), point(x, node.y));
                     path.line_to(point(x, bottom));
-                }
-            });
+                });
+            }
         }
+    }
+
+    fn joins_shown_lanes(&self, lane: usize) -> bool {
+        let (node_x, _) = self.column.node_x(self.graph.lane);
+        self.column
+            .shows_line_between(self.column.lane_x(lane), node_x)
+    }
+
+    fn paint_straight(
+        &self,
+        bounds: Bounds<Pixels>,
+        lane: usize,
+        segment: Segment,
+        top: Pixels,
+        bottom: Pixels,
+        window: &mut Window,
+    ) {
+        let column_x = self.column.lane_x(lane);
+        if !self.column.shows_line_between(column_x, column_x) {
+            return;
+        }
+        let x = self.lane_x(bounds, lane);
+        let color = self.palette.lane(lane);
+        if self.is_dotted(lane, segment) {
+            stroke(window, color, true, |path| {
+                path.move_to(point(x, top));
+                path.line_to(point(x, bottom));
+            });
+            return;
+        }
+        let half_width = px(LINE_WIDTH / 2.);
+        let line = Bounds::from_corners(point(x - half_width, top), point(x + half_width, bottom));
+        window.paint_quad(fill(line, color));
     }
 
     fn paint_node(&self, bounds: Bounds<Pixels>, window: &mut Window) {
@@ -392,12 +425,12 @@ impl RowPainter {
     }
 
     fn paint_node_at(&self, center: Point<Pixels>, color: Hsla, window: &mut Window) {
-        match &self.node {
+        match self.node {
             NodeKind::Author(seed, image) => {
                 let ring = circle_bounds(center, NODE_DIAMETER);
                 window.paint_quad(fill(ring, color).corner_radii(px(NODE_DIAMETER / 2.)));
                 let avatar = circle_bounds(center, NODE_AVATAR_DIAMETER);
-                paint_avatar(avatar, image.as_ref(), seed, self.palette.avatar, window);
+                paint_avatar(avatar, image, seed, self.palette.avatar, window);
             }
             NodeKind::Merge => {
                 let dot = circle_bounds(center, MERGE_DIAMETER);
@@ -593,6 +626,37 @@ mod tests {
             start.position_at_thumb(px(5000.)),
             start.last_first_lane() as f32
         );
+    }
+
+    #[test]
+    fn only_lines_that_reach_the_shown_lanes_are_painted() {
+        let column = GraphColumn::new(px(150.), 30, 4);
+        let straight = |lane: usize| {
+            let x = column.lane_x(lane);
+            column.shows_line_between(x, x)
+        };
+        let joined = |lane: usize, node_lane: usize| {
+            column.shows_line_between(column.lane_x(lane), column.node_x(node_lane).0)
+        };
+
+        assert!(!straight(0));
+        assert!(!straight(3));
+        assert!(straight(4));
+        assert!(straight(6));
+        assert!(!straight(7));
+        assert!(!straight(29));
+        assert!(joined(1, 5));
+        assert!(joined(12, 5));
+        assert!(joined(5, 20));
+        assert!(!joined(0, 2));
+        assert!(!joined(0, 1));
+        assert!(!joined(25, 20));
+
+        let wide = GraphColumn::new(lanes_width(8), 8, 0);
+        for lane in 0..8 {
+            let x = wide.lane_x(lane);
+            assert!(wide.shows_line_between(x, x));
+        }
     }
 
     #[test]
