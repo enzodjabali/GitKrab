@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Sizable, TitleBar, h_flex, status_bar::StatusBar, v_flex};
+use gpui_kit::component::{ActiveTheme, Sizable, TitleBar, h_flex, status_bar::StatusBar, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, WindowBounds, WindowDecorations, WindowOptions, div,
-    prelude::FluentBuilder, px, size,
+    AnyElement, App, AppContext, Bounds, Context, Decorations, Entity, IntoElement, ParentElement,
+    Render, SharedString, Styled, TitlebarOptions, Window, WindowBounds, WindowDecorations,
+    WindowOptions, div, px, size,
 };
 
 use crate::brand::{APP_ID, APP_NAME, window_icon};
@@ -22,15 +22,80 @@ use crate::ui::start_page::StartPage;
 use crate::ui::tab_bar::{TabBar, repository_label};
 use crate::version::VERSION;
 
+const MENU_ROW_HEIGHT: f32 = 30.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Os {
+    Linux,
+    Windows,
+    Macos,
+}
+
+const OS: Os = if cfg!(target_os = "macos") {
+    Os::Macos
+} else if cfg!(target_os = "windows") {
+    Os::Windows
+} else {
+    Os::Linux
+};
+
+impl Os {
+    fn shows_menus_in_window(self) -> bool {
+        self != Os::Macos
+    }
+
+    fn needs_own_title_bar(self, decorations: Decorations) -> bool {
+        match self {
+            Os::Linux => matches!(decorations, Decorations::Client { .. }),
+            Os::Windows => false,
+            Os::Macos => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopRow {
+    TitleBar,
+    MenuRow,
+    Nothing,
+}
+
+fn top_row(os: Os, decorations: Decorations, onboarding: bool) -> TopRow {
+    if os.needs_own_title_bar(decorations) {
+        TopRow::TitleBar
+    } else if onboarding {
+        TopRow::Nothing
+    } else {
+        TopRow::MenuRow
+    }
+}
+
+fn frame_options(os: Os) -> WindowOptions {
+    match os {
+        Os::Linux => WindowOptions {
+            window_decorations: Some(WindowDecorations::Server),
+            ..WindowOptions::default()
+        },
+        Os::Windows => WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(APP_NAME.into()),
+                appears_transparent: false,
+                ..TitlebarOptions::default()
+            }),
+            ..WindowOptions::default()
+        },
+        Os::Macos => TitleBar::window_options(),
+    }
+}
+
 pub fn open_main_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(960.), px(600.))),
-        window_decorations: Some(WindowDecorations::Client),
         app_id: Some(APP_ID.to_string()),
         icon: window_icon(),
-        ..TitleBar::window_options()
+        ..frame_options(OS)
     };
     if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new(window, cx))
@@ -54,7 +119,7 @@ enum OpenedRepository {
 }
 
 pub struct Workspace {
-    menu_bar: Entity<AppMenuBar>,
+    menu_bar: Option<Entity<AppMenuBar>>,
     onboarding: Option<Entity<Onboarding>>,
     profile: Option<ProfileId>,
     repositories: HashMap<PathBuf, OpenedRepository>,
@@ -66,7 +131,7 @@ impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(APP_NAME);
         Self {
-            menu_bar: AppMenuBar::new(cx),
+            menu_bar: OS.shows_menus_in_window().then(|| AppMenuBar::new(cx)),
             onboarding: None,
             profile: None,
             repositories: HashMap::new(),
@@ -197,13 +262,9 @@ impl Workspace {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let shows_menu_bar = !cfg!(target_os = "macos") && self.onboarding.is_none();
+        let menu_bar = self.menu_bar.clone().filter(|_| self.onboarding.is_none());
         TitleBar::new()
-            .child(
-                h_flex()
-                    .flex_1()
-                    .when(shows_menu_bar, |side| side.child(self.menu_bar.clone())),
-            )
+            .child(h_flex().flex_1().children(menu_bar))
             .child(
                 div()
                     .text_sm()
@@ -211,6 +272,30 @@ impl Workspace {
                     .child(self.title.clone()),
             )
             .child(div().flex_1())
+    }
+
+    fn render_menu_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let menu_bar = self.menu_bar.clone()?;
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .h(px(MENU_ROW_HEIGHT))
+                .flex_shrink_0()
+                .px_1()
+                .bg(theme.title_bar)
+                .border_b_1()
+                .border_color(theme.title_bar_border)
+                .child(menu_bar),
+        )
+    }
+
+    fn render_top_row(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let onboarding = self.onboarding.is_some();
+        match top_row(OS, window.window_decorations(), onboarding) {
+            TopRow::TitleBar => Some(self.render_title_bar(cx).into_any_element()),
+            TopRow::MenuRow => self.render_menu_row(cx).map(IntoElement::into_any_element),
+            TopRow::Nothing => None,
+        }
     }
 
     fn render_start_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -334,7 +419,7 @@ impl Render for Workspace {
         };
         v_flex()
             .size_full()
-            .child(self.render_title_bar(cx))
+            .children(self.render_top_row(window, cx))
             .child(body)
             .child(self.render_status_bar(cx))
     }
@@ -345,12 +430,12 @@ mod tests {
     use std::time::Duration;
 
     use gpui_kit::test::{TestAppContextExt, TestWindowExt};
-    use gpui_kit::{AnyWindowHandle, TestAppContext};
+    use gpui_kit::{AnyWindowHandle, TestAppContext, Tiling};
 
     use super::*;
     use crate::git::test_support::TestRepository;
     use crate::settings::{ProfileDraft, Settings};
-    use crate::{theme, ui};
+    use crate::{actions, theme, ui};
 
     fn state_of(workspace: &Workspace, path: &Path) -> &'static str {
         match workspace.repositories.get(path) {
@@ -359,6 +444,22 @@ mod tests {
             Some(OpenedRepository::Ready(_)) => "ready",
             Some(OpenedRepository::Failed(_)) => "failed",
         }
+    }
+
+    fn open_workspace(
+        settings: Settings,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<Workspace>) {
+        cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            actions::init(cx);
+            SettingsStore::keep_in_memory(settings, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(window, cx))
+            })
+            .unwrap()
+        })
     }
 
     fn open_workspace_on(
@@ -374,15 +475,29 @@ mod tests {
         if let Some(profile) = settings.profile_mut(profile) {
             profile.open_repository(tab);
         }
-        cx.update(|cx| {
-            ui::init(cx);
-            theme::init(cx);
-            SettingsStore::keep_in_memory(settings, cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| Workspace::new(window, cx))
-            })
-            .unwrap()
+        open_workspace(settings, cx)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leave_the_decorations_to_the_app(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        let client = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+        cx.simulate_window_decorations_change(handle, client);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shown_title_bar_and_menus(handle: AnyWindowHandle, cx: &mut TestAppContext) -> (bool, bool) {
+        use gpui_kit::test::TestQueryExt;
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.try_find("title-bar").is_some(),
+                !window.find_all_by_label("File").is_empty(),
+            )
         })
+        .unwrap()
     }
 
     fn first_frame(
@@ -429,6 +544,129 @@ mod tests {
 
         assert_eq!(first, "opening");
         assert_eq!(message, Repository::open(&missing).unwrap_err().to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn shows_the_menus_under_the_title_bar_the_system_draws(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let location = test.repository.location();
+        let (handle, _) = open_workspace_on(location, cx);
+
+        let (title_bar, menus) = shown_title_bar_and_menus(handle, cx);
+        let title = gpui_kit::VisualTestContext::from_window(handle, cx).window_title();
+
+        assert!(!title_bar);
+        assert!(menus);
+        assert_eq!(title, Some(window_title(Some(location)).to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn draws_its_own_title_bar_when_the_system_leaves_the_decorations_to_it(
+        cx: &mut TestAppContext,
+    ) {
+        let test = TestRepository::new();
+        let (handle, _) = open_workspace_on(test.repository.location(), cx);
+
+        leave_the_decorations_to_the_app(handle, cx);
+        let (title_bar, menus) = shown_title_bar_and_menus(handle, cx);
+
+        assert!(title_bar);
+        assert!(menus);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn draws_its_own_title_bar_without_the_menus_during_onboarding(cx: &mut TestAppContext) {
+        let (handle, workspace) = open_workspace(Settings::default(), cx);
+
+        leave_the_decorations_to_the_app(handle, cx);
+        let (title_bar, menus) = shown_title_bar_and_menus(handle, cx);
+        let onboarding = workspace.read_with(cx, |workspace, _| workspace.onboarding.is_some());
+
+        assert!(onboarding);
+        assert!(title_bar);
+        assert!(!menus);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui_kit::test]
+    fn shows_neither_title_bar_nor_menus_during_onboarding(cx: &mut TestAppContext) {
+        let (handle, workspace) = open_workspace(Settings::default(), cx);
+
+        let (title_bar, menus) = shown_title_bar_and_menus(handle, cx);
+        let onboarding = workspace.read_with(cx, |workspace, _| workspace.onboarding.is_some());
+
+        assert!(onboarding);
+        assert!(!title_bar);
+        assert!(!menus);
+    }
+
+    #[test]
+    fn lets_the_system_draw_the_title_bar_except_on_macos() {
+        let cases = [
+            (
+                Os::Linux,
+                None,
+                Some(false),
+                Some(WindowDecorations::Server),
+                false,
+            ),
+            (Os::Windows, Some("GitKrab"), Some(false), None, false),
+            (Os::Macos, None, Some(true), None, true),
+        ];
+        for (os, title, transparent, decorations, owns_drag) in cases {
+            let options = frame_options(os);
+            let titlebar = options.titlebar.as_ref();
+
+            assert_eq!(
+                titlebar.and_then(|titlebar| titlebar.title.as_deref()),
+                title,
+                "{os:?}"
+            );
+            assert_eq!(
+                titlebar.map(|titlebar| titlebar.appears_transparent),
+                transparent,
+                "{os:?}"
+            );
+            assert_eq!(options.window_decorations, decorations, "{os:?}");
+            assert_eq!(options.app_owns_titlebar_drag, owns_drag, "{os:?}");
+        }
+    }
+
+    #[test]
+    fn picks_the_top_row_from_the_system_and_the_decorations_it_grants() {
+        let client = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+        let server = Decorations::Server;
+        let cases = [
+            (Os::Linux, client, false, TopRow::TitleBar),
+            (Os::Linux, client, true, TopRow::TitleBar),
+            (Os::Linux, server, false, TopRow::MenuRow),
+            (Os::Linux, server, true, TopRow::Nothing),
+            (Os::Windows, server, false, TopRow::MenuRow),
+            (Os::Windows, server, true, TopRow::Nothing),
+            (Os::Windows, client, false, TopRow::MenuRow),
+            (Os::Macos, server, false, TopRow::TitleBar),
+            (Os::Macos, server, true, TopRow::TitleBar),
+            (Os::Macos, client, false, TopRow::TitleBar),
+        ];
+        for (os, decorations, onboarding, row) in cases {
+            assert_eq!(
+                top_row(os, decorations, onboarding),
+                row,
+                "{os:?} {decorations:?} onboarding: {onboarding}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_the_menus_in_the_window_except_on_macos() {
+        assert!(Os::Linux.shows_menus_in_window());
+        assert!(Os::Windows.shows_menus_in_window());
+        assert!(!Os::Macos.shows_menus_in_window());
     }
 
     #[test]
