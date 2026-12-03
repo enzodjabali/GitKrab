@@ -7,7 +7,7 @@
       "font.size": 14,
       "mono_font.size": 14,
       "radius": 4,
-      "radius.lg": 6,
+      "radius.lg": 8,
       "shadow": true,
       "colors": {
         "accent.background": "#3e424e",
@@ -165,7 +165,7 @@
       "font.size": 14,
       "mono_font.size": 14,
       "radius": 4,
-      "radius.lg": 6,
+      "radius.lg": 8,
       "shadow": true,
       "colors": {
         "accent.background": "#e3e6ec",

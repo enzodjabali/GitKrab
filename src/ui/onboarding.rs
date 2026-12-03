@@ -57,7 +57,7 @@ impl Render for Onboarding {
                             .gap_1()
                             .items_center()
                             .text_center()
-                            .child(logo(px(LOGO_SIZE), window))
+                            .children(logo(px(LOGO_SIZE), window))
                             .child(
                                 div()
                                     .pt_2()

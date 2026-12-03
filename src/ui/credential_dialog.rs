@@ -1,14 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui_kit::component::WindowExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::v_flex;
 use gpui_kit::{App, AppContext, ParentElement, SharedString, Styled, Window, div, px};
 
 use crate::git::askpass::PromptRequest;
 use crate::theme::Palette;
-use crate::ui::dialog::{TitleWithClose, confirm_footer};
+use crate::ui::dialog::{TitleWithClose, confirm_footer, open_dialog};
 
 const DIALOG_WIDTH: f32 = 460.;
 const ACCEPTED: &str = "yes";
@@ -51,7 +50,7 @@ fn open_prompt(request: PromptRequest, window: &mut Window, cx: &mut App) {
     let input = cx.new(|cx| InputState::new(window, cx).masked(request.is_secret()));
     let pending: PendingRequest = Rc::new(RefCell::new(Some(request)));
     let needs_focus = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         if needs_focus.replace(false) {
             input.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -88,7 +87,7 @@ fn open_prompt(request: PromptRequest, window: &mut Window, cx: &mut App) {
 fn open_confirmation(request: PromptRequest, window: &mut Window, cx: &mut App) {
     let prompt: SharedString = request.prompt.clone().into();
     let pending: PendingRequest = Rc::new(RefCell::new(Some(request)));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    open_dialog(window, cx, move |dialog, _, cx| {
         let palette = Palette::of(cx);
         let accepted = pending.clone();
         let dismissed = pending.clone();

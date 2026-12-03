@@ -7,7 +7,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Sizable, StyledExt, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
@@ -18,7 +18,7 @@ use gpui_kit::{
 use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus};
 use crate::theme::Palette;
 use crate::ui::clickable::Clickable;
-use crate::ui::dialog::destructive_footer;
+use crate::ui::dialog::{destructive_footer, open_alert_dialog};
 use crate::ui::repository::file_list::{file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
 use crate::ui::repository::menus::{file_view_items, folder_items};
@@ -773,7 +773,7 @@ fn confirm_discard(
     cx: &mut App,
 ) {
     let note = permanence_note(&store, cx);
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    open_alert_dialog(window, cx, move |alert, _, _| {
         let store = store.clone();
         let change = change.clone();
         alert
@@ -793,7 +793,7 @@ fn confirm_discard(
 
 fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: &mut App) {
     let note = permanence_note(&store, cx);
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    open_alert_dialog(window, cx, move |alert, _, _| {
         let store = store.clone();
         alert
             .title("Discard all changes")

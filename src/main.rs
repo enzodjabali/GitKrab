@@ -20,6 +20,7 @@ mod undo;
 mod version;
 mod watcher;
 
+use gpui_kit::assets::AllAssets;
 use settings::SettingsStore;
 use ui::workspace::open_main_window;
 
@@ -29,7 +30,7 @@ fn main() {
         std::process::exit(exit_code);
     }
     graphics::avoid_software_vulkan_on_x11();
-    let application = gpui_kit::application().with_assets(brand::Assets);
+    let application = gpui_kit::application().with_assets(AllAssets);
     application.on_reopen(|cx| {
         if cx.windows().is_empty() {
             open_main_window(cx);

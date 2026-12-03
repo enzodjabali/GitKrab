@@ -10,7 +10,7 @@ use crate::actions::SHORTCUTS;
 use crate::brand::{APP_NAME, PUBLISHER, logo};
 use crate::settings::{Appearance, SettingsStore};
 use crate::theme::{Palette, set_appearance};
-use crate::ui::dialog::TitleWithClose;
+use crate::ui::dialog::{TitleWithClose, open_dialog};
 use crate::ui::profile_menu::open_manage_profiles_dialog;
 use crate::ui::segmented::SegmentedControl;
 use crate::version::VERSION;
@@ -61,7 +61,7 @@ fn setting(
 }
 
 pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
+    open_dialog(window, cx, |dialog, _, cx| {
         let palette = Palette::of(cx);
         let preferences = SettingsStore::preferences(cx).clone();
         let appearance = [(Appearance::Dark, "Dark"), (Appearance::Light, "Light")]
@@ -140,7 +140,7 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
 }
 
 pub fn open_shortcuts_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
+    open_dialog(window, cx, |dialog, _, cx| {
         let palette = Palette::of(cx);
         let rows = SHORTCUTS.iter().map(|shortcut| {
             h_flex()
@@ -167,7 +167,7 @@ pub fn open_shortcuts_dialog(window: &mut Window, cx: &mut App) {
 }
 
 pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, window, cx| {
+    open_dialog(window, cx, |dialog, window, cx| {
         let palette = Palette::of(cx);
         dialog
             .title_with_close("About")
@@ -177,7 +177,7 @@ pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
                     .gap_1()
                     .items_center()
                     .py_4()
-                    .child(logo(px(ABOUT_LOGO_SIZE), window))
+                    .children(logo(px(ABOUT_LOGO_SIZE), window))
                     .child(
                         div()
                             .pt_2()
