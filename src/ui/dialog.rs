@@ -276,7 +276,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use gpui_kit::component::{ActiveTheme, WindowExt};
+    use gpui_kit::component::{ActiveTheme, ThemeMode, WindowExt};
     use gpui_kit::test::{TestAppContextExt, TestQueryExt, TestWindowExt};
     use gpui_kit::{
         AnyWindowHandle, App, AppContext, ClickEvent, Context, Hsla, IntoElement, Pixels, Render,
@@ -286,7 +286,7 @@ mod tests {
     use super::{
         TitleWithClose, confirm_footer, destructive_footer, open_alert_dialog, open_dialog,
     };
-    use crate::settings::Appearance;
+
     use crate::{theme, ui};
 
     type Confirmations = Rc<Cell<usize>>;
@@ -593,9 +593,9 @@ mod tests {
     #[gpui_kit::test]
     fn the_backdrop_settles_on_an_appearance_chosen_while_it_fades_in(cx: &mut TestAppContext) {
         let handle = open_host(cx);
-        cx.update(|cx| theme::set_appearance(Appearance::Light, cx));
+        cx.update(|cx| theme::show(ThemeMode::Light, cx));
         let light = resting_backdrop(cx);
-        cx.update(|cx| theme::set_appearance(Appearance::Dark, cx));
+        cx.update(|cx| theme::show(ThemeMode::Dark, cx));
         let dark = resting_backdrop(cx);
         cx.update_window(handle, |_, window, cx| {
             open_dialog_with_close(Confirmations::default(), window, cx)
@@ -604,7 +604,7 @@ mod tests {
         backdrop(handle, cx);
         cx.executor().advance_clock(EARLY);
         backdrop(handle, cx);
-        cx.update(|cx| theme::set_appearance(Appearance::Light, cx));
+        cx.update(|cx| theme::show(ThemeMode::Light, cx));
         cx.executor().advance_clock(LONG_AFTER);
 
         assert_ne!(light, dark);

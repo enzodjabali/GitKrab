@@ -42,7 +42,7 @@ fn main() {
         theme::init(cx);
         SettingsStore::init(cx);
         avatars::AvatarStore::init(cx);
-        theme::set_appearance(SettingsStore::preferences(cx).appearance, cx);
+        theme::apply_saved_appearance(cx);
         actions::init(cx);
         if let Some(prompts) = git::askpass::start() {
             ui::credential_dialog::watch(prompts, cx);
