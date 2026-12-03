@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Styled, Window, rgb};
 
@@ -8,6 +11,7 @@ const THEME_FILE: &str = include_str!("../assets/themes/gitkrab.json");
 const DARK_THEME: &str = "GitKrab Dark";
 const LIGHT_THEME: &str = "GitKrab Light";
 const MONO_REFERENCE_REM: f32 = 16.;
+const CURSOR_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const LANE_COLORS: [u32; 10] = [
     0x15a0bf, 0x0669f7, 0x8e00c2, 0xc517b6, 0xd90171, 0xcd0101, 0xf25d2e, 0xf2ca33, 0x7bd938,
     0x2ece9d,
@@ -188,6 +192,7 @@ pub fn init(cx: &mut App) {
         if let Some(light) = light {
             theme.light_theme = light;
         }
+        theme.cursor_blink = CursorBlink::default().with_idle_timeout(CURSOR_IDLE_TIMEOUT);
     });
     set_appearance(Appearance::Dark, cx);
 }
@@ -204,14 +209,103 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeSet;
+    use std::rc::Rc;
+    use std::time::Duration;
 
     use gpui_kit::component::highlighter::{HighlightThemeStyle, SyntaxColors};
+    use gpui_kit::component::input::{Input, InputState};
     use gpui_kit::component::{ThemeConfig, ThemeConfigColors, ThemeSet};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext, Context, Entity, IntoElement, Render, TestAppContext, Window,
+        WindowOptions,
+    };
     use serde::Serialize;
     use serde_json::Value;
 
-    use super::THEME_FILE;
+    use super::{CURSOR_IDLE_TIMEOUT, THEME_FILE, init, set_appearance};
+    use crate::settings::Appearance;
+    use crate::ui;
+
+    struct Field(Entity<InputState>);
+
+    impl Render for Field {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Input::new(&self.0)
+        }
+    }
+
+    fn open_focused_field(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<InputState>) {
+        let (handle, field) = cx.update(|cx| {
+            ui::init(cx);
+            init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let state = cx.new(|cx| InputState::new(window, cx));
+                cx.new(|_| Field(state))
+            })
+            .unwrap()
+        });
+        let state = cx.read(|cx| field.read(cx).0.clone());
+        cx.update_window(handle, |_, window, cx| {
+            state.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (handle, state)
+    }
+
+    fn let_time_pass(span: Duration, cx: &mut TestAppContext) {
+        cx.run_until_parked();
+        let step = Duration::from_millis(100);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < span {
+            cx.executor().advance_clock(step);
+            cx.run_until_parked();
+            elapsed += step;
+        }
+    }
+
+    fn repaints_during(
+        state: &Entity<InputState>,
+        span: Duration,
+        cx: &mut TestAppContext,
+    ) -> usize {
+        cx.run_until_parked();
+        let repaints = Rc::new(Cell::new(0));
+        let counter = repaints.clone();
+        let _observer =
+            cx.update(|cx| cx.observe(state, move |_, _| counter.set(counter.get() + 1)));
+        let_time_pass(span, cx);
+        repaints.get()
+    }
+
+    #[gpui_kit::test]
+    fn a_focused_field_stops_blinking_once_idle_and_blinks_again_after_typing(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, state) = open_focused_field(cx);
+        assert!(repaints_during(&state, Duration::from_secs(2), cx) >= 3);
+
+        let_time_pass(CURSOR_IDLE_TIMEOUT, cx);
+        assert_eq!(repaints_during(&state, Duration::from_secs(5), cx), 0);
+
+        cx.update_window(handle, |_, window, cx| window.input("a", cx))
+            .unwrap();
+        assert_eq!(cx.read(|cx| state.read(cx).value().to_string()), "a");
+        assert!(repaints_during(&state, Duration::from_secs(2), cx) >= 3);
+    }
+
+    #[gpui_kit::test]
+    fn switching_the_appearance_keeps_the_idle_caret_still(cx: &mut TestAppContext) {
+        let (_, state) = open_focused_field(cx);
+        cx.update(|cx| set_appearance(Appearance::Light, cx));
+        cx.update(|cx| set_appearance(Appearance::Dark, cx));
+
+        let_time_pass(CURSOR_IDLE_TIMEOUT, cx);
+        assert_eq!(repaints_during(&state, Duration::from_secs(5), cx), 0);
+    }
 
     fn keys_of(value: &Value) -> BTreeSet<String> {
         value
