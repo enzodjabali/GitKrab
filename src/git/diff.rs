@@ -265,7 +265,7 @@ mod tests {
     }
 
     fn commit_at(test: &TestRepository, revision: &str) -> Commit {
-        let commits = test.repository.log(&[revision.to_string()], 1).unwrap();
+        let commits = test.repository.log(&[revision.to_string()], 0, 1).unwrap();
         commits.into_iter().next().unwrap()
     }
 

@@ -11,13 +11,14 @@ const LOG_FORMAT: &str =
 const PARENTS_FORMAT: &str = "--format=%H %P";
 
 impl Repository {
-    pub fn log(&self, revisions: &[String], limit: usize) -> GitResult<Vec<Commit>> {
+    pub fn log(&self, revisions: &[String], skip: usize, limit: usize) -> GitResult<Vec<Commit>> {
         if revisions.is_empty() {
             return Ok(Vec::new());
         }
         let output = self
             .git()
             .args(["log", "--date-order", LOG_FORMAT])
+            .arg(format!("--skip={skip}"))
             .arg(format!("--max-count={limit}"))
             .arg("--stdin")
             .input(revisions.join("\n"))

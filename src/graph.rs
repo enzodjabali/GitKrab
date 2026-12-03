@@ -26,12 +26,45 @@ pub struct GraphNode<'a> {
     pub parents: &'a [String],
 }
 
-pub fn layout<'a>(nodes: &[GraphNode<'a>], head: Option<&'a str>) -> Vec<GraphRow> {
-    let mut lanes = Lanes {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaneState {
+    mainline_start: Option<String>,
+    mainline: Option<String>,
+    slots: Vec<Option<Claim<String>>>,
+}
+
+pub fn layout<'a>(nodes: &[GraphNode<'a>], head: Option<&'a str>) -> (Vec<GraphRow>, LaneState) {
+    let start = mainline_start(nodes, head);
+    let lanes = Lanes {
         slots: Vec::new(),
-        mainline: head.map(|head| mainline_tip(nodes, head).unwrap_or(head)),
+        mainline: start,
     };
-    nodes.iter().map(|node| lanes.place(node)).collect()
+    lanes.place_all(nodes, start)
+}
+
+pub fn continue_layout<'a>(
+    state: &'a LaneState,
+    nodes: &[GraphNode<'a>],
+    placed: usize,
+    head: Option<&'a str>,
+) -> Option<(Vec<GraphRow>, LaneState)> {
+    let start = mainline_start(nodes, head);
+    if start != state.mainline_start.as_deref() {
+        return None;
+    }
+    let lanes = Lanes {
+        slots: state
+            .slots
+            .iter()
+            .map(|slot| slot.as_ref().map(Claim::borrowed))
+            .collect(),
+        mainline: state.mainline.as_deref(),
+    };
+    Some(lanes.place_all(nodes.get(placed..)?, start))
+}
+
+fn mainline_start<'a>(nodes: &[GraphNode<'a>], head: Option<&'a str>) -> Option<&'a str> {
+    head.map(|head| mainline_tip(nodes, head).unwrap_or(head))
 }
 
 fn mainline_tip<'a>(nodes: &[GraphNode<'a>], head: &str) -> Option<&'a str> {
@@ -51,18 +84,54 @@ fn mainline_tip<'a>(nodes: &[GraphNode<'a>], head: &str) -> Option<&'a str> {
     tip
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Claim<'a> {
-    id: &'a str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Claim<Id> {
+    id: Id,
     opened_by_merge: bool,
 }
 
+impl Claim<&str> {
+    fn owned(self) -> Claim<String> {
+        Claim {
+            id: self.id.to_string(),
+            opened_by_merge: self.opened_by_merge,
+        }
+    }
+}
+
+impl Claim<String> {
+    fn borrowed(&self) -> Claim<&str> {
+        Claim {
+            id: &self.id,
+            opened_by_merge: self.opened_by_merge,
+        }
+    }
+}
+
 struct Lanes<'a> {
-    slots: Vec<Option<Claim<'a>>>,
+    slots: Vec<Option<Claim<&'a str>>>,
     mainline: Option<&'a str>,
 }
 
 impl<'a> Lanes<'a> {
+    fn place_all(
+        mut self,
+        nodes: &[GraphNode<'a>],
+        start: Option<&str>,
+    ) -> (Vec<GraphRow>, LaneState) {
+        let rows = nodes.iter().map(|node| self.place(node)).collect();
+        let state = LaneState {
+            mainline_start: start.map(str::to_string),
+            mainline: self.mainline.map(str::to_string),
+            slots: self
+                .slots
+                .iter()
+                .map(|slot| slot.map(Claim::owned))
+                .collect(),
+        };
+        (rows, state)
+    }
+
     fn place(&mut self, node: &GraphNode<'a>) -> GraphRow {
         let on_mainline = self.mainline == Some(node.id);
         let incoming = self.lanes_waiting_for(node.id);
@@ -163,7 +232,7 @@ impl<'a> Lanes<'a> {
 mod tests {
     use super::*;
 
-    fn rows_from(history: &[(&str, &[&str])], head: Option<&str>) -> Vec<GraphRow> {
+    fn with_nodes<T>(history: &[(&str, &[&str])], use_nodes: impl FnOnce(&[GraphNode]) -> T) -> T {
         let parents: Vec<Vec<String>> = history
             .iter()
             .map(|(_, parents)| parents.iter().map(|parent| parent.to_string()).collect())
@@ -173,7 +242,11 @@ mod tests {
             .zip(&parents)
             .map(|((id, _), parents)| GraphNode { id, parents })
             .collect();
-        layout(&nodes, head)
+        use_nodes(&nodes)
+    }
+
+    fn rows_from(history: &[(&str, &[&str])], head: Option<&str>) -> Vec<GraphRow> {
+        with_nodes(history, |nodes| layout(nodes, head).0)
     }
 
     fn rows(history: &[(&str, &[&str])]) -> Vec<GraphRow> {
@@ -182,6 +255,63 @@ mod tests {
 
     fn lanes(rows: &[GraphRow]) -> Vec<usize> {
         rows.iter().map(|row| row.lane).collect()
+    }
+
+    fn assert_continues_like_a_full_layout(history: &[(&str, &[&str])], head: Option<&str>) {
+        with_nodes(history, |nodes| {
+            let (full, full_state) = layout(nodes, head);
+            for placed in 0..=nodes.len() {
+                let (first, state) = layout(&nodes[..placed], head);
+                let same_start =
+                    mainline_start(&nodes[..placed], head) == mainline_start(nodes, head);
+                match continue_layout(&state, nodes, placed, head) {
+                    Some((rest, rest_state)) => {
+                        assert!(same_start);
+                        assert_eq!([first, rest].concat(), full, "{placed}");
+                        assert_eq!(rest_state, full_state, "{placed}");
+                    }
+                    None => assert!(!same_start, "{placed}"),
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn continues_a_layout_from_the_lanes_left_by_the_rows_already_placed() {
+        let octopus: &[(&str, &[&str])] = &[
+            ("topic3", &["octopus"]),
+            ("octopus", &["main2", "first", "second"]),
+            ("second", &["base"]),
+            ("main2", &["merge"]),
+            ("first", &["base"]),
+            ("merge", &["main1", "feature"]),
+            ("feature", &["base"]),
+            ("main1", &["base"]),
+            ("base", &["root"]),
+            ("orphan", &[]),
+            ("root", &[]),
+        ];
+        for head in [
+            None,
+            Some("octopus"),
+            Some("main1"),
+            Some("first"),
+            Some("absent"),
+        ] {
+            assert_continues_like_a_full_layout(octopus, head);
+        }
+        assert_continues_like_a_full_layout(
+            &[
+                ("develop4", &["develop3"]),
+                ("main2", &["main1", "develop3"]),
+                ("develop3", &["develop2"]),
+                ("develop2", &["develop1", "main1"]),
+                ("main1", &["base", "develop1"]),
+                ("develop1", &["base"]),
+                ("base", &[]),
+            ],
+            Some("main2"),
+        );
     }
 
     #[test]

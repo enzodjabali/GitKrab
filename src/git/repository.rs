@@ -192,7 +192,7 @@ mod tests {
 
     fn summaries(repository: &Repository) -> Vec<String> {
         repository
-            .log(&["HEAD".to_string()], 10)
+            .log(&["HEAD".to_string()], 0, 10)
             .unwrap()
             .into_iter()
             .map(|commit| commit.summary)
