@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, Focusable, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
+    Subscription, Window, div, px,
 };
 
 use crate::avatars::Forge;
@@ -21,8 +21,11 @@ use crate::theme::{ActionColors, Palette};
 use crate::time::local_date_time;
 use crate::ui::avatar::Avatar;
 use crate::ui::clickable::Clickable;
-use crate::ui::repository::file_list::{change_color, change_icon, file_row, folder_row};
+use crate::ui::repository::file_list::{
+    FILE_ROW_HEIGHT, change_color, change_icon, file_row, folder_row,
+};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
+use crate::ui::repository::fold::{Foldable, FoldingList};
 use crate::ui::repository::menus::{file_view_items, folder_items};
 use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection};
 use crate::ui::segmented::SegmentedControl;
@@ -31,9 +34,16 @@ const MESSAGE_MAX_HEIGHT: f32 = 220.;
 const EDITOR_HEIGHT: f32 = 96.;
 const SUMMARY_LENGTH: i64 = 72;
 
+#[derive(PartialEq)]
 struct ListedFile {
     row: FileRow,
     source: DiffSource,
+}
+
+impl Foldable for ListedFile {
+    fn expansion(&self) -> Option<(&str, bool)> {
+        self.row.expansion()
+    }
 }
 
 struct MessageEditor {
@@ -61,11 +71,10 @@ pub struct DetailsPanel {
     store: Entity<RepositoryStore>,
     mode: FileListMode,
     collapsed: HashSet<String>,
-    files: Vec<ListedFile>,
+    files: FoldingList<ListedFile>,
     listed: Option<(Selection, usize)>,
     editor: Option<MessageEditor>,
     rewording: Option<Rewording>,
-    scroll_handle: UniformListScrollHandle,
     _subscription: Subscription,
 }
 
@@ -76,11 +85,10 @@ impl DetailsPanel {
             store,
             mode: FileListMode::default(),
             collapsed: HashSet::new(),
-            files: Vec::new(),
+            files: FoldingList::new(FILE_ROW_HEIGHT),
             listed: None,
             editor: None,
             rewording: None,
-            scroll_handle: UniformListScrollHandle::new(),
             _subscription: subscription,
         };
         panel.follow_store(cx);
@@ -137,7 +145,7 @@ impl DetailsPanel {
             .and_then(|rewording| rewording.changed_commits)
     }
 
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
+    fn listed_files(&self, cx: &App) -> Vec<ListedFile> {
         let store = self.store.read(cx);
         let mut files = Vec::new();
         let mut list = |changes: &[FileChange], source: DiffSource| {
@@ -155,7 +163,12 @@ impl DetailsPanel {
             }
             Selection::WorkingTree | Selection::Nothing => {}
         }
-        self.files = files;
+        files
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let files = self.listed_files(cx);
+        self.files.set_rows(files);
         cx.notify();
     }
 
@@ -327,7 +340,9 @@ impl DetailsPanel {
         if !self.collapsed.remove(path) {
             self.collapsed.insert(path.to_string());
         }
-        self.rebuild(cx);
+        let files = self.listed_files(cx);
+        self.files.toggle_rows(path, files, cx);
+        cx.notify();
     }
 
     fn render_rows(
@@ -342,68 +357,64 @@ impl DetailsPanel {
             .read(cx)
             .opened_diff()
             .map(|opened| (opened.change.path.clone(), opened.source.clone()));
-        range
-            .filter_map(|index| {
-                let listed = self.files.get(index)?;
-                Some(match &listed.row {
-                    FileRow::Folder {
-                        path,
+        let cx = &*cx;
+        self.files
+            .render_items(range, |index, listed| match &listed.row {
+                FileRow::Folder {
+                    path,
+                    label,
+                    depth,
+                    expanded,
+                } => {
+                    let menu_store = self.store.clone();
+                    let menu_path = path.clone();
+                    let toggled = path.clone();
+                    folder_row(
+                        ("details-folder", index),
                         label,
-                        depth,
-                        expanded,
-                    } => {
-                        let menu_store = self.store.clone();
-                        let menu_path = path.clone();
-                        let path = path.clone();
-                        folder_row(
-                            ("details-folder", index),
-                            label,
-                            *depth,
-                            *expanded,
-                            &palette,
-                        )
-                        .on_click(
-                            cx.listener(move |panel, _, _, cx| panel.toggle_folder(&path, cx)),
-                        )
-                        .context_menu(move |menu, _, _| folder_items(menu, &menu_store, &menu_path))
-                        .into_any_element()
-                    }
-                    FileRow::File {
+                        *depth,
+                        *expanded,
+                        self.files.openness_of(path, *expanded),
+                        &palette,
+                    )
+                    .on_click(cx.listener(move |panel, _, _, cx| panel.toggle_folder(&toggled, cx)))
+                    .context_menu(move |menu, _, _| folder_items(menu, &menu_store, &menu_path))
+                    .into_any_element()
+                }
+                FileRow::File {
+                    change,
+                    depth,
+                    with_directory,
+                } => {
+                    let selected = opened.as_ref().is_some_and(|(path, source)| {
+                        path == &change.path && source == &listed.source
+                    });
+                    let opened_change = change.clone();
+                    let source = listed.source.clone();
+                    let menu_change = change.clone();
+                    let menu_source = listed.source.clone();
+                    let menu_store = self.store.clone();
+                    file_row(
+                        ("details-file", index),
                         change,
-                        depth,
-                        with_directory,
-                    } => {
-                        let selected = opened.as_ref().is_some_and(|(path, source)| {
-                            path == &change.path && source == &listed.source
-                        });
-                        let opened_change = change.clone();
-                        let source = listed.source.clone();
-                        let menu_change = change.clone();
-                        let menu_source = listed.source.clone();
-                        let menu_store = self.store.clone();
-                        file_row(
-                            ("details-file", index),
-                            change,
-                            *depth,
-                            *with_directory,
-                            selected,
-                            &palette,
-                        )
-                        .on_click(cx.listener(move |panel, _, _, cx| {
-                            let change = opened_change.clone();
-                            let source = source.clone();
-                            panel
-                                .store
-                                .update(cx, |store, cx| store.open_diff(change, source, cx));
-                        }))
-                        .context_menu(move |menu, _, _| {
-                            file_view_items(menu, &menu_store, &menu_change, &menu_source)
-                        })
-                        .into_any_element()
-                    }
-                })
+                        *depth,
+                        *with_directory,
+                        selected,
+                        &palette,
+                    )
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        let change = opened_change.clone();
+                        let source = source.clone();
+                        panel
+                            .store
+                            .update(cx, |store, cx| store.open_diff(change, source, cx));
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        file_view_items(menu, &menu_store, &menu_change, &menu_source)
+                    })
+                    .into_any_element()
+                }
             })
-            .collect()
     }
 
     fn render_commit(&self, commit: &Commit, cx: &Context<Self>) -> impl IntoElement {
@@ -617,7 +628,8 @@ fn full_message(summary: &str, description: &str) -> String {
 }
 
 impl Render for DetailsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.files.advance(window, cx);
         let palette = Palette::of(cx);
         let store = self.store.read(cx);
         let commit = store.selected_commit().cloned();
@@ -665,16 +677,12 @@ impl Render for DetailsPanel {
                         )
                     })
                     .when(!loading, |list| {
-                        list.child(
-                            uniform_list(
-                                "details-files",
-                                self.files.len(),
-                                cx.processor(Self::render_rows),
-                            )
-                            .track_scroll(&self.scroll_handle)
-                            .size_full(),
-                        )
-                        .vertical_scrollbar(&self.scroll_handle)
+                        list.child(self.files.virtual_list(
+                            cx.entity(),
+                            "details-files",
+                            Self::render_rows,
+                        ))
+                        .vertical_scrollbar(self.files.scroll_handle())
                     }),
             )
     }
@@ -682,6 +690,8 @@ impl Render for DetailsPanel {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
 
     use super::*;
@@ -735,6 +745,72 @@ mod tests {
         })
         .unwrap();
         cx.read(|cx| panel.read(cx).editor.is_some())
+    }
+
+    fn open_commit_tree(
+        cx: &mut TestAppContext,
+    ) -> (TestRepository, AnyWindowHandle, Entity<DetailsPanel>) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.write("README.md", "readme\n");
+        test.write("src/main.rs", "main\n");
+        test.write("src/ui/app.rs", "app\n");
+        let commit = test.commit_file("docs/guide.md", "guide\n", "Second");
+        let (handle, store, panel) = open_panel(&test, cx);
+        store.update(cx, |store, cx| store.select(Selection::Commit(commit), cx));
+        panel.update(cx, |panel, cx| panel.set_mode(FileListMode::Tree, cx));
+        cx.run_until_parked();
+        draw(handle, cx);
+        (test, handle, panel)
+    }
+
+    fn draw(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    }
+
+    fn files(panel: &Entity<DetailsPanel>, cx: &TestAppContext) -> usize {
+        cx.read(|cx| panel.read(cx).files.rows().len())
+    }
+
+    fn openness(panel: &Entity<DetailsPanel>, cx: &TestAppContext) -> Option<f32> {
+        cx.read(|cx| panel.read(cx).files.openness())
+    }
+
+    #[gpui_kit::test]
+    fn a_commit_folder_unfolds_progressively_and_a_new_list_mode_ends_the_fold(
+        cx: &mut TestAppContext,
+    ) {
+        let (_test, handle, panel) = open_commit_tree(cx);
+        assert_eq!(files(&panel, cx), 7);
+        panel.update(cx, |panel, cx| panel.toggle_folder("src/", cx));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        draw(handle, cx);
+        assert_eq!(files(&panel, cx), 4);
+        assert_eq!(openness(&panel, cx), None);
+
+        panel.update(cx, |panel, cx| panel.toggle_folder("src/", cx));
+        assert_eq!(files(&panel, cx), 7);
+        assert_eq!(openness(&panel, cx), Some(0.));
+        assert_eq!(cx.read(|cx| panel.read(cx).files.item_count()), 5);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw(handle, cx);
+        assert!(openness(&panel, cx).is_some_and(|openness| openness > 0. && openness < 1.));
+
+        panel.update(cx, |panel, cx| panel.set_mode(FileListMode::Path, cx));
+        assert_eq!(openness(&panel, cx), None);
+        assert_eq!(files(&panel, cx), 4);
+    }
+
+    #[gpui_kit::test]
+    fn commit_folders_fold_at_once_when_motion_is_reduced(cx: &mut TestAppContext) {
+        let (_test, _handle, panel) = open_commit_tree(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        panel.update(cx, |panel, cx| panel.toggle_folder("src/", cx));
+
+        assert_eq!(openness(&panel, cx), None);
+        assert_eq!(files(&panel, cx), 4);
     }
 
     #[gpui_kit::test]

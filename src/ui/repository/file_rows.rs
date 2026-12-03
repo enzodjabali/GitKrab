@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::git::FileChange;
+use crate::ui::repository::fold::Foldable;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FileListMode {
@@ -22,6 +23,15 @@ pub enum FileRow {
         depth: usize,
         with_directory: bool,
     },
+}
+
+impl Foldable for FileRow {
+    fn expansion(&self) -> Option<(&str, bool)> {
+        match self {
+            FileRow::Folder { path, expanded, .. } => Some((path, *expanded)),
+            FileRow::File { .. } => None,
+        }
+    }
 }
 
 pub fn build_file_rows(
@@ -198,6 +208,27 @@ mod tests {
             &rows[1],
             FileRow::Folder { path, .. } if path == "src/main/java/util/"
         ));
+    }
+
+    #[test]
+    fn names_the_path_and_the_state_of_each_folder() {
+        let collapsed = HashSet::from(["src/ui/".to_string()]);
+        let rows = build_file_rows(
+            &changes(&["docs/guide.md", "src/main.rs", "src/ui/app.rs"]),
+            FileListMode::Tree,
+            &collapsed,
+        );
+
+        assert_eq!(
+            rows.iter().map(FileRow::expansion).collect::<Vec<_>>(),
+            vec![
+                Some(("docs/", true)),
+                None,
+                Some(("src/", true)),
+                Some(("src/ui/", false)),
+                None,
+            ]
+        );
     }
 
     #[test]

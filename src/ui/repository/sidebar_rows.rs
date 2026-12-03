@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crate::git::{Branch, References, Remote, RemoteBranch, Stash, Submodule, Tag};
+use crate::ui::repository::fold::Foldable;
 use crate::ui::repository::reference_drop::DraggedReference;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,8 +102,8 @@ pub enum SidebarRow {
     },
 }
 
-impl SidebarRow {
-    pub fn expansion(&self) -> Option<(&str, bool)> {
+impl Foldable for SidebarRow {
+    fn expansion(&self) -> Option<(&str, bool)> {
         match self {
             SidebarRow::Section {
                 section, expanded, ..
