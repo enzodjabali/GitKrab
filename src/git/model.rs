@@ -116,6 +116,13 @@ pub struct References {
     pub branches: Vec<Branch>,
     pub remote_branches: Vec<RemoteBranch>,
     pub tags: Vec<Tag>,
+    pub replacements: Vec<Replacement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replacement {
+    pub original: String,
+    pub replacement: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

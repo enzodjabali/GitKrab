@@ -95,7 +95,9 @@ impl RejectedPush {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext, Entity, TestAppContext};
+    use std::sync::Arc;
+
+    use gpui_kit::{Entity, TestAppContext};
 
     use super::*;
     use crate::git::test_support::TestRepository;
@@ -103,9 +105,8 @@ mod tests {
         Branch, Commit, PullMode, References, RemoteBranch, rejected_as_non_fast_forward,
     };
     use crate::history::HistoryRow;
-    use crate::settings::{ProfileDraft, Settings, SettingsStore};
     use crate::ui::repository::store::RepositoryStore;
-    use crate::{theme, ui};
+    use crate::ui::repository::store::tests::open_store;
 
     fn target(branch: &str) -> PushTarget {
         PushTarget {
@@ -184,14 +185,15 @@ mod tests {
                     target: remote.to_string(),
                 }],
                 tags: Vec::new(),
+                replacements: Vec::new(),
             },
-            rows: vec![
+            rows: Arc::new(vec![
                 commit("merged", &["local", "newer"]),
                 commit("newer", &["remote"]),
                 commit("remote", &["base"]),
                 commit("local", &["base"]),
                 commit("base", &[]),
-            ],
+            ]),
             ..Snapshot::default()
         }
     }
@@ -253,23 +255,6 @@ mod tests {
             diverged.message(),
             "main has diverged from origin/main. Update your branch by doing a Pull."
         );
-    }
-
-    fn open_store(test: &TestRepository, cx: &mut TestAppContext) -> Entity<RepositoryStore> {
-        let mut settings = Settings::default();
-        settings.add_profile(&ProfileDraft {
-            name: "Work".to_string(),
-            git_name: "Ada Lovelace".to_string(),
-            git_email: "ada@example.com".to_string(),
-        });
-        let store = cx.update(|cx| {
-            ui::init(cx);
-            theme::init(cx);
-            SettingsStore::keep_in_memory(settings, cx);
-            cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx))
-        });
-        cx.run_until_parked();
-        store
     }
 
     fn push(store: &Entity<RepositoryStore>, cx: &mut TestAppContext) -> Option<String> {

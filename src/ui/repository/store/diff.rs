@@ -1,10 +1,12 @@
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use gpui_kit::component::diff::{DiffFile, DiffParseError};
 use gpui_kit::{AppContext, Context};
 
 use crate::file_kind::FileKind;
-use crate::git::{ConflictSide, FileChange, GitResult, Hunk, WorkingFileStamp};
+use crate::git::{ConflictSide, FileChange, GitResult, Hunk, Repository, WorkingFileStamp};
 
 use super::preview::{FilePreview, PreviewLimits, PreviewVersions};
 use super::{RepositoryStore, StoreEvent};
@@ -28,7 +30,7 @@ pub struct OpenedDiff {
     pub deleting_side: Option<ConflictSide>,
     pub preview: Option<Arc<FilePreview>>,
     pub versions: Option<PreviewVersions>,
-    pub(super) working_file: Option<WorkingFileStamp>,
+    pub(super) working: Option<WorkingStamps>,
 }
 
 impl OpenedDiff {
@@ -42,7 +44,7 @@ impl OpenedDiff {
             deleting_side: None,
             preview: None,
             versions: None,
-            working_file: None,
+            working: None,
         }
     }
 
@@ -107,13 +109,74 @@ fn parse_if_changed(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WorkingStamps {
+    setting_files: Option<Arc<[PathBuf]>>,
+    file: Option<WorkingFileStamp>,
+    index: Option<WorkingFileStamp>,
+    settings: Vec<Option<WorkingFileStamp>>,
+    conclusive: bool,
+}
+
+impl WorkingStamps {
+    fn read(repository: &Repository, path: &str) -> Self {
+        let setting_files = WorkingFileStamp::TELLS_EVERY_REWRITE
+            .then(|| repository.diff_setting_files(path).ok())
+            .flatten()
+            .map(Arc::from);
+        Self::read_at(repository, path, setting_files, SystemTime::now())
+    }
+
+    fn reread(&self, repository: &Repository, path: &str) -> Self {
+        Self::read_at(
+            repository,
+            path,
+            self.setting_files.clone(),
+            SystemTime::now(),
+        )
+    }
+
+    fn read_at(
+        repository: &Repository,
+        path: &str,
+        setting_files: Option<Arc<[PathBuf]>>,
+        moment: SystemTime,
+    ) -> Self {
+        let file = repository.working_file_stamp(path);
+        let index = repository.index_stamp();
+        let settings: Vec<_> = setting_files
+            .iter()
+            .flat_map(|files| files.iter())
+            .map(|setting_file| WorkingFileStamp::of(setting_file))
+            .collect();
+        let conclusive = WorkingFileStamp::TELLS_EVERY_REWRITE
+            && setting_files.is_some()
+            && [file, index]
+                .into_iter()
+                .chain(settings.iter().copied())
+                .flatten()
+                .all(|stamp| stamp.is_settled_at(moment) && !stamp.is_directory());
+        Self {
+            setting_files,
+            file,
+            index,
+            settings,
+            conclusive,
+        }
+    }
+
+    fn prove_unchanged(&self, current: &Self) -> bool {
+        self.conclusive && self == current
+    }
+}
+
 #[derive(Default)]
 struct LoadedPatch {
     patch: String,
     hunks: Vec<Hunk>,
     not_text: bool,
     deleting_side: Option<ConflictSide>,
-    working_file: Option<WorkingFileStamp>,
+    working: Option<WorkingStamps>,
 }
 
 impl RepositoryStore {
@@ -170,9 +233,11 @@ impl RepositoryStore {
             (Some((change, source)), Some(opened))
                 if opened.change == change && opened.source == source =>
             {
-                self.load_patch(cx);
                 if head_moved {
+                    self.load_patch(cx);
                     self.reload_file_view(cx);
+                } else {
+                    self.reload_patch_if_touched(cx);
                 }
             }
             (Some((change, source)), Some(opened)) => {
@@ -184,6 +249,34 @@ impl RepositoryStore {
             }
             _ => self.close_diff(cx),
         }
+    }
+
+    fn reload_patch_if_touched(&mut self, cx: &mut Context<Self>) {
+        let Some(opened) = &self.opened_diff else {
+            return;
+        };
+        let Some(known) = opened.working.clone() else {
+            self.load_patch(cx);
+            return;
+        };
+        let repository = self.repository.clone();
+        let path = opened.change.path.clone();
+        let revision = self.diff_revision;
+        cx.spawn(async move |store, cx| {
+            let unchanged = cx
+                .background_spawn(async move {
+                    known.prove_unchanged(&known.reread(&repository, &path))
+                })
+                .await;
+            store
+                .update(cx, |store, cx| {
+                    if store.diff_revision == revision && !unchanged {
+                        store.load_patch(cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub(super) fn load_patch(&mut self, cx: &mut Context<Self>) {
@@ -247,7 +340,7 @@ impl RepositoryStore {
                         }
                         _ => {
                             let staged = source == DiffSource::Staged;
-                            let working_file = repository.working_file_stamp(&change.path);
+                            let working = WorkingStamps::read(&repository, &change.path);
                             let patch = repository.working_file_patch(
                                 &change,
                                 staged,
@@ -257,7 +350,7 @@ impl RepositoryStore {
                             Ok(LoadedPatch {
                                 patch,
                                 hunks,
-                                working_file,
+                                working: Some(working),
                                 ..LoadedPatch::default()
                             })
                         }
@@ -300,9 +393,14 @@ impl RepositoryStore {
                                 || opened.hunks != loaded.hunks
                                 || opened.not_text != loaded.not_text
                                 || opened.deleting_side != loaded.deleting_side;
+                            let working_file = |working: &Option<WorkingStamps>| {
+                                working.as_ref().and_then(|working| working.file)
+                            };
                             blame_outdated = opened.parsed.is_some()
-                                && (changed || opened.working_file != loaded.working_file);
-                            opened.working_file = loaded.working_file;
+                                && (changed
+                                    || working_file(&opened.working)
+                                        != working_file(&loaded.working));
+                            opened.working = loaded.working;
                             if changed {
                                 if let Some(parsed) = parsed {
                                     opened.parsed = Some(parsed);
@@ -336,7 +434,10 @@ impl RepositoryStore {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::git::test_support::TestRepository;
 
     const PATCH: &str = "diff --git a/file.txt b/file.txt\nindex 111..222 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n";
     const CONFLICTED: &str = "one\n<<<<<<< HEAD\ntwo\n=======\n2\n>>>>>>> topic\nthree\n";
@@ -376,5 +477,105 @@ mod tests {
 
         assert_eq!(conflicts, Ok(1));
         assert!(parse_if_changed(Some(&conflict), CONFLICTED.to_string(), path).is_none());
+    }
+
+    const CLOCK_TICK: Duration = Duration::from_millis(50);
+
+    fn stamps_at(test: &TestRepository, path: &str, moment: SystemTime) -> WorkingStamps {
+        let setting_files = test.repository.diff_setting_files(path).ok().map(Arc::from);
+        WorkingStamps::read_at(&test.repository, path, setting_files, moment)
+    }
+
+    fn restamped_at(
+        test: &TestRepository,
+        path: &str,
+        known: &WorkingStamps,
+        moment: SystemTime,
+    ) -> WorkingStamps {
+        WorkingStamps::read_at(&test.repository, path, known.setting_files.clone(), moment)
+    }
+
+    #[test]
+    fn settled_stamps_prove_nothing_changed_until_the_file_or_the_index_is_written() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "one\n", "Add the file");
+        test.write("a.txt", "two\n");
+        let past = SystemTime::now() - Duration::from_secs(300);
+        let set_modified = |path: &str| {
+            std::fs::File::options()
+                .write(true)
+                .open(test.repository.root().join(path))
+                .and_then(|file| file.set_modified(past))
+                .unwrap();
+        };
+        set_modified("a.txt");
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let known = stamps_at(&test, "a.txt", later);
+        let current = |known: &WorkingStamps| restamped_at(&test, "a.txt", known, later);
+
+        assert_eq!(
+            known.prove_unchanged(&current(&known)),
+            WorkingFileStamp::TELLS_EVERY_REWRITE
+        );
+        let unsettled = stamps_at(&test, "a.txt", SystemTime::now());
+        assert!(!unsettled.prove_unchanged(&current(&unsettled)));
+        std::thread::sleep(CLOCK_TICK);
+        test.write("a.txt", "six\n");
+        set_modified("a.txt");
+        assert!(!known.prove_unchanged(&current(&known)));
+
+        let rewritten = current(&known);
+        test.git(&["add", "a.txt"]);
+        assert!(!rewritten.prove_unchanged(&current(&rewritten)));
+    }
+
+    #[test]
+    fn stamps_stop_proving_nothing_changed_when_attributes_or_config_change() {
+        let test = TestRepository::new();
+        test.commit_file("lib/a.txt", "one\n", "Add the file");
+        test.write("lib/a.txt", "two\n");
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let current = |known: &WorkingStamps| restamped_at(&test, "lib/a.txt", known, later);
+        let git_directory = test.repository.git_directory().to_path_buf();
+        let custom = test.repository.root().join("custom-attributes");
+        test.git(&[
+            "config",
+            "core.attributesFile",
+            &custom.display().to_string(),
+        ]);
+        let changes: [Box<dyn Fn()>; 6] = [
+            Box::new(|| test.write(".gitattributes", "*.txt -diff\n")),
+            Box::new(|| test.write("lib/.gitattributes", "*.txt -diff\n")),
+            Box::new(|| test.write(".gitattributes", "*.txt  diff\n")),
+            Box::new(|| {
+                std::fs::create_dir_all(git_directory.join("info")).unwrap();
+                std::fs::write(git_directory.join("info/attributes"), "*.txt -diff\n").unwrap();
+            }),
+            Box::new(|| std::fs::write(&custom, "*.txt -diff\n").unwrap()),
+            Box::new(|| {
+                test.git(&["config", "core.autocrlf", "true"]);
+            }),
+        ];
+
+        for change in changes {
+            let known = stamps_at(&test, "lib/a.txt", later);
+            assert_eq!(
+                known.prove_unchanged(&current(&known)),
+                WorkingFileStamp::TELLS_EVERY_REWRITE
+            );
+            std::thread::sleep(CLOCK_TICK);
+            change();
+            assert!(!known.prove_unchanged(&current(&known)));
+        }
+    }
+
+    #[test]
+    fn stamps_of_a_folder_never_prove_nothing_changed() {
+        let test = TestRepository::new();
+        test.commit_file("lib/a.txt", "one\n", "Add the file");
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let known = stamps_at(&test, "lib", later);
+
+        assert!(!known.prove_unchanged(&restamped_at(&test, "lib", &known, later)));
     }
 }
