@@ -5,14 +5,14 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{ActiveTheme, TitleBar, h_flex, status_bar::StatusBar, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, Decorations, Entity, IntoElement, ParentElement,
-    Render, ScrollHandle, SharedString, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowDecorations, WindowOptions, div, px, size,
+    AnyElement, App, AppContext, Context, Decorations, Entity, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, Styled, Subscription, Task, TitlebarOptions, Window,
+    WindowDecorations, WindowOptions, div, px,
 };
 
 use crate::brand::{APP_ID, APP_NAME, window_icon};
 use crate::git::{GitResult, Repository};
-use crate::settings::{Profile, ProfileId, SettingsStore};
+use crate::settings::{Profile, ProfileId, SettingsStore, WindowPlacement};
 use crate::theme::{self, Palette};
 use crate::ui::onboarding::Onboarding;
 use crate::ui::profile_menu::ProfileMenu;
@@ -20,6 +20,7 @@ use crate::ui::repository::{RepositoryView, TOOLBAR_HEIGHT};
 use crate::ui::spinner::Spinner;
 use crate::ui::start_page::StartPage;
 use crate::ui::tab_bar::{TabBar, repository_label};
+use crate::ui::window_placement;
 use crate::version::VERSION;
 
 const MENU_ROW_HEIGHT: f32 = 30.;
@@ -42,6 +43,14 @@ const OS: Os = if cfg!(target_os = "macos") {
 impl Os {
     fn shows_menus_in_window(self) -> bool {
         self != Os::Macos
+    }
+
+    fn ignores_window_state_before_mapping(self) -> bool {
+        self == Os::Linux
+    }
+
+    fn restores_window_position(self) -> bool {
+        self != Os::Linux
     }
 
     fn needs_own_title_bar(self, decorations: Decorations) -> bool {
@@ -89,15 +98,20 @@ fn frame_options(os: Os) -> WindowOptions {
 }
 
 pub fn open_main_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    let (display_id, window_bounds) =
+        window_placement::initial_bounds(cx, OS.restores_window_position());
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(960.), px(600.))),
+        window_bounds: Some(window_bounds),
+        display_id,
+        window_min_size: Some(window_placement::MINIMUM_SIZE),
         app_id: Some(APP_ID.to_string()),
         icon: window_icon(),
         ..frame_options(OS)
     };
     if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
+        if OS.ignores_window_state_before_mapping() {
+            window_placement::enter_state(window, window_bounds);
+        }
         cx.new(|cx| Workspace::new(window, cx))
     }) {
         eprintln!("failed to open the main window: {error}");
@@ -126,7 +140,9 @@ pub struct Workspace {
     shown: Option<PathBuf>,
     title: SharedString,
     tab_strip: ScrollHandle,
-    _settings: Subscription,
+    placement: Option<WindowPlacement>,
+    saving_placement: Task<()>,
+    _subscriptions: [Subscription; 4],
 }
 
 impl Workspace {
@@ -141,7 +157,18 @@ impl Workspace {
             shown: None,
             title: APP_NAME.into(),
             tab_strip: ScrollHandle::new(),
-            _settings: cx.observe_global_in::<SettingsStore>(window, Self::follow_settings),
+            placement: None,
+            saving_placement: Task::ready(()),
+            _subscriptions: [
+                cx.observe_global_in::<SettingsStore>(window, Self::follow_settings),
+                cx.observe_window_bounds(window, Self::placement_changed),
+                cx.on_release(|workspace, cx| workspace.save_placement(cx)),
+                cx.on_app_quit(|workspace, cx| {
+                    workspace.save_placement(cx);
+                    SettingsStore::flush(cx);
+                    async {}
+                }),
+            ],
         };
         workspace.follow_settings(window, cx);
         workspace
@@ -168,6 +195,33 @@ impl Workspace {
             let opened = Self::opened_repository(Ok(repository), window, cx);
             self.repositories.insert(path, opened);
             cx.notify();
+        }
+    }
+
+    fn placement_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self
+            .placement
+            .as_ref()
+            .or(SettingsStore::get(cx).window.as_ref());
+        let placement =
+            window_placement::observed(previous, window, cx, OS.restores_window_position());
+        if self.placement.as_ref() == Some(&placement) {
+            return;
+        }
+        self.placement = Some(placement);
+        self.saving_placement = cx.spawn(async move |workspace, cx| {
+            cx.background_executor()
+                .timer(window_placement::SAVE_DELAY)
+                .await;
+            workspace
+                .update(cx, |workspace, cx| workspace.save_placement(cx))
+                .ok();
+        });
+    }
+
+    fn save_placement(&self, cx: &mut App) {
+        if let Some(placement) = self.placement.clone() {
+            SettingsStore::remember_window(cx, placement);
         }
     }
 
@@ -763,6 +817,63 @@ mod tests {
         assert!(!menus);
     }
 
+    fn remembered_window(cx: &mut TestAppContext) -> Option<WindowPlacement> {
+        cx.update(|cx| SettingsStore::get(cx).window.clone())
+    }
+
+    #[gpui_kit::test]
+    fn remembers_the_window_size_once_resizing_settles(cx: &mut TestAppContext) {
+        let (handle, _) = open_workspace(Settings::default(), cx);
+
+        for width in [1000., 1100., 1234.] {
+            cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.)));
+            cx.executor()
+                .advance_clock(window_placement::SAVE_DELAY / 2);
+        }
+        cx.run_until_parked();
+        let while_resizing = remembered_window(cx);
+        cx.executor().advance_clock(window_placement::SAVE_DELAY);
+        cx.run_until_parked();
+        let settled = remembered_window(cx).unwrap();
+
+        assert_eq!(while_resizing, None);
+        assert_eq!(
+            (
+                settled.width,
+                settled.height,
+                settled.maximized,
+                settled.fullscreen
+            ),
+            (1234, 700, false, false)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn remembers_the_window_at_once_when_it_closes(cx: &mut TestAppContext) {
+        let (handle, _) = open_workspace(Settings::default(), cx);
+
+        cx.simulate_window_resize(handle, gpui_kit::size(px(1250.), px(810.)));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        let remembered = remembered_window(cx).unwrap();
+
+        assert_eq!((remembered.width, remembered.height), (1250, 810));
+    }
+
+    #[gpui_kit::test]
+    fn remembers_the_window_at_once_when_the_app_quits(cx: &mut TestAppContext) {
+        let (handle, _) = open_workspace(Settings::default(), cx);
+
+        cx.simulate_window_resize(handle, gpui_kit::size(px(1300.), px(820.)));
+        cx.run_until_parked();
+        cx.update(|cx| cx.shutdown());
+        let remembered = remembered_window(cx).unwrap();
+
+        assert_eq!((remembered.width, remembered.height), (1300, 820));
+    }
+
     #[test]
     fn lets_the_system_draw_the_title_bar_except_on_macos() {
         let cases = [
@@ -820,6 +931,20 @@ mod tests {
                 "{os:?} {decorations:?} onboarding: {onboarding}"
             );
         }
+    }
+
+    #[test]
+    fn restores_the_window_position_except_on_linux() {
+        assert!(!Os::Linux.restores_window_position());
+        assert!(Os::Windows.restores_window_position());
+        assert!(Os::Macos.restores_window_position());
+    }
+
+    #[test]
+    fn asks_again_for_the_saved_window_state_only_on_linux() {
+        assert!(Os::Linux.ignores_window_state_before_mapping());
+        assert!(!Os::Windows.ignores_window_state_before_mapping());
+        assert!(!Os::Macos.ignores_window_state_before_mapping());
     }
 
     #[test]
