@@ -8,6 +8,7 @@ mod git;
 mod graph;
 mod graphics;
 mod history;
+mod memory;
 mod pdf;
 mod settings;
 #[cfg(target_os = "linux")]
@@ -23,6 +24,7 @@ use settings::SettingsStore;
 use ui::workspace::open_main_window;
 
 fn main() {
+    memory::configure_allocator();
     if let Some(exit_code) = git::askpass::run_as_helper() {
         std::process::exit(exit_code);
     }

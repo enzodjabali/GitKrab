@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 
 use crate::git::{ConflictSide, FileVersion, Hunk, HunkLine, HunkSide, short_id};
+use crate::memory;
 use crate::pdf::Document;
 use crate::theme::{Palette, code_font_size};
 use crate::ui::clickable::Clickable;
@@ -286,6 +287,9 @@ impl DiffPanel {
         };
         let file = opened.map(|opened| (opened.change.path.clone(), opened.source.clone()));
         if file != self.file {
+            if self.file.is_some() {
+                memory::return_freed_memory(cx);
+            }
             self.prefers_text = false;
             self.document_side = VersionSide::After;
             self.copied = None;
