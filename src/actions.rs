@@ -226,7 +226,7 @@ fn in_repository(
             .downcast::<Workspace>();
         let view = workspace
             .ok()
-            .and_then(|workspace| workspace.read(cx).active_repository(cx));
+            .and_then(|workspace| workspace.read(cx).active_repository());
         if let Some(view) = view {
             view.update(cx, |view, cx| action(view, window, cx));
         }

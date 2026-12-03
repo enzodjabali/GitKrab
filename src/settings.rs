@@ -167,7 +167,25 @@ impl Profile {
     }
 
     pub fn has_repository(&self, repository: &Path) -> bool {
-        self.tabs.iter().any(|entry| entry.contains(repository))
+        self.tab_of(repository).is_some()
+    }
+
+    pub fn tab_of(&self, repository: &Path) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|entry| entry.contains(repository))
+    }
+
+    pub fn folder_repositories(&self, folder: &str) -> &[PathBuf] {
+        self.tabs
+            .iter()
+            .find_map(|entry| match entry {
+                TabEntry::Folder { name, repositories } if name == folder => {
+                    Some(repositories.as_slice())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     pub fn folder_names(&self) -> Vec<String> {
@@ -254,7 +272,7 @@ impl Profile {
         }
         self.detach(repository);
         let index = before
-            .and_then(|before| self.tabs.iter().position(|entry| entry.contains(before)))
+            .and_then(|before| self.tab_of(before))
             .unwrap_or(self.tabs.len());
         self.tabs.insert(
             index,
@@ -272,11 +290,7 @@ impl Profile {
         if self.folder_of(repository) == Some(folder) {
             return;
         }
-        let position = self
-            .tabs
-            .iter()
-            .position(|entry| entry.contains(repository))
-            .unwrap_or(self.tabs.len());
+        let position = self.tab_of(repository).unwrap_or(self.tabs.len());
         self.detach(repository);
         let exists = self.tabs.iter().any(|entry| entry.is_folder_named(folder));
         if !exists {
@@ -819,6 +833,22 @@ mod tests {
         assert_eq!(profile.folder_of(&path("alpha")), Some("Client"));
         assert_eq!(profile.folder_names(), vec!["Client"]);
         assert_eq!(profile.repositories().len(), 3);
+    }
+
+    #[test]
+    fn finds_the_tab_of_a_repository_and_the_content_of_a_folder() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+        profile.move_to_folder(&path("gamma"), "Client");
+        profile.move_to_folder(&path("alpha"), "Client");
+
+        assert_eq!(profile.tab_of(&path("beta")), Some(0));
+        assert_eq!(profile.tab_of(&path("alpha")), Some(1));
+        assert_eq!(profile.tab_of(&path("delta")), None);
+        assert_eq!(
+            profile.folder_repositories("Client"),
+            [path("gamma"), path("alpha")]
+        );
+        assert!(profile.folder_repositories("Archive").is_empty());
     }
 
     #[test]
