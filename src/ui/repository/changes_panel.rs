@@ -12,15 +12,16 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    Window, div, px,
 };
 
 use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus};
 use crate::theme::Palette;
 use crate::ui::clickable::Clickable;
 use crate::ui::dialog::{destructive_footer, open_alert_dialog};
-use crate::ui::repository::file_list::{file_row, folder_row};
+use crate::ui::repository::file_list::{FILE_ROW_HEIGHT, file_row, folder_row};
 use crate::ui::repository::file_rows::{FileListMode, FileRow, build_file_rows};
+use crate::ui::repository::fold::FoldingList;
 use crate::ui::repository::menus::{file_view_items, folder_items};
 use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection, StoreEvent};
 use crate::ui::segmented::SegmentedControl;
@@ -48,11 +49,9 @@ pub struct ChangesPanel {
     mode: FileListMode,
     unstaged_collapsed: HashSet<String>,
     staged_collapsed: HashSet<String>,
-    unstaged: Vec<FileRow>,
-    staged: Vec<FileRow>,
+    unstaged: FoldingList<FileRow>,
+    staged: FoldingList<FileRow>,
     listed_revision: Option<usize>,
-    unstaged_scroll: UniformListScrollHandle,
-    staged_scroll: UniformListScrollHandle,
     summary: Entity<InputState>,
     description: Entity<TextareaState>,
     amended_head: Option<String>,
@@ -83,11 +82,9 @@ impl ChangesPanel {
             mode: FileListMode::default(),
             unstaged_collapsed: HashSet::new(),
             staged_collapsed: HashSet::new(),
-            unstaged: Vec::new(),
-            staged: Vec::new(),
+            unstaged: FoldingList::new(FILE_ROW_HEIGHT),
+            staged: FoldingList::new(FILE_ROW_HEIGHT),
             listed_revision: None,
-            unstaged_scroll: UniformListScrollHandle::new(),
-            staged_scroll: UniformListScrollHandle::new(),
             summary,
             description,
             amended_head: None,
@@ -110,12 +107,37 @@ impl ChangesPanel {
         cx.notify();
     }
 
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
+    fn listed_rows(&self, area: Area, cx: &App) -> Vec<FileRow> {
         let status = &self.store.read(cx).snapshot().status;
-        let mut unstaged = status.conflicted.clone();
-        unstaged.extend(status.unstaged.iter().cloned());
-        self.unstaged = build_file_rows(&unstaged, self.mode, &self.unstaged_collapsed);
-        self.staged = build_file_rows(&status.staged, self.mode, &self.staged_collapsed);
+        match area {
+            Area::Unstaged => {
+                let mut unstaged = status.conflicted.clone();
+                unstaged.extend(status.unstaged.iter().cloned());
+                build_file_rows(&unstaged, self.mode, &self.unstaged_collapsed)
+            }
+            Area::Staged => build_file_rows(&status.staged, self.mode, &self.staged_collapsed),
+        }
+    }
+
+    fn list(&self, area: Area) -> &FoldingList<FileRow> {
+        match area {
+            Area::Unstaged => &self.unstaged,
+            Area::Staged => &self.staged,
+        }
+    }
+
+    fn list_mut(&mut self, area: Area) -> &mut FoldingList<FileRow> {
+        match area {
+            Area::Unstaged => &mut self.unstaged,
+            Area::Staged => &mut self.staged,
+        }
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let unstaged = self.listed_rows(Area::Unstaged, cx);
+        let staged = self.listed_rows(Area::Staged, cx);
+        self.unstaged.set_rows(unstaged);
+        self.staged.set_rows(staged);
         cx.notify();
     }
 
@@ -295,7 +317,9 @@ impl ChangesPanel {
         if !collapsed.remove(path) {
             collapsed.insert(path.to_string());
         }
-        self.rebuild(cx);
+        let rows = self.listed_rows(area, cx);
+        self.list_mut(area).toggle_rows(path, rows, cx);
+        cx.notify();
     }
 
     fn staged_count(&self, cx: &Context<Self>) -> usize {
@@ -337,10 +361,7 @@ impl ChangesPanel {
 
     fn render_rows(&self, area: Area, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
         let palette = Palette::of(cx);
-        let rows = match area {
-            Area::Unstaged => &self.unstaged,
-            Area::Staged => &self.staged,
-        };
+        let list = self.list(area);
         let opened = self
             .store
             .read(cx)
@@ -350,81 +371,77 @@ impl ChangesPanel {
             Area::Unstaged => ("Stage", "unstaged"),
             Area::Staged => ("Unstage", "staged"),
         };
-        range
-            .filter_map(|index| {
-                let row = rows.get(index)?;
-                let id = SharedString::from(format!("{id_prefix}-{index}"));
-                let button_id = SharedString::from(format!("{id_prefix}-action-{index}"));
-                Some(match row {
-                    FileRow::Folder {
-                        path,
-                        label,
-                        depth,
-                        expanded,
-                    } => {
-                        let toggled = path.clone();
-                        let paths = vec![path.trim_end_matches('/').to_string()];
-                        let store = self.store.clone();
-                        let menu_store = self.store.clone();
-                        let menu_path = path.clone();
-                        folder_row(id, label, *depth, *expanded, &palette)
-                            .group(ROW_GROUP)
-                            .child(row_action(button_id, action_label, move |_, cx| {
-                                let paths = paths.clone();
-                                store.update(cx, |store, cx| match area {
-                                    Area::Unstaged => store.stage(paths, cx),
-                                    Area::Staged => store.unstage(paths, cx),
-                                });
-                            }))
-                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                panel.toggle_folder(area, &toggled, cx)
-                            }))
-                            .context_menu(move |menu, _, _| {
-                                folder_items(menu, &menu_store, &menu_path)
-                            })
-                            .into_any_element()
-                    }
-                    FileRow::File {
-                        change,
-                        depth,
-                        with_directory,
-                    } => {
-                        let source = if change.kind == ChangeKind::Conflicted {
-                            DiffSource::Conflict
-                        } else {
-                            area.source()
-                        };
-                        let selected = opened.as_ref().is_some_and(|(path, opened_source)| {
-                            path == &change.path && opened_source == &source
-                        });
-                        let store = self.store.clone();
-                        let action_store = self.store.clone();
-                        let menu_store = self.store.clone();
-                        let opened_change = change.clone();
-                        let action_path = change.path.clone();
-                        let menu_change = change.clone();
-                        file_row(id, change, *depth, *with_directory, selected, &palette)
-                            .group(ROW_GROUP)
-                            .child(row_action(button_id, action_label, move |_, cx| {
-                                let paths = vec![action_path.clone()];
-                                action_store.update(cx, |store, cx| match area {
-                                    Area::Unstaged => store.stage(paths, cx),
-                                    Area::Staged => store.unstage(paths, cx),
-                                });
-                            }))
-                            .on_click(move |_, _, cx| {
-                                let change = opened_change.clone();
-                                let source = source.clone();
-                                store.update(cx, |store, cx| store.open_diff(change, source, cx));
-                            })
-                            .context_menu(move |menu, _, _| {
-                                file_menu(menu, area, &menu_change, &menu_store)
-                            })
-                            .into_any_element()
-                    }
-                })
-            })
-            .collect()
+        list.render_items(range, |index, row| {
+            let id = SharedString::from(format!("{id_prefix}-{index}"));
+            let button_id = SharedString::from(format!("{id_prefix}-action-{index}"));
+            match row {
+                FileRow::Folder {
+                    path,
+                    label,
+                    depth,
+                    expanded,
+                } => {
+                    let toggled = path.clone();
+                    let paths = vec![path.trim_end_matches('/').to_string()];
+                    let store = self.store.clone();
+                    let menu_store = self.store.clone();
+                    let menu_path = path.clone();
+                    let openness = list.openness_of(path, *expanded);
+                    folder_row(id, label, *depth, *expanded, openness, &palette)
+                        .group(ROW_GROUP)
+                        .child(row_action(button_id, action_label, move |_, cx| {
+                            let paths = paths.clone();
+                            store.update(cx, |store, cx| match area {
+                                Area::Unstaged => store.stage(paths, cx),
+                                Area::Staged => store.unstage(paths, cx),
+                            });
+                        }))
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.toggle_folder(area, &toggled, cx)
+                        }))
+                        .context_menu(move |menu, _, _| folder_items(menu, &menu_store, &menu_path))
+                        .into_any_element()
+                }
+                FileRow::File {
+                    change,
+                    depth,
+                    with_directory,
+                } => {
+                    let source = if change.kind == ChangeKind::Conflicted {
+                        DiffSource::Conflict
+                    } else {
+                        area.source()
+                    };
+                    let selected = opened.as_ref().is_some_and(|(path, opened_source)| {
+                        path == &change.path && opened_source == &source
+                    });
+                    let store = self.store.clone();
+                    let action_store = self.store.clone();
+                    let menu_store = self.store.clone();
+                    let opened_change = change.clone();
+                    let action_path = change.path.clone();
+                    let menu_change = change.clone();
+                    file_row(id, change, *depth, *with_directory, selected, &palette)
+                        .group(ROW_GROUP)
+                        .child(row_action(button_id, action_label, move |_, cx| {
+                            let paths = vec![action_path.clone()];
+                            action_store.update(cx, |store, cx| match area {
+                                Area::Unstaged => store.stage(paths, cx),
+                                Area::Staged => store.unstage(paths, cx),
+                            });
+                        }))
+                        .on_click(move |_, _, cx| {
+                            let change = opened_change.clone();
+                            let source = source.clone();
+                            store.update(cx, |store, cx| store.open_diff(change, source, cx));
+                        })
+                        .context_menu(move |menu, _, _| {
+                            file_menu(menu, area, &menu_change, &menu_store)
+                        })
+                        .into_any_element()
+                }
+            }
+        })
     }
 
     fn render_header(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -476,24 +493,21 @@ impl ChangesPanel {
 
     fn render_section(&self, area: Area, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let (title, count, button, list_id, rows, scroll) = match area {
+        let (title, count, button, list_id) = match area {
             Area::Unstaged => (
                 "Unstaged Files",
                 self.unstaged_count(cx),
                 "Stage all changes",
                 "unstaged-files",
-                self.unstaged.len(),
-                self.unstaged_scroll.clone(),
             ),
             Area::Staged => (
                 "Staged Files",
                 self.staged_count(cx),
                 "Unstage all changes",
                 "staged-files",
-                self.staged.len(),
-                self.staged_scroll.clone(),
             ),
         };
+        let list = self.list(area);
         let colors = match area {
             Area::Unstaged => palette.stage,
             Area::Staged => palette.unstage,
@@ -540,17 +554,11 @@ impl ChangesPanel {
                     .overflow_hidden()
                     .bg(palette.panel)
                     .child(
-                        uniform_list(
-                            list_id,
-                            rows,
-                            cx.processor(move |panel, range, _, cx| {
-                                panel.render_rows(area, range, cx)
-                            }),
-                        )
-                        .track_scroll(&scroll)
-                        .size_full(),
+                        list.virtual_list(cx.entity(), list_id, move |panel, range, _, cx| {
+                            panel.render_rows(area, range, cx)
+                        }),
                     )
-                    .vertical_scrollbar(&scroll),
+                    .vertical_scrollbar(list.scroll_handle()),
             )
     }
 
@@ -600,7 +608,9 @@ impl ChangesPanel {
 }
 
 impl Render for ChangesPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.unstaged.advance(window, cx);
+        self.staged.advance(window, cx);
         let palette = Palette::of(cx);
         let mode = self.mode;
         v_flex()
@@ -810,7 +820,12 @@ fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: 
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
+    use std::time::Duration;
+
+    use gpui_kit::{
+        AnyWindowHandle, Modifiers, Pixels, Point, TestAppContext, VisualTestContext,
+        WindowOptions, point,
+    };
 
     use super::*;
     use crate::git::test_support::TestRepository;
@@ -838,6 +853,132 @@ mod tests {
                 .unwrap();
             (handle, store, panel)
         })
+    }
+
+    fn open_tree(
+        cx: &mut TestAppContext,
+    ) -> (
+        TestRepository,
+        AnyWindowHandle,
+        Entity<RepositoryStore>,
+        Entity<ChangesPanel>,
+    ) {
+        let test = TestRepository::new();
+        test.commit_file("src/one.txt", "1\n", "First");
+        test.commit_file("src/two.txt", "2\n", "Second");
+        test.commit_file("docs/guide.md", "g\n", "Third");
+        test.write("src/one.txt", "one\n");
+        test.write("src/two.txt", "two\n");
+        test.write("docs/guide.md", "guide\n");
+        test.git(&["add", "docs/guide.md"]);
+        let (handle, store, panel) = open_panel(&test, cx);
+        store.update(cx, |store, cx| store.select(Selection::WorkingTree, cx));
+        panel.update(cx, |panel, cx| panel.set_mode(FileListMode::Tree, cx));
+        cx.run_until_parked();
+        draw(handle, cx);
+        (test, handle, store, panel)
+    }
+
+    fn draw(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    }
+
+    fn wait(milliseconds: u64, handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.executor()
+            .advance_clock(Duration::from_millis(milliseconds));
+        draw(handle, cx);
+    }
+
+    fn rows(panel: &Entity<ChangesPanel>, area: Area, cx: &TestAppContext) -> usize {
+        cx.read(|cx| panel.read(cx).list(area).rows().len())
+    }
+
+    fn openness(panel: &Entity<ChangesPanel>, area: Area, cx: &TestAppContext) -> Option<f32> {
+        cx.read(|cx| panel.read(cx).list(area).openness())
+    }
+
+    fn opened_path(store: &Entity<RepositoryStore>, cx: &TestAppContext) -> Option<String> {
+        cx.read(|cx| {
+            store
+                .read(cx)
+                .opened_diff()
+                .map(|opened| opened.change.path.clone())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_folded_folder_keeps_its_files_on_screen_until_the_fold_ends(cx: &mut TestAppContext) {
+        let (_test, handle, _store, panel) = open_tree(cx);
+        assert_eq!(rows(&panel, Area::Unstaged, cx), 3);
+        assert_eq!(rows(&panel, Area::Staged, cx), 2);
+
+        panel.update(cx, |panel, cx| {
+            panel.toggle_folder(Area::Unstaged, "src/", cx)
+        });
+        assert_eq!(rows(&panel, Area::Unstaged, cx), 1);
+        assert_eq!(openness(&panel, Area::Unstaged, cx), Some(1.));
+        assert_eq!(cx.read(|cx| panel.read(cx).unstaged.item_count()), 2);
+        assert_eq!(openness(&panel, Area::Staged, cx), None);
+
+        wait(75, handle, cx);
+        assert!(
+            openness(&panel, Area::Unstaged, cx)
+                .is_some_and(|openness| openness > 0. && openness < 1.)
+        );
+
+        wait(100, handle, cx);
+        assert_eq!(openness(&panel, Area::Unstaged, cx), None);
+        assert_eq!(rows(&panel, Area::Unstaged, cx), 1);
+        assert_eq!(rows(&panel, Area::Staged, cx), 2);
+    }
+
+    #[gpui_kit::test]
+    fn files_folding_away_ignore_the_pointer_and_unfolding_ones_open_their_diff(
+        cx: &mut TestAppContext,
+    ) {
+        let (_test, handle, store, panel) = open_tree(cx);
+        let list = cx.read(|cx| panel.read(cx).unstaged.scroll_handle().bounds());
+        let row = |index: usize| -> Point<Pixels> {
+            point(
+                list.origin.x + px(60.),
+                list.origin.y + px(FILE_ROW_HEIGHT * (index as f32 + 0.5)),
+            )
+        };
+        let click = |index: usize, cx: &mut TestAppContext| {
+            VisualTestContext::from_window(handle, cx)
+                .simulate_click(row(index), Modifiers::none());
+        };
+
+        click(0, cx);
+        assert!(cx.read(|cx| panel.read(cx).unstaged_collapsed.contains("src/")));
+        wait(10, handle, cx);
+        click(1, cx);
+        assert_eq!(opened_path(&store, cx), None);
+
+        wait(200, handle, cx);
+        click(0, cx);
+        assert!(cx.read(|cx| panel.read(cx).unstaged_collapsed.is_empty()));
+        wait(150, handle, cx);
+        assert!(openness(&panel, Area::Unstaged, cx).is_some());
+        click(1, cx);
+        assert_eq!(opened_path(&store, cx), Some("src/one.txt".to_string()));
+    }
+
+    #[gpui_kit::test]
+    fn staging_midway_through_a_fold_ends_it_at_once_with_the_new_files(cx: &mut TestAppContext) {
+        let (_test, handle, store, panel) = open_tree(cx);
+
+        panel.update(cx, |panel, cx| {
+            panel.toggle_folder(Area::Unstaged, "src/", cx)
+        });
+        wait(50, handle, cx);
+        store.update(cx, |store, cx| store.stage(vec!["src".to_string()], cx));
+        cx.run_until_parked();
+
+        assert_eq!(openness(&panel, Area::Unstaged, cx), None);
+        assert_eq!(rows(&panel, Area::Unstaged, cx), 0);
+        assert_eq!(rows(&panel, Area::Staged, cx), 5);
     }
 
     #[gpui_kit::test]
