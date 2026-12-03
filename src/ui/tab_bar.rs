@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -21,7 +22,7 @@ const TAB_GROUP: &str = "repository-tab";
 
 #[derive(Clone)]
 struct DraggedTab {
-    path: PathBuf,
+    path: Rc<Path>,
     label: SharedString,
 }
 
@@ -42,46 +43,35 @@ impl Render for DraggedTab {
 }
 
 #[derive(IntoElement)]
-pub struct TabBar;
+pub struct TabBar {
+    scroll: ScrollHandle,
+}
+
+impl TabBar {
+    pub fn new(scroll: ScrollHandle) -> Self {
+        Self { scroll }
+    }
+}
 
 impl RenderOnce for TabBar {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let (entries, active) = SettingsStore::active_profile(cx)
-            .map(|profile| (profile.tabs.clone(), profile.active_repository.clone()))
+        let profile = SettingsStore::active_profile(cx);
+        let entries = profile
+            .map(|profile| profile.tabs.as_slice())
             .unwrap_or_default();
-        let scroll = window
-            .use_keyed_state("tab-strip-scroll", cx, |_, _| ScrollHandle::new())
-            .read(cx)
-            .clone();
-        let revealed = window.use_keyed_state("tab-strip-revealed", cx, |_, _| None::<PathBuf>);
-        if *revealed.read(cx) != active {
-            let index = active.as_deref().and_then(|active| {
-                entries.iter().position(|entry| match entry {
-                    TabEntry::Repository { path } => path == active,
-                    TabEntry::Folder { repositories, .. } => {
-                        repositories.iter().any(|path| path == active)
-                    }
-                })
-            });
-            if let Some(index) = index {
-                scroll.scroll_to_item(index);
-            }
-            let active = active.clone();
-            revealed.update(cx, |revealed, _| *revealed = active);
-        }
+        let active = profile.and_then(|profile| profile.active_repository.as_deref());
 
         let tabs = entries
             .iter()
             .enumerate()
             .map(|(index, entry)| match entry {
                 TabEntry::Repository { path } => {
-                    repository_tab(index, path, active.as_deref() == Some(path), &palette)
+                    repository_tab(index, path, active == Some(path.as_path()), &palette)
                         .into_any_element()
                 }
                 TabEntry::Folder { name, repositories } => {
-                    folder_tab(index, name, repositories, active.as_deref(), &palette)
-                        .into_any_element()
+                    folder_tab(index, name, repositories, active, &palette).into_any_element()
                 }
             });
 
@@ -103,11 +93,11 @@ impl RenderOnce for TabBar {
                             .h_full()
                             .overflow_x_scroll()
                             .lock_scroll_axis()
-                            .track_scroll(&scroll)
+                            .track_scroll(&self.scroll)
                             .children(tabs)
                             .when(active.is_none(), |strip| strip.child(start_tab(&palette))),
                     )
-                    .child(ScrollableMask::vertical_wheel(&scroll)),
+                    .child(ScrollableMask::vertical_wheel(&self.scroll)),
             )
             .child(
                 Button::new("new-tab")
@@ -126,9 +116,8 @@ impl RenderOnce for TabBar {
                     .h_full()
                     .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(palette.drop_target))
                     .on_drop(|dragged: &DraggedTab, _, cx| {
-                        let path = dragged.path.clone();
                         SettingsStore::update_profile(cx, |profile| {
-                            profile.move_repository(&path, None)
+                            profile.move_repository(&dragged.path, None)
                         });
                     }),
             )
@@ -180,17 +169,17 @@ fn repository_tab(
     active: bool,
     palette: &Palette,
 ) -> impl IntoElement + use<> {
-    let label: SharedString = repository_label(path).into();
+    let path: Rc<Path> = path.into();
+    let label: SharedString = repository_label(&path).into();
     let dragged = DraggedTab {
-        path: path.to_path_buf(),
+        path: path.clone(),
         label: label.clone(),
     };
     let drop_target = palette.drop_target;
-    let activated = path.to_path_buf();
-    let closed_by_button = path.to_path_buf();
-    let closed_by_middle_click = path.to_path_buf();
-    let dropped_before = path.to_path_buf();
-    let menu_path = path.to_path_buf();
+    let closed_by_button = path.clone();
+    let closed_by_middle_click = path.clone();
+    let dropped_before = path.clone();
+    let menu_path = path.clone();
 
     tab_frame(active, palette)
         .id(("repository-tab", index))
@@ -220,17 +209,15 @@ fn repository_tab(
                         }),
                 ),
         )
-        .on_click(move |_, _, cx| activate(Some(&activated), cx))
+        .on_click(move |_, _, cx| activate(Some(&*path), cx))
         .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
             close(&closed_by_middle_click, cx)
         })
         .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
         .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_target))
         .on_drop(move |dragged: &DraggedTab, _, cx| {
-            let moved = dragged.path.clone();
-            let before = dropped_before.clone();
             SettingsStore::update_profile(cx, |profile| {
-                profile.move_repository(&moved, Some(&before))
+                profile.move_repository(&dragged.path, Some(&*dropped_before))
             });
         })
         .context_menu(move |menu, _, cx| repository_menu(menu, &menu_path, cx))
@@ -299,31 +286,25 @@ fn folder_tab(
     active: Option<&Path>,
     palette: &Palette,
 ) -> impl IntoElement + use<> {
-    let active_inside = active
-        .filter(|active| repositories.iter().any(|path| path == active))
-        .map(Path::to_path_buf);
-    let label: SharedString = match &active_inside {
+    let active_inside = active.filter(|active| repositories.iter().any(|path| path == active));
+    let label: SharedString = match active_inside {
         Some(active) => format!("{name} / {}", repository_label(active)).into(),
         None => name.to_string().into(),
     };
     let drop_target = palette.drop_target;
-    let dropped_into = name.to_string();
-    let dropdown_folder = name.to_string();
-    let menu_folder = name.to_string();
-    let dropdown_repositories = repositories.to_vec();
-    let menu_repositories = repositories.to_vec();
-    let dropdown_active = active_inside.clone();
-    let menu_active = active_inside.clone();
-    let closed = active_inside.clone();
+    let folder: Rc<str> = name.into();
+    let dropped_into = folder.clone();
+    let dropdown_folder = folder.clone();
+    let closed = active_inside.map(Path::to_path_buf);
 
     tab_frame(active_inside.is_some(), palette)
         .id(("folder-tab", index))
         .max_w(px(TAB_MAX_WIDTH * 1.5))
         .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_target))
         .on_drop(move |dragged: &DraggedTab, _, cx| {
-            let moved = dragged.path.clone();
-            let folder = dropped_into.clone();
-            SettingsStore::update_profile(cx, |profile| profile.move_to_folder(&moved, &folder));
+            SettingsStore::update_profile(cx, |profile| {
+                profile.move_to_folder(&dragged.path, &dropped_into)
+            });
         })
         .child(
             Button::new(("folder-button", index))
@@ -345,14 +326,7 @@ fn folder_tab(
                         )
                         .child(Icon::new(IconName::ChevronDown).xsmall()),
                 )
-                .dropdown_menu(move |menu, _, _| {
-                    folder_menu(
-                        menu,
-                        &dropdown_folder,
-                        &dropdown_repositories,
-                        dropdown_active.as_deref(),
-                    )
-                }),
+                .dropdown_menu(move |menu, _, cx| folder_menu(menu, &dropdown_folder, cx)),
         )
         .children(closed.map(|closed| {
             Button::new(("close-folder-tab", index))
@@ -363,22 +337,17 @@ fn folder_tab(
                 .icon(IconName::X)
                 .on_click(move |_, _, cx| close(&closed, cx))
         }))
-        .context_menu(move |menu, _, _| {
-            folder_menu(
-                menu,
-                &menu_folder,
-                &menu_repositories,
-                menu_active.as_deref(),
-            )
-        })
+        .context_menu(move |menu, _, cx| folder_menu(menu, &folder, cx))
 }
 
-fn folder_menu(
-    menu: PopupMenu,
-    folder: &str,
-    repositories: &[PathBuf],
-    active: Option<&Path>,
-) -> PopupMenu {
+fn folder_menu(menu: PopupMenu, folder: &str, cx: &App) -> PopupMenu {
+    let profile = SettingsStore::active_profile(cx);
+    let repositories = profile
+        .map(|profile| profile.folder_repositories(folder))
+        .unwrap_or_default();
+    let active = profile
+        .and_then(|profile| profile.active_repository.as_deref())
+        .filter(|active| repositories.iter().any(|path| path == active));
     let mut menu = menu;
     for repository in repositories {
         let activated = repository.clone();

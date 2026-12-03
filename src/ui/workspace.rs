@@ -7,8 +7,8 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Sizable, TitleBar, h_flex, status_bar::StatusBar, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, Decorations, Entity, IntoElement, ParentElement,
-    Render, SharedString, Styled, TitlebarOptions, Window, WindowBounds, WindowDecorations,
-    WindowOptions, div, px, size,
+    Render, ScrollHandle, SharedString, Styled, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowDecorations, WindowOptions, div, px, size,
 };
 
 use crate::brand::{APP_ID, APP_NAME, window_icon};
@@ -125,27 +125,30 @@ pub struct Workspace {
     repositories: HashMap<PathBuf, OpenedRepository>,
     shown: Option<PathBuf>,
     title: SharedString,
+    tab_strip: ScrollHandle,
+    _settings: Subscription,
 }
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(APP_NAME);
         theme::follow_system_appearance(window);
-        Self {
+        let mut workspace = Self {
             menu_bar: OS.shows_menus_in_window().then(|| AppMenuBar::new(cx)),
             onboarding: None,
             profile: None,
             repositories: HashMap::new(),
             shown: None,
             title: APP_NAME.into(),
-        }
+            tab_strip: ScrollHandle::new(),
+            _settings: cx.observe_global_in::<SettingsStore>(window, Self::follow_settings),
+        };
+        workspace.follow_settings(window, cx);
+        workspace
     }
 
-    pub fn active_repository(&self, cx: &App) -> Option<Entity<RepositoryView>> {
-        let active = SettingsStore::active_profile(cx)?
-            .active_repository
-            .as_ref()?;
-        match self.repositories.get(active)? {
+    pub fn active_repository(&self) -> Option<Entity<RepositoryView>> {
+        match self.repositories.get(self.shown.as_ref()?)? {
             OpenedRepository::Ready(view) => Some(view.clone()),
             OpenedRepository::Opening | OpenedRepository::Failed(_) => None,
         }
@@ -168,6 +171,11 @@ impl Workspace {
         }
     }
 
+    fn follow_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_onboarding(window, cx);
+        self.sync_repositories(window, cx);
+    }
+
     fn sync_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let has_profile = SettingsStore::active_profile(cx).is_some();
         if has_profile {
@@ -187,9 +195,10 @@ impl Workspace {
             self.repositories.clear();
             self.profile = Some(profile.id);
         }
-        let open: Vec<PathBuf> = profile.repositories().into_iter().cloned().collect();
+        self.repositories
+            .retain(|path, _| profile.has_repository(path));
         let active = profile.active_repository.clone();
-        self.repositories.retain(|path, _| open.contains(path));
+        let active_tab = active.as_deref().and_then(|active| profile.tab_of(active));
 
         let title = window_title(active.as_deref());
         if title != self.title {
@@ -199,6 +208,9 @@ impl Workspace {
 
         if active != self.shown {
             self.shown = active.clone();
+            if let Some(tab) = active_tab {
+                self.tab_strip.scroll_to_item(tab);
+            }
             if let Some(OpenedRepository::Ready(view)) =
                 active.as_ref().and_then(|path| self.repositories.get(path))
             {
@@ -371,14 +383,12 @@ impl Workspace {
     }
 
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
-        let active =
-            SettingsStore::active_profile(cx).and_then(|profile| profile.active_repository.clone());
-        let Some(path) = active else {
+        let Some(path) = self.shown.as_deref() else {
             return self.render_start_page(cx);
         };
-        match self.repositories.get(&path) {
+        match self.repositories.get(path) {
             Some(OpenedRepository::Ready(view)) => view.clone().into_any_element(),
-            Some(OpenedRepository::Failed(message)) => self.render_failure(&path, message, cx),
+            Some(OpenedRepository::Failed(message)) => self.render_failure(path, message, cx),
             Some(OpenedRepository::Opening) | None => self.render_opening(cx),
         }
     }
@@ -402,14 +412,12 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_onboarding(window, cx);
-        self.sync_repositories(window, cx);
         let body = match &self.onboarding {
             Some(onboarding) => div().flex_1().child(onboarding.clone()).into_any_element(),
             None => v_flex()
                 .flex_1()
                 .overflow_hidden()
-                .child(TabBar)
+                .child(TabBar::new(self.tab_strip.clone()))
                 .child(
                     div()
                         .flex_1()
@@ -464,20 +472,48 @@ mod tests {
         })
     }
 
+    fn draft(name: &str) -> ProfileDraft {
+        ProfileDraft {
+            name: name.to_string(),
+            git_name: "Ada Lovelace".to_string(),
+            git_email: "ada@example.com".to_string(),
+        }
+    }
+
+    fn settings_with_tabs(tabs: &[&Path]) -> Settings {
+        let mut settings = Settings::default();
+        let profile = settings.add_profile(&draft("Work"));
+        if let Some(profile) = settings.profile_mut(profile) {
+            for tab in tabs {
+                profile.open_repository(tab);
+            }
+        }
+        settings
+    }
+
     fn open_workspace_on(
         tab: &Path,
         cx: &mut TestAppContext,
     ) -> (AnyWindowHandle, Entity<Workspace>) {
-        let mut settings = Settings::default();
-        let profile = settings.add_profile(&ProfileDraft {
-            name: "Work".to_string(),
-            git_name: "Ada Lovelace".to_string(),
-            git_email: "ada@example.com".to_string(),
-        });
-        if let Some(profile) = settings.profile_mut(profile) {
-            profile.open_repository(tab);
-        }
-        open_workspace(settings, cx)
+        open_workspace(settings_with_tabs(&[tab]), cx)
+    }
+
+    fn update_profile(cx: &mut TestAppContext, change: impl FnOnce(&mut Profile)) {
+        cx.update(|cx| SettingsStore::update_profile(cx, change));
+    }
+
+    fn states_of<const N: usize>(
+        workspace: &Entity<Workspace>,
+        paths: [&Path; N],
+        cx: &mut TestAppContext,
+    ) -> [&'static str; N] {
+        workspace.read_with(cx, |workspace, _| {
+            paths.map(|path| state_of(workspace, path))
+        })
+    }
+
+    fn title_of(handle: AnyWindowHandle, cx: &mut TestAppContext) -> Option<String> {
+        gpui_kit::VisualTestContext::from_window(handle, cx).window_title()
     }
 
     #[cfg(target_os = "linux")]
@@ -546,6 +582,105 @@ mod tests {
 
         assert_eq!(first, "opening");
         assert_eq!(message, Repository::open(&missing).unwrap_err().to_string());
+    }
+
+    #[gpui_kit::test]
+    fn opens_and_closes_the_tabs_as_the_settings_change(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let location = test.repository.location();
+        let (handle, workspace) = open_workspace(settings_with_tabs(&[]), cx);
+
+        update_profile(cx, |profile| profile.open_repository(location));
+        let [opened] = states_of(&workspace, [location], cx);
+        let opened_title = title_of(handle, cx);
+        update_profile(cx, |profile| profile.close_repository(location));
+        let [closed] = states_of(&workspace, [location], cx);
+        let closed_title = title_of(handle, cx);
+
+        assert_eq!(opened, "opening");
+        assert_eq!(opened_title, Some(window_title(Some(location)).to_string()));
+        assert_eq!(closed, "absent");
+        assert_eq!(closed_title, Some(APP_NAME.to_string()));
+    }
+
+    #[gpui_kit::test]
+    fn trades_the_tabs_of_one_profile_for_those_of_the_profile_it_switches_to(
+        cx: &mut TestAppContext,
+    ) {
+        let work = TestRepository::new();
+        let home = TestRepository::new();
+        let (work_tab, home_tab) = (work.repository.location(), home.repository.location());
+        let mut settings = settings_with_tabs(&[work_tab]);
+        let other = settings.add_profile(&draft("Home"));
+        if let Some(profile) = settings.profile_mut(other) {
+            profile.open_repository(home_tab);
+        }
+        let (handle, workspace) = open_workspace(settings, cx);
+
+        let before = states_of(&workspace, [work_tab, home_tab], cx);
+        cx.update(|cx| SettingsStore::update(cx, |settings| settings.active_profile = Some(other)));
+        let after = states_of(&workspace, [work_tab, home_tab], cx);
+
+        assert_eq!(before, ["opening", "absent"]);
+        assert_eq!(after, ["absent", "opening"]);
+        assert_eq!(
+            title_of(handle, cx),
+            Some(window_title(Some(home_tab)).to_string())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn leaves_the_onboarding_once_a_profile_exists_and_returns_to_it_without_one(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, workspace) = open_workspace(Settings::default(), cx);
+        let onboarding = |cx: &mut TestAppContext| {
+            workspace.read_with(cx, |workspace, _| workspace.onboarding.is_some())
+        };
+
+        let at_start = onboarding(cx);
+        let profile = cx.update(|cx| {
+            SettingsStore::update(cx, |settings| settings.add_profile(&draft("Work")))
+        });
+        let with_a_profile = onboarding(cx);
+        cx.update(|cx| SettingsStore::update(cx, |settings| settings.remove_profile(profile)));
+        let without_a_profile = onboarding(cx);
+
+        assert!(at_start);
+        assert!(!with_a_profile);
+        assert!(without_a_profile);
+    }
+
+    #[gpui_kit::test]
+    fn scrolls_the_tab_strip_to_the_tab_that_becomes_active(cx: &mut TestAppContext) {
+        let tabs: Vec<PathBuf> = (0..60)
+            .map(|index| PathBuf::from(format!("/nowhere/repository-{index}")))
+            .collect();
+        let listed: Vec<&Path> = tabs.iter().map(PathBuf::as_path).collect();
+        let mut settings = settings_with_tabs(&listed);
+        if let Some(profile) = settings.active_profile_mut() {
+            profile.active_repository = tabs.first().cloned();
+        }
+        let (handle, workspace) = open_workspace(settings, cx);
+        let scrolled = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            workspace.read_with(cx, |workspace, _| workspace.tab_strip.offset().x)
+        };
+
+        let on_the_first = scrolled(cx);
+        update_profile(cx, |profile| {
+            profile.active_repository = tabs.last().cloned()
+        });
+        let on_the_last = scrolled(cx);
+        update_profile(cx, |profile| {
+            profile.active_repository = tabs.first().cloned()
+        });
+        let back_on_the_first = scrolled(cx);
+
+        assert_eq!(on_the_first, px(0.));
+        assert!(on_the_last < px(0.));
+        assert_eq!(back_on_the_first, px(0.));
     }
 
     fn shown_appearance_after_opening(settings: Settings, cx: &mut TestAppContext) -> ThemeMode {
