@@ -21,6 +21,7 @@ mod push_banner;
 mod rebase_dialog;
 mod reference_drop;
 mod sidebar;
+mod sidebar_fold;
 mod sidebar_rows;
 mod store;
 mod toolbar;

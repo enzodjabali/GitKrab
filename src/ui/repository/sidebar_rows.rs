@@ -101,6 +101,18 @@ pub enum SidebarRow {
     },
 }
 
+impl SidebarRow {
+    pub fn expansion(&self) -> Option<(&str, bool)> {
+        match self {
+            SidebarRow::Section {
+                section, expanded, ..
+            } => Some((section.key(), *expanded)),
+            SidebarRow::Group { key, expanded, .. } => Some((key, *expanded)),
+            SidebarRow::Reference { .. } => None,
+        }
+    }
+}
+
 pub struct SidebarSource<'a> {
     pub references: &'a References,
     pub remotes: &'a [Remote],
@@ -668,6 +680,36 @@ mod tests {
             panic!("expected a submodule row");
         };
         assert_eq!(reference.target(), None);
+    }
+
+    #[test]
+    fn names_the_key_and_the_state_of_each_foldable_row() {
+        let references = references();
+        let remotes = remotes();
+        let source = SidebarSource {
+            references: &references,
+            remotes: &remotes,
+            stashes: &[],
+            submodules: &[],
+        };
+        let collapsed = HashSet::from(["local/feature".to_string()]);
+        let rows = SidebarIndex::new(&source).rows("", &collapsed);
+
+        assert_eq!(
+            rows.iter()
+                .filter_map(SidebarRow::expansion)
+                .collect::<Vec<_>>(),
+            vec![
+                ("local", true),
+                ("local/bugfix", true),
+                ("local/feature", false),
+                ("remote", true),
+                ("remote/fork", true),
+                ("remote/origin", true),
+                ("remote/origin/feature", true),
+                ("tags", true),
+            ]
+        );
     }
 
     #[test]
