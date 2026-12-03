@@ -26,8 +26,9 @@ use crate::graph::GraphRow;
 use crate::history::{HistoryRow, RefLabel, RefLabelKind, Snapshot};
 use crate::settings::{Preferences, SettingsStore};
 use crate::theme::{Palette, mix};
-use crate::time::{now, relative_time};
+use crate::time::{now, relative_time, relative_time_changes_at};
 use crate::ui::clickable::Clickable;
+use crate::ui::repository::date_refresh::{DateRefresh, is_scrolled_past};
 use crate::ui::repository::graph_canvas::{
     BAND_INSET, Connector, GraphColumn, NODE_AVATAR_DIAMETER, NODE_DIAMETER, NodeKind, ROW_HEIGHT,
     RowPainter, Segment, lanes_width,
@@ -97,6 +98,7 @@ pub struct GraphView {
     lane_position: f32,
     thumb_drag: Option<ThumbDrag>,
     summary_input: Entity<InputState>,
+    date_refresh: DateRefresh,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -138,6 +140,7 @@ impl GraphView {
             lane_position: 0.,
             thumb_drag: None,
             summary_input,
+            date_refresh: DateRefresh::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -288,6 +291,7 @@ impl GraphView {
                 let query = view.search_input.read(cx).value();
                 view.store
                     .update(cx, |store, cx| store.search_commits(&query, cx));
+                cx.notify();
             })
             .ok();
         }));
@@ -401,6 +405,7 @@ impl GraphView {
             .update(cx, |store, cx| store.select_row(target, cx));
         self.scroll_handle
             .scroll_to_item(target, ScrollStrategy::Nearest);
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -532,6 +537,13 @@ impl GraphView {
         let selected = store.selected_index();
         let search = store.search();
         let current_time = now();
+        if !is_scrolled_past(&range, &self.scroll_handle, ROW_HEIGHT) {
+            let next_period_change = (range.start.saturating_sub(1)..range.end)
+                .filter_map(|index| snapshot.rows.get(index)?.commit())
+                .map(|commit| relative_time_changes_at(current_time, commit.commit_time))
+                .min();
+            self.date_refresh.notify_at(next_period_change, cx);
+        }
         let working_line = WorkingLine::of(snapshot);
         let moved = self.label_list.shown().is_some_and(|shown| {
             snapshot.rows.get(shown.index).and_then(HistoryRow::id) != Some(shown.commit.as_str())
@@ -1755,6 +1767,8 @@ fn render_change_counts(changes: ChangeCounts, palette: &Palette) -> impl IntoEl
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
@@ -1783,6 +1797,18 @@ mod tests {
                 .unwrap();
             (handle, store, graph)
         })
+    }
+
+    fn count_redraws(
+        graph: &Entity<GraphView>,
+        cx: &mut TestAppContext,
+    ) -> (Rc<Cell<usize>>, Subscription) {
+        let redraws = Rc::new(Cell::new(0));
+        let counting = cx.update(|cx| {
+            let redraws = redraws.clone();
+            cx.observe(graph, move |_, _| redraws.set(redraws.get() + 1))
+        });
+        (redraws, counting)
     }
 
     fn widths(labels: f32, graph: f32) -> ColumnWidths {
@@ -2041,5 +2067,60 @@ mod tests {
         cx.run_until_parked();
         let shown = cx.read(|cx| field.read(cx).value().to_string());
         assert_eq!(shown, "Reword the parser");
+    }
+
+    #[gpui_kit::test]
+    fn redraws_once_the_date_of_a_shown_commit_reads_differently(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let (_, _, graph) = open_graph(&test, cx);
+        cx.run_until_parked();
+        let (redraws, _counting) = count_redraws(&graph, cx);
+        let wait = |seconds: u64, cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_secs(seconds));
+            cx.run_until_parked();
+        };
+
+        wait(30, cx);
+        assert_eq!(redraws.get(), 0);
+
+        wait(35, cx);
+        assert_eq!(redraws.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn redraws_when_a_key_keeps_the_selection_on_the_same_row(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.commit_file("b.txt", "b\n", "Second");
+        let (_, store, graph) = open_graph(&test, cx);
+        cx.run_until_parked();
+        store.update(cx, |store, cx| store.select_row(0, cx));
+        cx.run_until_parked();
+        let (redraws, _counting) = count_redraws(&graph, cx);
+
+        graph.update(cx, |graph, cx| graph.move_selection(-1, cx));
+        cx.run_until_parked();
+
+        assert_eq!(cx.read(|cx| store.read(cx).selected_index()), Some(0));
+        assert_eq!(redraws.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn redraws_when_the_search_stops_waiting_for_an_unchanged_query(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let (_, _, graph) = open_graph(&test, cx);
+        cx.run_until_parked();
+        let (redraws, _counting) = count_redraws(&graph, cx);
+
+        graph.update(cx, |graph, cx| graph.search_after_delay(cx));
+        cx.run_until_parked();
+        assert_eq!(redraws.get(), 1);
+
+        cx.executor().advance_clock(SEARCH_DELAY);
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| graph.read(cx).search_waiting));
+        assert_eq!(redraws.get(), 2);
     }
 }
