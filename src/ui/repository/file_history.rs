@@ -14,8 +14,9 @@ use gpui_kit::{
 use crate::avatars::Forge;
 use crate::git::{FileRevision, short_id};
 use crate::theme::Palette;
-use crate::time::{now, relative_time};
+use crate::time::{now, relative_time, relative_time_changes_at};
 use crate::ui::avatar::Avatar;
+use crate::ui::repository::date_refresh::{DateRefresh, is_scrolled_past};
 use crate::ui::repository::menus::show_in_file_manager;
 use crate::ui::repository::store::{DiffSource, Loadable, RepositoryStore};
 
@@ -25,6 +26,7 @@ const ROW_HEIGHT: f32 = 46.;
 pub struct FileHistoryList {
     store: Entity<RepositoryStore>,
     scroll_handle: UniformListScrollHandle,
+    date_refresh: DateRefresh,
     _subscription: Subscription,
 }
 
@@ -34,6 +36,7 @@ impl FileHistoryList {
         Self {
             store,
             scroll_handle: UniformListScrollHandle::new(),
+            date_refresh: DateRefresh::default(),
             _subscription: subscription,
         }
     }
@@ -54,6 +57,14 @@ impl FileHistoryList {
             _ => None,
         };
         let current_time = now();
+        if !is_scrolled_past(&range, &self.scroll_handle, ROW_HEIGHT) {
+            let next_date_change = range
+                .clone()
+                .filter_map(|index| revisions.get(index))
+                .map(|revision| relative_time_changes_at(current_time, revision.commit.author_time))
+                .min();
+            self.date_refresh.notify_at(next_date_change, cx);
+        }
         let forge = Forge::of_remotes(&store.snapshot().remotes);
         range
             .filter_map(|index| {

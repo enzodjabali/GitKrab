@@ -33,29 +33,47 @@ where
     }
 }
 
+struct Unit {
+    name: &'static str,
+    seconds: i64,
+    until: i64,
+}
+
+fn unit_of(elapsed: i64) -> Option<Unit> {
+    let (name, seconds, until) = match elapsed {
+        ..MINUTE => return None,
+        MINUTE..HOUR => ("minute", MINUTE, HOUR),
+        HOUR..DAY => ("hour", HOUR, DAY),
+        DAY..WEEK => ("day", DAY, WEEK),
+        WEEK..MONTH => ("week", WEEK, MONTH),
+        MONTH..YEAR => ("month", MONTH, YEAR),
+        YEAR.. => ("year", YEAR, i64::MAX),
+    };
+    Some(Unit {
+        name,
+        seconds,
+        until,
+    })
+}
+
 pub fn relative_time(now: i64, timestamp: i64) -> String {
     let elapsed = now - timestamp;
-    if elapsed < MINUTE {
+    let Some(unit) = unit_of(elapsed) else {
         return "just now".to_string();
-    }
-    let (count, unit) = if elapsed < HOUR {
-        (elapsed / MINUTE, "minute")
-    } else if elapsed < DAY {
-        (elapsed / HOUR, "hour")
-    } else if elapsed < WEEK {
-        (elapsed / DAY, "day")
-    } else if elapsed < MONTH {
-        (elapsed / WEEK, "week")
-    } else if elapsed < YEAR {
-        (elapsed / MONTH, "month")
-    } else {
-        (elapsed / YEAR, "year")
     };
-    match (count, unit) {
+    match (elapsed / unit.seconds, unit.name) {
         (1, "hour") => "an hour ago".to_string(),
-        (1, unit) => format!("a {unit} ago"),
-        (count, unit) => format!("{count} {unit}s ago"),
+        (1, name) => format!("a {name} ago"),
+        (count, name) => format!("{count} {name}s ago"),
     }
+}
+
+pub fn relative_time_changes_at(now: i64, timestamp: i64) -> i64 {
+    let elapsed = now - timestamp;
+    let changes_after = unit_of(elapsed).map_or(MINUTE, |unit| {
+        ((elapsed / unit.seconds + 1) * unit.seconds).min(unit.until)
+    });
+    timestamp + changes_after
 }
 
 #[cfg(test)]
@@ -90,5 +108,50 @@ mod tests {
         assert_eq!(ago(MONTH), "a month ago");
         assert_eq!(ago(7 * MONTH), "7 months ago");
         assert_eq!(ago(3 * YEAR), "3 years ago");
+    }
+
+    #[test]
+    fn tells_how_long_a_relative_time_keeps_reading_the_same() {
+        let now = 10 * YEAR;
+        let wait = |seconds: i64| relative_time_changes_at(now, now - seconds) - now;
+
+        assert_eq!(wait(5), 55);
+        assert_eq!(wait(-30), 90);
+        assert_eq!(wait(90), 30);
+        assert_eq!(wait(HOUR - 1), 1);
+        assert_eq!(wait(5 * HOUR + 10), HOUR - 10);
+        assert_eq!(wait(4 * WEEK), 2 * DAY);
+        assert_eq!(wait(YEAR - DAY), DAY);
+        assert_eq!(wait(3 * YEAR), YEAR);
+    }
+
+    #[test]
+    fn a_relative_time_reads_differently_exactly_when_announced() {
+        let timestamp = 1_000_000;
+        for elapsed in [
+            -90,
+            0,
+            59,
+            60,
+            61,
+            HOUR - 1,
+            HOUR,
+            2 * HOUR + 122,
+            DAY - 1,
+            6 * DAY + 5,
+            29 * DAY,
+            MONTH,
+            11 * MONTH + 7,
+            YEAR - 1,
+            4 * YEAR + 3,
+        ] {
+            let now = timestamp + elapsed;
+            let shown = relative_time(now, timestamp);
+            let changes_at = relative_time_changes_at(now, timestamp);
+
+            assert!(changes_at > now);
+            assert_eq!(relative_time(changes_at - 1, timestamp), shown);
+            assert_ne!(relative_time(changes_at, timestamp), shown);
+        }
     }
 }

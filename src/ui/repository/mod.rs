@@ -1,6 +1,7 @@
 mod blame_view;
 mod changes_panel;
 mod commands;
+mod date_refresh;
 mod details;
 mod dialogs;
 mod diff_panel;
@@ -31,7 +32,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt, h_resizable, resizable_panel, v_flex};
 use gpui_kit::{
     App, AppContext, AsyncApp, Context, Entity, Focusable, IntoElement, ParentElement, Pixels,
-    Render, Styled, Subscription, Task, WeakEntity, Window, div, px,
+    Render, StyleRefinement, Styled, Subscription, Task, WeakEntity, Window, div, px,
 };
 
 use crate::git::Repository;
@@ -51,7 +52,7 @@ use sidebar::Sidebar;
 pub use store::forget_opened_files;
 use store::{RepositoryStore, Selection, StoreEvent};
 pub use toolbar::TOOLBAR_HEIGHT;
-use toolbar::render_toolbar;
+use toolbar::Toolbar;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
 const RETURN_FETCH_AGE: Duration = Duration::from_secs(30);
@@ -68,6 +69,7 @@ const DETAILS_MAX_WIDTH: f32 = 720.;
 
 pub struct RepositoryView {
     store: Entity<RepositoryStore>,
+    toolbar: Entity<Toolbar>,
     graph: Entity<GraphView>,
     sidebar: Entity<Sidebar>,
     details: Entity<DetailsPanel>,
@@ -80,6 +82,7 @@ pub struct RepositoryView {
 impl RepositoryView {
     pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|cx| RepositoryStore::new(repository, cx));
+        let toolbar = cx.new(|cx| Toolbar::new(store.clone(), cx));
         let graph = cx.new(|cx| GraphView::new(store.clone(), window, cx));
         let sidebar = cx.new(|cx| Sidebar::new(store.clone(), window, cx));
         let details = cx.new(|cx| DetailsPanel::new(store.clone(), cx));
@@ -100,6 +103,7 @@ impl RepositoryView {
         ];
         Self {
             store,
+            toolbar,
             graph,
             sidebar,
             details,
@@ -286,15 +290,16 @@ async fn refresh_when_shown(
 impl Render for RepositoryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
+        let filling = || StyleRefinement::default().size_full();
         let center = if store.opened_diff().is_some() {
-            self.diff.clone().into_any_element()
+            self.diff.clone().cached(filling()).into_any_element()
         } else {
-            self.graph.clone().into_any_element()
+            self.graph.clone().cached(filling()).into_any_element()
         };
         let side = if *store.selection() == Selection::WorkingTree {
-            self.changes.clone().into_any_element()
+            self.changes.clone().cached(filling()).into_any_element()
         } else {
-            self.details.clone().into_any_element()
+            self.details.clone().cached(filling()).into_any_element()
         };
         let preferences = SettingsStore::preferences(cx);
         let panels = h_resizable("repository-panels")
@@ -308,7 +313,7 @@ impl Render for RepositoryView {
                     .size(px(sidebar_width(preferences)))
                     .size_range(px(SIDEBAR_MIN_WIDTH)..px(SIDEBAR_MAX_WIDTH))
                     .fixed()
-                    .child(self.sidebar.clone()),
+                    .child(self.sidebar.clone().cached(filling())),
             )
             .child(resizable_panel().child(center))
             .child(
@@ -319,9 +324,13 @@ impl Render for RepositoryView {
                     .fixed()
                     .child(side),
             );
+        let toolbar_slot = StyleRefinement::default()
+            .w_full()
+            .h(px(TOOLBAR_HEIGHT))
+            .flex_shrink_0();
         v_flex()
             .size_full()
-            .child(render_toolbar(&self.store, cx))
+            .child(self.toolbar.clone().cached(toolbar_slot))
             .children(render_pending_banner(&self.store, cx))
             .children(render_push_banner(&self.store, cx))
             .child(div().flex_1().overflow_hidden().child(panels))
