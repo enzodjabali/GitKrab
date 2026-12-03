@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "gpui_component::WindowExt::open_dialog", reason = "open dialogs with crate::ui::dialog::open_dialog so that every dialog enters the same way" },
+    { path = "gpui_component::WindowExt::open_alert_dialog", reason = "open alerts with crate::ui::dialog::open_alert_dialog so that every dialog enters the same way" },
+]

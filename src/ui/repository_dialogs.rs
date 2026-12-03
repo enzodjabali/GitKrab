@@ -17,7 +17,7 @@ use gpui_kit::{
 use crate::git::Repository;
 use crate::settings::SettingsStore;
 use crate::theme::Palette;
-use crate::ui::dialog::{TitleWithClose, confirm_footer};
+use crate::ui::dialog::{TitleWithClose, confirm_footer, open_dialog};
 use crate::ui::folder_browser::pick_folder;
 use crate::ui::workspace::Workspace;
 
@@ -63,7 +63,7 @@ pub fn browse_for_repository(window: &mut Window, cx: &mut App) {
 pub fn open_clone_dialog(window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| CloneForm::new(window, cx));
     let needs_focus = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         if needs_focus.replace(false) {
             form.read(cx).url.focus_handle(cx).focus(window, cx);
         }
@@ -83,7 +83,7 @@ pub fn open_clone_dialog(window: &mut Window, cx: &mut App) {
 pub fn open_init_dialog(window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| InitForm::new(window, cx));
     let needs_focus = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         if needs_focus.replace(false) {
             form.read(cx).name.focus_handle(cx).focus(window, cx);
         }

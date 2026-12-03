@@ -15,7 +15,9 @@ use crate::avatars::AvatarStore;
 use crate::settings::{Profile, ProfileId, SettingsStore};
 use crate::theme::Palette;
 use crate::ui::avatar::Avatar;
-use crate::ui::dialog::{TitleWithClose, confirm_footer, destructive_footer};
+use crate::ui::dialog::{
+    TitleWithClose, confirm_footer, destructive_footer, open_alert_dialog, open_dialog,
+};
 use crate::ui::profile_form::ProfileForm;
 
 const DIALOG_WIDTH: f32 = 420.;
@@ -114,7 +116,7 @@ pub fn open_profile_dialog(profile: Option<ProfileId>, window: &mut Window, cx: 
     let form = cx.new(|cx| ProfileForm::new(existing.as_ref(), window, cx));
     let needs_focus = Cell::new(true);
 
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         if needs_focus.replace(false) {
             form.update(cx, |form, cx| form.focus(window, cx));
         }
@@ -147,7 +149,7 @@ pub fn open_profile_dialog(profile: Option<ProfileId>, window: &mut Window, cx: 
 }
 
 pub fn open_manage_profiles_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
+    open_dialog(window, cx, |dialog, _, cx| {
         let settings = SettingsStore::get(cx);
         let can_delete = settings.profiles.len() > 1;
         let rows: Vec<_> = settings
@@ -233,7 +235,7 @@ fn confirm_profile_removal(id: ProfileId, window: &mut Window, cx: &mut App) {
         .find(|profile| profile.id == id)
         .map(|profile| profile.name.clone())
         .unwrap_or_default();
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    open_alert_dialog(window, cx, move |alert, _, _| {
         alert
             .title("Delete profile")
             .description(format!(

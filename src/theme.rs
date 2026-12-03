@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::CursorBlink;
 use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Styled, Window, rgb};
+use gpui_kit::{App, Global, Hsla, Pixels, Rems, Rgba, Styled, Window, rems, rgb};
 
 use crate::settings::Appearance;
 
@@ -12,6 +12,7 @@ const DARK_THEME: &str = "GitKrab Dark";
 const LIGHT_THEME: &str = "GitKrab Light";
 const MONO_REFERENCE_REM: f32 = 16.;
 const CURSOR_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const DIALOG_RISE: Rems = rems(0.5);
 const LANE_COLORS: [u32; 10] = [
     0x15a0bf, 0x0669f7, 0x8e00c2, 0xc517b6, 0xd90171, 0xcd0101, 0xf25d2e, 0xf2ca33, 0x7bd938,
     0x2ece9d,
@@ -193,6 +194,7 @@ pub fn init(cx: &mut App) {
             theme.light_theme = light;
         }
         theme.cursor_blink = CursorBlink::default().with_idle_timeout(CURSOR_IDLE_TIMEOUT);
+        theme.motion.distance_short = DIALOG_RISE;
     });
     set_appearance(Appearance::Dark, cx);
 }
@@ -356,6 +358,16 @@ mod tests {
         for theme in themes.themes {
             assert_eq!(theme.font_size, Some(14.));
             assert_eq!(theme.mono_font_size, Some(14.));
+        }
+    }
+
+    #[test]
+    fn the_bundled_themes_round_dialogs_more_than_controls() {
+        let themes: ThemeSet = serde_json::from_str(THEME_FILE).unwrap();
+
+        for theme in themes.themes {
+            assert_eq!(theme.radius, Some(4));
+            assert_eq!(theme.radius_lg, Some(8));
         }
     }
 }

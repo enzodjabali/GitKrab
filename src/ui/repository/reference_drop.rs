@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use crate::theme::Palette;
-use crate::ui::dialog::TitleWithClose;
+use crate::ui::dialog::{TitleWithClose, open_dialog};
 use crate::ui::repository::store::RepositoryStore;
 
 const DIALOG_WIDTH: f32 = 460.;
@@ -89,7 +89,7 @@ fn open_drop_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
-    window.open_dialog(cx, move |dialog, _, cx| {
+    open_dialog(window, cx, move |dialog, _, cx| {
         let palette = Palette::of(cx);
         let title: SharedString = format!("{} onto {}", source.name, target.name).into();
         let merge = source.can_merge_into(&target).then(|| {
