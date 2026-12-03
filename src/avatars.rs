@@ -1,7 +1,8 @@
 mod cache;
+mod recently_used;
 mod remote;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use crate::brand::APP_NAME;
 use crate::settings::{ProfileId, SettingsStore, config_directory};
 use crate::version::VERSION;
 use cache::{Cached, DiskCache};
+use recently_used::RecentlyUsed;
 pub use remote::Forge;
 use remote::{Fetch, HttpFetch, Outcome, Resolver, normalized_email};
 
@@ -30,7 +32,9 @@ const STORED_PREFIX: &str = "avatar-";
 const STORED_EXTENSION: &str = ".png";
 pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 const CACHE_DIRECTORY: &str = "avatar-cache";
-const WORKERS: usize = 4;
+const WORKERS: usize = 2;
+const REMOTE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 pub const ACCEPTED_FORMATS: [ImageFormat; 5] = [
     ImageFormat::Png,
     ImageFormat::Jpeg,
@@ -40,6 +44,42 @@ pub const ACCEPTED_FORMATS: [ImageFormat; 5] = [
 ];
 const UNSUPPORTED_IMAGE: &str = "Choose a PNG, JPEG, GIF, WebP or BMP image";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AvatarSize {
+    Small,
+    Large,
+}
+
+impl AvatarSize {
+    fn for_diameter(diameter: f32) -> Self {
+        if diameter <= SMALL_DIAMETER_LIMIT {
+            Self::Small
+        } else {
+            Self::Large
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Small => Self::Large,
+            Self::Large => Self::Small,
+        }
+    }
+
+    fn scale(self, square: &RgbaImage) -> Arc<RenderImage> {
+        let side = match self {
+            Self::Small => SMALL_SIDE,
+            Self::Large => LARGE_SIDE,
+        };
+        render_image(image::imageops::resize(
+            square,
+            side,
+            side,
+            FilterType::Lanczos3,
+        ))
+    }
+}
+
 #[derive(Clone)]
 pub struct AvatarImages {
     small: Arc<RenderImage>,
@@ -48,38 +88,58 @@ pub struct AvatarImages {
 
 impl AvatarImages {
     pub fn from_square(image: &RgbaImage) -> Self {
-        let scaled = |side: u32| {
-            render_image(image::imageops::resize(
-                image,
-                side,
-                side,
-                FilterType::Lanczos3,
-            ))
-        };
         Self {
-            small: scaled(SMALL_SIDE),
-            large: scaled(LARGE_SIDE),
+            small: AvatarSize::Small.scale(image),
+            large: AvatarSize::Large.scale(image),
         }
     }
 
     pub fn for_diameter(&self, diameter: f32) -> &Arc<RenderImage> {
-        if diameter <= SMALL_DIAMETER_LIMIT {
-            &self.small
-        } else {
-            &self.large
+        match AvatarSize::for_diameter(diameter) {
+            AvatarSize::Small => &self.small,
+            AvatarSize::Large => &self.large,
         }
     }
 
-    fn release(self, cx: &mut App) {
-        cx.drop_image(self.small, None);
-        cx.drop_image(self.large, None);
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.small, &other.small)
     }
+
+    fn release(self, cx: &mut App) {
+        release_images(vec![self.small, self.large], cx);
+    }
+}
+
+fn release_images(images: Vec<Arc<RenderImage>>, cx: &mut App) {
+    if images.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    });
+}
+
+fn pixel_bytes(image: &RenderImage) -> usize {
+    (0..image.frame_count())
+        .filter_map(|frame| image.as_bytes(frame))
+        .map(<[u8]>::len)
+        .sum()
 }
 
 #[derive(Clone)]
 pub struct ProcessedAvatar {
     png: Arc<[u8]>,
     pub images: AvatarImages,
+}
+
+impl ProcessedAvatar {
+    pub fn discard(self, cx: &mut App) {
+        if !AvatarStore::keeps(&self.images, cx) {
+            self.images.release(cx);
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -180,12 +240,13 @@ fn render_image(mut pixels: RgbaImage) -> Arc<RenderImage> {
 }
 
 fn load_stored(path: &Path) -> Option<AvatarImages> {
-    images_from_png(&std::fs::read(path).ok()?)
+    let square = square_from_png(&std::fs::read(path).ok()?)?;
+    Some(AvatarImages::from_square(&square))
 }
 
-fn images_from_png(png: &[u8]) -> Option<AvatarImages> {
+fn square_from_png(png: &[u8]) -> Option<RgbaImage> {
     let decoded = decode(png, &[ImageFormat::Png]).ok()?;
-    Some(AvatarImages::from_square(&square(&decoded, STORED_SIDE)))
+    Some(square(&decoded, STORED_SIDE))
 }
 
 fn stored_path(file: &str) -> Option<PathBuf> {
@@ -217,10 +278,11 @@ struct Lookup {
     email: String,
     forge: Option<Forge>,
     commit: String,
+    size: AvatarSize,
 }
 
 enum Resolved {
-    Found(AvatarImages),
+    Found(Arc<RenderImage>),
     Missing,
     Retry(Duration),
     Skipped,
@@ -239,8 +301,8 @@ fn look_up(lookup: &Lookup, resolver: &Resolver<impl Fetch>, cache: &DiskCache) 
     let forge = lookup.forge.as_ref();
     match cache.read(&lookup.email, forge, now) {
         Some(Cached::Found(png)) => {
-            if let Some(images) = images_from_png(&png) {
-                return Resolved::Found(images);
+            if let Some(square) = square_from_png(&png) {
+                return Resolved::Found(lookup.size.scale(&square));
             }
         }
         Some(Cached::Missing) => return Resolved::Missing,
@@ -252,7 +314,7 @@ fn look_up(lookup: &Lookup, resolver: &Resolver<impl Fetch>, cache: &DiskCache) 
             if let Ok(png) = encode_png(&square) {
                 cache.keep_found(&lookup.email, &png);
             }
-            Resolved::Found(AvatarImages::from_square(&square))
+            Resolved::Found(lookup.size.scale(&square))
         }
         Outcome::Missing => {
             cache.keep_missing(&lookup.email, forge);
@@ -285,84 +347,130 @@ fn shows_remote_avatars(cx: &App) -> bool {
     cx.has_global::<SettingsStore>() && SettingsStore::preferences(cx).show_remote_avatars
 }
 
+fn receive_in_batches<T: 'static>(
+    arrivals: async_channel::Receiver<T>,
+    cx: &mut App,
+    mut deliver: impl FnMut(Vec<T>, &mut App) -> bool + 'static,
+) {
+    cx.spawn(async move |cx| {
+        while let Ok(first) = arrivals.recv().await {
+            let batch = std::iter::once(first)
+                .chain(std::iter::from_fn(|| arrivals.try_recv().ok()))
+                .collect();
+            let changed = cx.update(|cx| {
+                let changed = deliver(batch, cx);
+                if changed {
+                    cx.refresh_windows();
+                }
+                changed
+            });
+            if changed {
+                cx.background_executor().timer(REFRESH_INTERVAL).await;
+            }
+        }
+    })
+    .detach();
+}
+
 pub struct AvatarStore {
     profile_images: HashMap<String, Option<AvatarImages>>,
     requested: RefCell<HashSet<String>>,
-    requests: async_channel::Sender<String>,
-    remote_images: HashMap<String, AvatarImages>,
+    loaded: async_channel::Sender<(String, Option<AvatarImages>)>,
+    remote_images: RecentlyUsed<(String, AvatarSize), Arc<RenderImage>>,
     attempts: RefCell<HashMap<AttemptKey, Attempt>>,
-    lookups: async_channel::Sender<Lookup>,
+    resolver: OnceCell<Arc<Resolver<HttpFetch>>>,
+    lookups: OnceCell<async_channel::Sender<Lookup>>,
+    answers: async_channel::Sender<(Lookup, Resolved)>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl Global for AvatarStore {}
 
 impl AvatarStore {
-    fn new() -> (
-        Self,
-        async_channel::Receiver<String>,
-        async_channel::Receiver<Lookup>,
-    ) {
-        let (requests, received) = async_channel::unbounded::<String>();
-        let (lookups, waiting) = async_channel::unbounded::<Lookup>();
-        let store = Self {
+    fn new(
+        loaded: async_channel::Sender<(String, Option<AvatarImages>)>,
+        answers: async_channel::Sender<(Lookup, Resolved)>,
+        enabled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
             profile_images: HashMap::new(),
             requested: RefCell::default(),
-            requests,
-            remote_images: HashMap::new(),
+            loaded,
+            remote_images: RecentlyUsed::new(REMOTE_IMAGE_BYTES),
             attempts: RefCell::default(),
-            lookups,
-        };
-        (store, received, waiting)
+            resolver: OnceCell::new(),
+            lookups: OnceCell::new(),
+            answers,
+            enabled,
+        }
     }
 
     pub fn init(cx: &mut App) {
-        let (store, received, waiting) = Self::new();
-        let (answers, answered) = async_channel::unbounded::<(Lookup, Resolved)>();
+        let (loaded, loaded_images) = async_channel::unbounded();
+        let (answers, answered) = async_channel::unbounded();
         let enabled = Arc::new(AtomicBool::new(shows_remote_avatars(cx)));
+        cx.set_global(Self::new(loaded, answers, enabled));
+        cx.background_spawn(async move {
+            DiskCache::new(config_directory().join(CACHE_DIRECTORY)).prune(SystemTime::now())
+        })
+        .detach();
+        cx.observe_global::<SettingsStore>(Self::follow_preferences)
+            .detach();
+        receive_in_batches(loaded_images, cx, |loaded, cx| {
+            cx.global_mut::<Self>().profile_images.extend(loaded);
+            true
+        });
+        receive_in_batches(answered, cx, |answers, cx| {
+            let mut found = false;
+            for (lookup, resolved) in answers {
+                found |= Self::receive(lookup, resolved, cx);
+            }
+            found
+        });
+    }
+
+    fn start_workers(&self) -> async_channel::Sender<Lookup> {
+        let (lookups, waiting) = async_channel::unbounded();
+        let resolver = self.resolver.get_or_init(|| {
+            Arc::new(Resolver::new(HttpFetch::new(
+                format!("{APP_NAME}/{VERSION}"),
+                self.enabled.clone(),
+            )))
+        });
         let cache = DiskCache::new(config_directory().join(CACHE_DIRECTORY));
-        let resolver = Arc::new(Resolver::new(HttpFetch::new(
-            format!("{APP_NAME}/{VERSION}"),
-            enabled.clone(),
-        )));
         for _ in 0..WORKERS {
             let (waiting, answers, resolver, cache, enabled) = (
                 waiting.clone(),
-                answers.clone(),
+                self.answers.clone(),
                 resolver.clone(),
                 cache.clone(),
-                enabled.clone(),
+                self.enabled.clone(),
             );
             std::thread::Builder::new()
                 .name("avatars".to_string())
                 .spawn(move || serve(waiting, answers, resolver, cache, enabled))
                 .ok();
         }
-        cx.background_spawn(async move { cache.prune(SystemTime::now()) })
-            .detach();
-        cx.observe_global::<SettingsStore>(move |cx| {
-            enabled.store(shows_remote_avatars(cx), Ordering::Relaxed);
-        })
-        .detach();
-        cx.set_global(store);
-        cx.spawn(async move |cx| {
-            while let Ok((lookup, resolved)) = answered.recv().await {
-                cx.update(|cx| Self::receive(lookup, resolved, cx));
-            }
-        })
-        .detach();
-        cx.spawn(async move |cx| {
-            while let Ok(file) = received.recv().await {
-                let path = stored_path(&file);
-                let images = cx
-                    .background_spawn(async move { path.as_deref().and_then(load_stored) })
-                    .await;
-                cx.update(|cx| {
-                    cx.global_mut::<Self>().profile_images.insert(file, images);
-                    cx.refresh_windows();
-                });
-            }
-        })
-        .detach();
+        lookups
+    }
+
+    fn follow_preferences(cx: &mut App) {
+        let shown = shows_remote_avatars(cx);
+        let was_shown = cx.global::<Self>().enabled.swap(shown, Ordering::Relaxed);
+        if was_shown && !shown {
+            Self::forget_remote_avatars(cx);
+        }
+    }
+
+    fn forget_remote_avatars(cx: &mut App) {
+        let store = cx.global_mut::<Self>();
+        store.lookups.take();
+        store
+            .attempts
+            .get_mut()
+            .retain(|_, attempt| !matches!(attempt, Attempt::Pending));
+        let forgotten = store.remote_images.drain().collect();
+        release_images(forgotten, cx);
     }
 
     pub fn profile_image(file: &str, diameter: f32, cx: &App) -> Option<Arc<RenderImage>> {
@@ -373,7 +481,12 @@ impl AvatarStore {
                 .map(|images| images.for_diameter(diameter).clone()),
             None => {
                 if store.requested.borrow_mut().insert(file.to_string()) {
-                    store.requests.try_send(file.to_string()).ok();
+                    let (file, loaded) = (file.to_string(), store.loaded.clone());
+                    cx.background_spawn(async move {
+                        let images = stored_path(&file).as_deref().and_then(load_stored);
+                        loaded.send((file, images)).await.ok();
+                    })
+                    .detach();
                 }
                 None
             }
@@ -408,18 +521,19 @@ impl AvatarStore {
             return None;
         }
         let store = cx.try_global::<Self>()?;
-        let email = normalized_email(email);
-        if let Some(images) = store.remote_images.get(&email) {
-            return Some(images.for_diameter(diameter).clone());
+        let wanted = (normalized_email(email), AvatarSize::for_diameter(diameter));
+        if let Some(image) = store.remote_images.get(&wanted) {
+            return Some(image.clone());
         }
-        if let Some(origin) = origin.filter(|_| email.contains('@')) {
-            store.request(email, origin);
+        if let Some(origin) = origin.filter(|_| wanted.0.contains('@')) {
+            store.request(&wanted, origin);
         }
-        None
+        let (email, size) = wanted;
+        store.remote_images.get(&(email, size.other())).cloned()
     }
 
-    fn request(&self, email: String, origin: AuthorOrigin) {
-        let key = (email, origin.forge.cloned());
+    fn request(&self, (email, size): &(String, AvatarSize), origin: AuthorOrigin) {
+        let key = (email.clone(), origin.forge.cloned());
         let mut attempts = self.attempts.borrow_mut();
         let due = match attempts.get(&key) {
             None => true,
@@ -432,35 +546,56 @@ impl AvatarStore {
         attempts.insert(key.clone(), Attempt::Pending);
         let (email, forge) = key;
         self.lookups
+            .get_or_init(|| self.start_workers())
             .try_send(Lookup {
                 email,
                 forge,
                 commit: origin.commit.to_string(),
+                size: *size,
             })
             .ok();
     }
 
-    fn receive(lookup: Lookup, resolved: Resolved, cx: &mut App) {
+    fn receive(lookup: Lookup, resolved: Resolved, cx: &mut App) -> bool {
+        if !shows_remote_avatars(cx) {
+            return false;
+        }
         let store = cx.global_mut::<Self>();
         let key = (lookup.email, lookup.forge);
-        let found = matches!(resolved, Resolved::Found(_));
-        let attempt = match resolved {
-            Resolved::Found(images) => {
-                store.remote_images.insert(key.0.clone(), images);
-                Some(Attempt::Settled)
-            }
-            Resolved::Missing => Some(Attempt::Settled),
-            Resolved::Retry(after) => Some(Attempt::RetryAt(Instant::now() + after)),
-            Resolved::Skipped => None,
-        };
         let attempts = store.attempts.get_mut();
-        match attempt {
-            Some(attempt) => attempts.insert(key, attempt),
-            None => attempts.remove(&key),
-        };
-        if found {
-            cx.refresh_windows();
+        match resolved {
+            Resolved::Found(image) => {
+                attempts.remove(&key);
+                let weight = pixel_bytes(&image);
+                let forgotten = store
+                    .remote_images
+                    .insert((key.0, lookup.size), image, weight);
+                release_images(forgotten, cx);
+                true
+            }
+            Resolved::Missing => {
+                attempts.insert(key, Attempt::Settled);
+                false
+            }
+            Resolved::Retry(after) => {
+                attempts.insert(key, Attempt::RetryAt(Instant::now() + after));
+                false
+            }
+            Resolved::Skipped => {
+                attempts.remove(&key);
+                false
+            }
         }
+    }
+
+    fn keeps(images: &AvatarImages, cx: &App) -> bool {
+        cx.try_global::<Self>().is_some_and(|store| {
+            store
+                .profile_images
+                .values()
+                .flatten()
+                .any(|kept| kept.same(images))
+        })
     }
 
     fn keep(profile: ProfileId, avatar: ProcessedAvatar, cx: &mut App) -> String {
@@ -502,9 +637,17 @@ impl AvatarStore {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
     use crate::settings::{ProfileDraft, Settings};
-    use gpui_kit::TestAppContext;
+    use crate::ui::avatar::Avatar;
+    use crate::{theme, ui};
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        AnyWindowHandle, Context, IntoElement, ParentElement, Render, TestAppContext, Window,
+        WindowOptions, div, px,
+    };
     use image::Rgba;
 
     const RED: Rgba<u8> = Rgba([255, 0, 0, 255]);
@@ -578,12 +721,98 @@ mod tests {
         }
     }
 
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     fn images(shade: u8) -> AvatarImages {
         AvatarImages::from_square(&RgbaImage::from_pixel(
             8,
             8,
             Rgba([shade, shade, shade, 255]),
         ))
+    }
+
+    fn test_store() -> (AvatarStore, async_channel::Receiver<Lookup>) {
+        let (loaded, _) = async_channel::unbounded();
+        let (answers, _) = async_channel::unbounded();
+        let store = AvatarStore::new(loaded, answers, Arc::new(AtomicBool::new(true)));
+        let (lookups, waiting) = async_channel::unbounded();
+        store.lookups.set(lookups).ok();
+        (store, waiting)
+    }
+
+    fn origin() -> Option<AuthorOrigin<'static>> {
+        Some(AuthorOrigin {
+            forge: None,
+            commit: COMMIT,
+        })
+    }
+
+    fn shows(shown: Option<Arc<RenderImage>>, expected: &Arc<RenderImage>) -> bool {
+        shown.is_some_and(|image| Arc::ptr_eq(&image, expected))
+    }
+
+    fn answer(email: &str, size: AvatarSize, resolved: Resolved, cx: &mut App) -> bool {
+        let lookup = Lookup {
+            email: email.to_string(),
+            forge: None,
+            commit: COMMIT.to_string(),
+            size,
+        };
+        AvatarStore::receive(lookup, resolved, cx)
+    }
+
+    fn found(email: &str, size: AvatarSize, image: &Arc<RenderImage>, cx: &mut App) -> bool {
+        answer(email, size, Resolved::Found(image.clone()), cx)
+    }
+
+    fn set_remote_avatars_shown(shown: bool, cx: &mut App) {
+        SettingsStore::update_preferences(cx, |preferences| {
+            preferences.show_remote_avatars = shown;
+        });
+        AvatarStore::follow_preferences(cx);
+    }
+
+    fn lookups_per_author(waiting: &async_channel::Receiver<Lookup>) -> HashMap<String, usize> {
+        let mut asked = HashMap::new();
+        while let Ok(lookup) = waiting.try_recv() {
+            *asked.entry(lookup.email).or_default() += 1;
+        }
+        asked
+    }
+
+    struct Painted(Box<dyn Fn() -> Vec<Avatar>>);
+
+    impl Render for Painted {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().children((self.0)())
+        }
+    }
+
+    fn paint(
+        avatars: impl Fn() -> Vec<Avatar> + 'static,
+        cx: &mut TestAppContext,
+    ) -> AnyWindowHandle {
+        let handle = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| Painted(Box::new(avatars)))
+            })
+            .unwrap()
+            .0
+        });
+        render_frame(handle, cx);
+        handle
+    }
+
+    fn render_frame(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    fn in_atlas(handle: AnyWindowHandle, image: &RenderImage, cx: &mut TestAppContext) -> bool {
+        cx.update_window(handle, |_, window, _| window.has_image_atlas_entry(image))
+            .unwrap()
     }
 
     #[gpui_kit::test]
@@ -597,28 +826,22 @@ mod tests {
             });
             settings.set_profile_avatar(work, Some("avatar-1-1.png".to_string()));
             SettingsStore::keep_in_memory(settings, cx);
-            let (mut store, _, waiting) = AvatarStore::new();
-            let (profile, remote) = (images(10), images(200));
+            let (mut store, waiting) = test_store();
+            let (profile, remote) = (images(10), images(200).small);
             store
                 .profile_images
                 .insert("avatar-1-1.png".to_string(), Some(profile.clone()));
             for email in ["ada@example.com", "bob@example.com"] {
+                let key = (email.to_string(), AvatarSize::Small);
                 store
                     .remote_images
-                    .insert(email.to_string(), remote.clone());
+                    .insert(key, remote.clone(), pixel_bytes(&remote));
             }
             cx.set_global(store);
-            let origin = Some(AuthorOrigin {
-                forge: None,
-                commit: "0123456789abcdef0123456789abcdef01234567",
-            });
-            let shown = |email: &str, cx: &App| AvatarStore::for_author(email, origin, 18., cx);
-            let is = |shown: Option<Arc<RenderImage>>, expected: &AvatarImages| {
-                shown.is_some_and(|image| Arc::ptr_eq(&image, &expected.small))
-            };
+            let shown = |email: &str, cx: &App| AvatarStore::for_author(email, origin(), 18., cx);
 
-            assert!(is(shown(" ada@example.com", cx), &profile));
-            assert!(is(shown("BOB@example.com", cx), &remote));
+            assert!(shows(shown(" ada@example.com", cx), &profile.small));
+            assert!(shows(shown("BOB@example.com", cx), &remote));
             assert!(shown("carol@example.com", cx).is_none());
             assert!(shown("Carol@example.com", cx).is_none());
             assert_eq!(waiting.len(), 1);
@@ -626,11 +849,264 @@ mod tests {
             SettingsStore::update_preferences(cx, |preferences| {
                 preferences.show_remote_avatars = false;
             });
-            assert!(is(shown("ada@example.com", cx), &profile));
+            assert!(shows(shown("ada@example.com", cx), &profile.small));
             assert!(shown("bob@example.com", cx).is_none());
             assert!(shown("dan@example.com", cx).is_none());
             assert_eq!(waiting.len(), 1);
         });
+    }
+
+    #[gpui_kit::test]
+    fn shows_the_size_it_has_while_the_other_one_loads(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            let (mut store, waiting) = test_store();
+            let small = images(50).small;
+            store.remote_images.insert(
+                ("bob@example.com".to_string(), AvatarSize::Small),
+                small.clone(),
+                pixel_bytes(&small),
+            );
+            cx.set_global(store);
+            let large = |cx: &App| AvatarStore::for_author("bob@example.com", origin(), 36., cx);
+
+            assert!(shows(large(cx), &small));
+            assert!(shows(large(cx), &small));
+            let lookup = waiting.try_recv().unwrap();
+            assert_eq!(
+                (lookup.email.as_str(), lookup.size),
+                ("bob@example.com", AvatarSize::Large)
+            );
+            assert!(waiting.is_empty());
+
+            let loaded = images(60).large;
+            assert!(found("bob@example.com", AvatarSize::Large, &loaded, cx));
+            assert!(shows(large(cx), &loaded));
+            assert!(shows(
+                AvatarStore::for_author("bob@example.com", origin(), 18., cx),
+                &small
+            ));
+            assert!(waiting.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delivers_arrivals_in_batches_at_most_once_per_interval(cx: &mut TestAppContext) {
+        let (arrive, arrivals) = async_channel::unbounded();
+        let batches = Rc::new(RefCell::new(Vec::new()));
+        let delivered = batches.clone();
+        cx.update(|cx| {
+            receive_in_batches(arrivals, cx, move |batch: Vec<u32>, _| {
+                let changed = !batch.contains(&0);
+                delivered.borrow_mut().push(batch);
+                changed
+            });
+        });
+        let send = |values: &[u32]| {
+            for value in values {
+                arrive.try_send(*value).unwrap();
+            }
+        };
+
+        send(&[1, 2, 3]);
+        cx.run_until_parked();
+        send(&[4, 5]);
+        cx.run_until_parked();
+        assert_eq!(*batches.borrow(), [vec![1, 2, 3]]);
+
+        cx.executor().advance_clock(REFRESH_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(*batches.borrow(), [vec![1, 2, 3], vec![4, 5]]);
+
+        cx.executor().advance_clock(REFRESH_INTERVAL);
+        send(&[0]);
+        cx.run_until_parked();
+        send(&[6]);
+        cx.run_until_parked();
+        assert_eq!(
+            *batches.borrow(),
+            [vec![1, 2, 3], vec![4, 5], vec![0], vec![6]]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn forgets_the_least_recently_shown_avatars_and_releases_their_images(cx: &mut TestAppContext) {
+        let (store, waiting) = test_store();
+        let (oldest, filler, newest) = (images(1).small, images(2).small, images(3).small);
+        cx.update(|cx| {
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            cx.set_global(store);
+            found("oldest@example.com", AvatarSize::Small, &oldest, cx);
+        });
+        let handle = paint(
+            || {
+                ["oldest@example.com", "newest@example.com"]
+                    .map(|email| Avatar::new(email).diameter(px(18.)))
+                    .into()
+            },
+            cx,
+        );
+        assert!(in_atlas(handle, &oldest, cx));
+
+        cx.update(|cx| {
+            let remembered = REMOTE_IMAGE_BYTES / pixel_bytes(&filler);
+            for author in 1..remembered {
+                let email = format!("author-{author}@example.com");
+                found(&email, AvatarSize::Small, &filler, cx);
+            }
+            found("newest@example.com", AvatarSize::Small, &newest, cx);
+        });
+        render_frame(handle, cx);
+        assert!(!in_atlas(handle, &oldest, cx));
+        assert!(in_atlas(handle, &newest, cx));
+        cx.update(|cx| {
+            let shown = AvatarStore::for_author("oldest@example.com", origin(), 18., cx);
+            assert!(shown.is_none());
+            assert_eq!(waiting.len(), 1);
+        });
+
+        cx.update(|cx| {
+            set_remote_avatars_shown(false, cx);
+            assert!(cx.global::<AvatarStore>().lookups.get().is_none());
+        });
+        render_frame(handle, cx);
+        assert!(!in_atlas(handle, &newest, cx));
+        cx.update(|cx| set_remote_avatars_shown(true, cx));
+        render_frame(handle, cx);
+        assert!(!in_atlas(handle, &newest, cx));
+        cx.update(|cx| assert!(cx.global::<AvatarStore>().lookups.get().is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn waits_for_the_retry_time_of_failed_lookups_however_many_authors_it_meets(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            let (store, waiting) = test_store();
+            cx.set_global(store);
+            let shown = |email: &str, cx: &App| AvatarStore::for_author(email, origin(), 18., cx);
+            let retry = Duration::from_secs(600);
+
+            shown("failed@example.com", cx);
+            answer(
+                "failed@example.com",
+                AvatarSize::Small,
+                Resolved::Retry(retry),
+                cx,
+            );
+            shown("waiting@example.com", cx);
+            for author in 0..2000 {
+                let email = format!("author-{author}@example.com");
+                shown(&email, cx);
+                answer(&email, AvatarSize::Small, Resolved::Retry(retry), cx);
+            }
+            shown("failed@example.com", cx);
+            shown("waiting@example.com", cx);
+            let asked = lookups_per_author(&waiting);
+            assert_eq!(asked.len(), 2002);
+            assert!(asked.values().all(|lookups| *lookups == 1));
+
+            set_remote_avatars_shown(false, cx);
+            set_remote_avatars_shown(true, cx);
+            shown("failed@example.com", cx);
+            shown("author-0@example.com", cx);
+            assert!(cx.global::<AvatarStore>().lookups.get().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn keeps_its_resolver_when_remote_avatars_are_turned_off_and_on(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            let (loaded, _) = async_channel::unbounded();
+            let (answers, _) = async_channel::unbounded();
+            let enabled = Arc::new(AtomicBool::new(true));
+            cx.set_global(AvatarStore::new(loaded, answers, enabled));
+            let resolver = |cx: &App| cx.global::<AvatarStore>().resolver.get().cloned();
+            let start = |cx: &App| {
+                let store = cx.global::<AvatarStore>();
+                store.lookups.get_or_init(|| store.start_workers());
+            };
+            assert!(resolver(cx).is_none());
+
+            start(cx);
+            let first = resolver(cx).unwrap();
+            set_remote_avatars_shown(false, cx);
+            assert!(cx.global::<AvatarStore>().lookups.get().is_none());
+            set_remote_avatars_shown(true, cx);
+            start(cx);
+            assert!(Arc::ptr_eq(&resolver(cx).unwrap(), &first));
+            set_remote_avatars_shown(false, cx);
+        });
+    }
+
+    fn release_inside_the_window(
+        handle: AnyWindowHandle,
+        release: impl FnOnce(&mut App),
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_window(handle, |_, _, cx| release(cx)).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn releases_profile_images_from_inside_a_window_unless_a_profile_still_shows_them(
+        cx: &mut TestAppContext,
+    ) {
+        let (store, _) = test_store();
+        let preview = ProcessedAvatar {
+            png: Arc::from(Vec::new()),
+            images: images(30),
+        };
+        let saved = images(40);
+        cx.update(|cx| {
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            cx.set_global(store);
+        });
+        let shown = [preview.images.large.clone(), saved.large.clone()];
+        let handle = paint(
+            move || {
+                shown
+                    .iter()
+                    .map(|image| Avatar::new("profile").image(Some(image.clone())))
+                    .collect()
+            },
+            cx,
+        );
+        cx.update(|cx| {
+            let store = cx.global_mut::<AvatarStore>();
+            store
+                .profile_images
+                .insert("kept.png".to_string(), Some(preview.images.clone()));
+            store
+                .profile_images
+                .insert("saved.png".to_string(), Some(saved.clone()));
+        });
+
+        let discarded = preview.clone();
+        release_inside_the_window(handle, |cx| discarded.discard(cx), cx);
+        assert!(in_atlas(handle, &preview.images.large, cx));
+
+        release_inside_the_window(
+            handle,
+            |cx| {
+                cx.global_mut::<AvatarStore>()
+                    .profile_images
+                    .remove("kept.png");
+            },
+            cx,
+        );
+        let discarded = preview.clone();
+        release_inside_the_window(handle, |cx| discarded.discard(cx), cx);
+        assert!(!in_atlas(handle, &preview.images.large, cx));
+
+        assert!(in_atlas(handle, &saved.large, cx));
+        release_inside_the_window(
+            handle,
+            |cx| AvatarStore::forget("saved.png".to_string(), cx),
+            cx,
+        );
+        assert!(!in_atlas(handle, &saved.large, cx));
     }
 
     #[test]

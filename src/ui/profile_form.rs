@@ -6,7 +6,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AppContext, Context, Entity, EventEmitter, Focusable, IntoElement, ParentElement, Render,
+    App, AppContext, Context, Entity, EventEmitter, Focusable, IntoElement, ParentElement, Render,
     SharedString, Styled, Subscription, Task, Window, div, px,
 };
 
@@ -51,10 +51,11 @@ impl ProfileForm {
             window,
             cx,
         );
-        let subscriptions = [&name, &git_name, &git_email]
+        let mut subscriptions: Vec<Subscription> = [&name, &git_name, &git_email]
             .into_iter()
             .map(|input| cx.subscribe(input, Self::on_input_event))
             .collect();
+        subscriptions.push(cx.on_release(|form, cx| form.discard_preview(cx)));
         Self {
             name,
             git_name,
@@ -114,7 +115,10 @@ impl ProfileForm {
             let read = reading.await;
             form.update(cx, |form, cx| {
                 match read {
-                    Ok(avatar) => form.avatar = AvatarChange::Replace(avatar),
+                    Ok(avatar) => {
+                        form.discard_preview(cx);
+                        form.avatar = AvatarChange::Replace(avatar);
+                    }
                     Err(error) => form.avatar_error = Some(error.into()),
                 }
                 form.reading_avatar = None;
@@ -128,8 +132,15 @@ impl ProfileForm {
     fn remove_avatar(&mut self, cx: &mut Context<Self>) {
         self.reading_avatar = None;
         self.avatar_error = None;
+        self.discard_preview(cx);
         self.avatar = AvatarChange::Remove;
         cx.notify();
+    }
+
+    fn discard_preview(&mut self, cx: &mut App) {
+        if let AvatarChange::Replace(avatar) = std::mem::take(&mut self.avatar) {
+            avatar.discard(cx);
+        }
     }
 
     fn has_avatar(&self) -> bool {
@@ -247,5 +258,99 @@ impl Render for ProfileForm {
                     .clone()
                     .map(|error| div().text_sm().text_color(palette.danger).child(error)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AnyWindowHandle, RenderImage, TestAppContext, WindowOptions};
+    use image::{Rgba, RgbaImage};
+
+    use super::*;
+    use crate::{theme, ui};
+
+    struct Host {
+        form: Option<Entity<ProfileForm>>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().children(self.form.clone())
+        }
+    }
+
+    fn choose(
+        form: &Entity<ProfileForm>,
+        directory: &Path,
+        shade: u8,
+        cx: &mut TestAppContext,
+    ) -> Arc<RenderImage> {
+        let path = directory.join(format!("picture-{shade}.png"));
+        RgbaImage::from_pixel(64, 64, Rgba([shade, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        form.update(cx, |form, cx| form.read_avatar(path, cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| match &form.avatar {
+            AvatarChange::Replace(avatar) => {
+                avatar.images.for_diameter(AVATAR_PREVIEW_DIAMETER).clone()
+            }
+            AvatarChange::Keep | AvatarChange::Remove => panic!("the chosen image is not shown"),
+        })
+    }
+
+    fn in_atlas_after_a_frame(
+        handle: AnyWindowHandle,
+        image: &RenderImage,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, _| window.has_image_atlas_entry(image))
+            .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn releases_the_previews_it_no_longer_shows(cx: &mut TestAppContext) {
+        let directory =
+            std::env::temp_dir().join(format!("gitkrab-avatar-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (handle, host) = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let form = cx.new(|cx| ProfileForm::new(None, window, cx));
+                cx.new(|_| Host { form: Some(form) })
+            })
+            .unwrap()
+        });
+        let form = host.read_with(cx, |host, _| host.form.clone()).unwrap();
+
+        let first = choose(&form, &directory, 10, cx);
+        assert!(in_atlas_after_a_frame(handle, &first, cx));
+        let second = choose(&form, &directory, 20, cx);
+        assert!(in_atlas_after_a_frame(handle, &second, cx));
+        assert!(!in_atlas_after_a_frame(handle, &first, cx));
+
+        cx.update_window(handle, |_, _, cx| {
+            form.update(cx, |form, cx| form.remove_avatar(cx));
+        })
+        .unwrap();
+        assert!(!in_atlas_after_a_frame(handle, &second, cx));
+
+        let third = choose(&form, &directory, 30, cx);
+        assert!(in_atlas_after_a_frame(handle, &third, cx));
+        drop(form);
+        host.update(cx, |host, cx| {
+            host.form = None;
+            cx.notify();
+        });
+        assert!(!in_atlas_after_a_frame(handle, &third, cx));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }
