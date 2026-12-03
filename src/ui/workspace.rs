@@ -14,7 +14,7 @@ use gpui_kit::{
 use crate::brand::{APP_ID, APP_NAME, window_icon};
 use crate::git::{GitResult, Repository};
 use crate::settings::{Profile, ProfileId, SettingsStore};
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 use crate::ui::onboarding::Onboarding;
 use crate::ui::profile_menu::ProfileMenu;
 use crate::ui::repository::{RepositoryView, TOOLBAR_HEIGHT};
@@ -130,6 +130,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(APP_NAME);
+        theme::follow_system_appearance(window);
         Self {
             menu_bar: OS.shows_menus_in_window().then(|| AppMenuBar::new(cx)),
             onboarding: None,
@@ -429,12 +430,13 @@ impl Render for Workspace {
 mod tests {
     use std::time::Duration;
 
+    use gpui_kit::component::ThemeMode;
     use gpui_kit::test::{TestAppContextExt, TestWindowExt};
     use gpui_kit::{AnyWindowHandle, TestAppContext, Tiling};
 
     use super::*;
     use crate::git::test_support::TestRepository;
-    use crate::settings::{ProfileDraft, Settings};
+    use crate::settings::{Appearance, ProfileDraft, Settings};
     use crate::{actions, theme, ui};
 
     fn state_of(workspace: &Workspace, path: &Path) -> &'static str {
@@ -544,6 +546,29 @@ mod tests {
 
         assert_eq!(first, "opening");
         assert_eq!(message, Repository::open(&missing).unwrap_err().to_string());
+    }
+
+    fn shown_appearance_after_opening(settings: Settings, cx: &mut TestAppContext) -> ThemeMode {
+        open_workspace(settings, cx);
+        cx.run_until_parked();
+        cx.update(|cx| cx.theme().mode)
+    }
+
+    #[gpui_kit::test]
+    fn takes_the_appearance_its_window_reports_when_following_the_system(cx: &mut TestAppContext) {
+        let shown = shown_appearance_after_opening(Settings::default(), cx);
+
+        assert_eq!(shown, ThemeMode::Light);
+    }
+
+    #[gpui_kit::test]
+    fn keeps_the_chosen_appearance_whatever_its_window_reports(cx: &mut TestAppContext) {
+        let mut settings = Settings::default();
+        settings.preferences.appearance = Appearance::Dark;
+
+        let shown = shown_appearance_after_opening(settings, cx);
+
+        assert_eq!(shown, ThemeMode::Dark);
     }
 
     #[cfg(target_os = "linux")]

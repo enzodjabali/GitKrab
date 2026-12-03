@@ -3,6 +3,7 @@ mod writer;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::component::ThemeMode;
 use gpui_kit::{App, BorrowAppContext, Global};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +45,7 @@ impl Default for Settings {
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {
     #[default]
+    System,
     Dark,
     Light,
 }
@@ -52,6 +54,7 @@ pub enum Appearance {
 #[serde(default)]
 pub struct Preferences {
     pub appearance: Appearance,
+    pub system_appearance: Option<ThemeMode>,
     pub auto_fetch_minutes: u32,
     pub show_sidebar: bool,
     pub show_details: bool,
@@ -66,6 +69,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: Appearance::default(),
+            system_appearance: None,
             auto_fetch_minutes: 1,
             show_sidebar: true,
             show_details: true,
@@ -1003,6 +1007,58 @@ mod tests {
         let saved = serde_json::to_string(&settings).unwrap();
         let loaded: Settings = serde_json::from_str(&saved).unwrap();
         assert!(!loaded.preferences.show_remote_avatars);
+    }
+
+    #[test]
+    fn new_settings_follow_the_system_appearance() {
+        let preferences = Settings::default().preferences;
+
+        assert_eq!(preferences.appearance, Appearance::System);
+        assert_eq!(preferences.system_appearance, None);
+    }
+
+    #[test]
+    fn follows_the_system_appearance_when_none_was_stored() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"version":1,"preferences":{"auto_fetch_minutes":0}}"#)
+                .unwrap();
+
+        assert_eq!(settings.preferences.appearance, Appearance::System);
+        assert_eq!(settings.preferences.system_appearance, None);
+        assert_eq!(settings.preferences.auto_fetch_minutes, 0);
+    }
+
+    #[test]
+    fn keeps_the_appearance_chosen_before_the_system_one_was_offered() {
+        for (stored, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+            let settings: Settings = serde_json::from_str(&format!(
+                r#"{{"version":1,"preferences":{{"appearance":"{stored}","auto_fetch_minutes":0,"show_remote_avatars":false}}}}"#
+            ))
+            .unwrap();
+
+            assert_eq!(settings.preferences.appearance, appearance);
+            assert_eq!(settings.preferences.system_appearance, None);
+            assert_eq!(settings.preferences.auto_fetch_minutes, 0);
+        }
+    }
+
+    #[test]
+    fn saves_and_reads_back_every_appearance() {
+        for (appearance, stored) in [
+            (Appearance::System, "system"),
+            (Appearance::Dark, "dark"),
+            (Appearance::Light, "light"),
+        ] {
+            let mut settings = Settings::default();
+            settings.preferences.appearance = appearance;
+            settings.preferences.system_appearance = Some(ThemeMode::Dark);
+            let saved = serde_json::to_string(&settings).unwrap();
+            let loaded: Settings = serde_json::from_str(&saved).unwrap();
+
+            assert!(saved.contains(&format!(r#""appearance":"{stored}""#)));
+            assert!(saved.contains(r#""system_appearance":"dark""#));
+            assert_eq!(loaded, settings);
+        }
     }
 
     #[test]

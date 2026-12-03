@@ -9,7 +9,7 @@ use gpui_kit::{App, IntoElement, ParentElement, Styled, Window, div, px};
 use crate::actions::SHORTCUTS;
 use crate::brand::{APP_NAME, PUBLISHER, logo};
 use crate::settings::{Appearance, SettingsStore};
-use crate::theme::{Palette, set_appearance};
+use crate::theme::{Palette, apply_appearance};
 use crate::ui::dialog::{TitleWithClose, open_dialog};
 use crate::ui::profile_menu::open_manage_profiles_dialog;
 use crate::ui::segmented::SegmentedControl;
@@ -19,6 +19,11 @@ const DIALOG_WIDTH: f32 = 480.;
 const ABOUT_LOGO_SIZE: f32 = 96.;
 const PREFERENCES_WIDTH: f32 = 600.;
 const SHORTCUTS_HEIGHT: f32 = 420.;
+const APPEARANCE_CHOICES: [(Appearance, &str); 3] = [
+    (Appearance::System, "System"),
+    (Appearance::Dark, "Dark"),
+    (Appearance::Light, "Light"),
+];
 const AUTO_FETCH_CHOICES: [(u32, &str); 5] = [
     (0, "Off"),
     (1, "1 min"),
@@ -64,9 +69,9 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
     open_dialog(window, cx, |dialog, _, cx| {
         let palette = Palette::of(cx);
         let preferences = SettingsStore::preferences(cx).clone();
-        let appearance = [(Appearance::Dark, "Dark"), (Appearance::Light, "Light")]
-            .into_iter()
-            .fold(SegmentedControl::new(), |control, (choice, label)| {
+        let appearance = APPEARANCE_CHOICES.into_iter().fold(
+            SegmentedControl::new(),
+            |control, (choice, label)| {
                 control.segment_named(
                     label.to_string(),
                     preferences.appearance == choice,
@@ -74,10 +79,11 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
                         SettingsStore::update_preferences(cx, |preferences| {
                             preferences.appearance = choice;
                         });
-                        set_appearance(choice, cx);
+                        apply_appearance(cx);
                     },
                 )
-            });
+            },
+        );
         let auto_fetch = AUTO_FETCH_CHOICES.into_iter().fold(
             SegmentedControl::new(),
             |control, (minutes, label)| {
@@ -109,7 +115,7 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
                     .gap_5()
                     .child(setting(
                         "Appearance",
-                        "The colors used by the whole application.",
+                        "The colors used by the whole application. System follows the light or dark mode of the operating system.",
                         appearance,
                         &palette,
                     ))
