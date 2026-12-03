@@ -1,5 +1,5 @@
 use std::ops::Range;
-
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -15,9 +15,9 @@ use gpui_kit::{
     Anchor, AnyElement, App, AppContext, ClickEvent, Context, DismissEvent, DispatchPhase, Div,
     DragMoveEvent, ElementId, Empty, Entity, EntityId, FocusHandle, Focusable, HitboxBehavior,
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollEvent, ScrollStrategy, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window,
-    anchored, canvas, deferred, div, point, px, uniform_list,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, ScrollStrategy, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle,
+    Window, anchored, canvas, deferred, div, point, px, uniform_list,
 };
 
 use crate::avatars::{AuthorOrigin, AvatarStore, Forge};
@@ -99,6 +99,7 @@ pub struct GraphView {
     thumb_drag: Option<ThumbDrag>,
     summary_input: Entity<InputState>,
     date_refresh: DateRefresh,
+    rows: PreparedRows,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -124,6 +125,7 @@ impl GraphView {
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&store, window, Self::on_store_event),
         ];
+        let rows = PreparedRows::new(store.read(cx).shared_snapshot(), now());
         Self {
             store,
             scroll_handle: UniformListScrollHandle::new(),
@@ -141,6 +143,7 @@ impl GraphView {
             thumb_drag: None,
             summary_input,
             date_refresh: DateRefresh::default(),
+            rows,
             _subscriptions: subscriptions,
         }
     }
@@ -509,6 +512,27 @@ impl GraphView {
         cx.notify();
     }
 
+    fn row_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> RowLayout {
+        if let Some(layout) = self.layout
+            && layout.row_width == self.row_width()
+        {
+            return layout;
+        }
+        let layout = self.fit_layout(cx);
+        self.layout = Some(layout);
+        cx.on_next_frame(window, |_, _, cx| cx.notify());
+        layout
+    }
+
+    fn prepare_rows(&mut self, current_time: i64, cx: &App) {
+        let snapshot = self.store.read(cx).shared_snapshot();
+        if !self.rows.were_prepared_for(snapshot) {
+            self.rows = PreparedRows::new(snapshot, current_time);
+        } else if !self.rows.dates.read_the_same_at(current_time) {
+            self.rows.dates = RowDates::new(&snapshot.rows, current_time);
+        }
+    }
+
     fn render_rows(
         &mut self,
         range: Range<usize>,
@@ -524,19 +548,17 @@ impl GraphView {
             cx.defer(move |cx| store.update(cx, |store, cx| store.load_more(cx)));
         }
 
-        let layout = self.fit_layout(cx);
-        if self.layout != Some(layout) {
-            self.layout = Some(layout);
-            cx.on_next_frame(window, |_, _, cx| cx.notify());
-        }
+        let layout = self.row_layout(window, cx);
+        let current_time = now();
+        self.prepare_rows(current_time, cx);
 
         let cx = &*cx;
         let palette = Palette::of(cx);
         let store = self.store.read(cx);
-        let snapshot = store.snapshot();
         let selected = store.selected_index();
         let search = store.search();
-        let current_time = now();
+        let rows = &self.rows;
+        let snapshot = store.shared_snapshot();
         if !is_scrolled_past(&range, &self.scroll_handle, ROW_HEIGHT) {
             let next_period_change = (range.start.saturating_sub(1)..range.end)
                 .filter_map(|index| snapshot.rows.get(index)?.commit())
@@ -544,7 +566,6 @@ impl GraphView {
                 .min();
             self.date_refresh.notify_at(next_period_change, cx);
         }
-        let working_line = WorkingLine::of(snapshot);
         let moved = self.label_list.shown().is_some_and(|shown| {
             snapshot.rows.get(shown.index).and_then(HistoryRow::id) != Some(shown.commit.as_str())
         });
@@ -555,35 +576,47 @@ impl GraphView {
         let listed = self.label_list.shown().map(|shown| shown.index);
         let list_room = window.viewport_size().height - px(WINDOW_MARGIN * 2.);
         let summary_focused = self.summary_input.focus_handle(cx).is_focused(window);
-        let forge = Forge::of_remotes(&snapshot.remotes);
         range
             .filter_map(|index| {
                 let row = snapshot.rows.get(index)?;
-                let mut content = RowContent::new(snapshot, index, current_time);
-                content.selected = selected == Some(index);
-                content.dimmed =
-                    search.is_active() && !row.id().is_some_and(|id| search.contains(id));
-                content.list_room = (listed == Some(index)).then_some(list_room);
-                content.dotted = working_line.and_then(|line| line.segment(index));
-                if let (NodeKind::Author(email, image), Some(commit)) =
-                    (&mut content.node, row.id())
-                {
-                    let origin = AuthorOrigin {
-                        forge: forge.as_ref(),
-                        commit,
-                    };
-                    *image = AvatarStore::for_author(email, Some(origin), NODE_AVATAR_DIAMETER, cx);
-                }
+                let avatar = match row {
+                    HistoryRow::Commit { commit, .. } if !commit.is_merge() => {
+                        let origin = AuthorOrigin {
+                            forge: rows.forge.as_ref(),
+                            commit: &commit.id,
+                        };
+                        AvatarStore::for_author(
+                            &commit.author_email,
+                            Some(origin),
+                            NODE_AVATAR_DIAMETER,
+                            cx,
+                        )
+                    }
+                    _ => None,
+                };
+                let content = RowContent {
+                    snapshot,
+                    index,
+                    row,
+                    selected: selected == Some(index),
+                    dimmed: search.is_active() && !row.id().is_some_and(|id| search.contains(id)),
+                    list_room: (listed == Some(index)).then_some(list_room),
+                    dotted: rows.working_line.and_then(|line| line.segment(index)),
+                    avatar,
+                    changes: rows
+                        .changes
+                        .filter(|_| matches!(row, HistoryRow::WorkingTree)),
+                    period: rows.dates.period_starting_at(index),
+                };
                 let summary_field = matches!(row, HistoryRow::WorkingTree)
                     .then(|| self.render_summary_field(index, summary_focused, &palette, cx));
-                Some(self.render_row(row, content, summary_field, layout, &palette, cx))
+                Some(self.render_row(content, summary_field, layout, &palette, cx))
             })
             .collect()
     }
 
     fn render_row(
         &self,
-        row: &HistoryRow,
         content: RowContent,
         summary_field: Option<AnyElement>,
         layout: RowLayout,
@@ -591,37 +624,34 @@ impl GraphView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let index = content.index;
+        let row = content.row;
         let selected = content.selected;
         let listed = content.list_room.is_some();
-        let lane_color = palette.lane(content.graph.lane);
-        let author = match row {
-            HistoryRow::Commit { commit, .. } | HistoryRow::Stash { commit, .. } => {
-                let (node_x, _) = layout.column.node_x(content.graph.lane);
-                let left = layout.labels_width + node_x - px(NODE_DIAMETER / 2.);
-                Some((left, SharedString::from(author_tooltip(commit))))
-            }
-            HistoryRow::WorkingTree => None,
-        };
-        let graph_width = layout.column.width;
-        let labels =
-            self.render_labels(row, &content, layout.labels_width, lane_color, palette, cx);
-        let connector = (!content.labels.is_empty()).then(|| Connector {
-            left: px(CONNECTOR_LEFT),
-            strong: content.labels.iter().any(|label| label.is_current),
+        let snapshot = content.snapshot;
+        let lane = snapshot.graph.get(index).map_or(0, |graph| graph.lane);
+        let lane_color = palette.lane(lane);
+        let author = row.commit().map(|_| {
+            let (node_x, _) = layout.column.node_x(lane);
+            layout.labels_width + node_x - px(NODE_DIAMETER / 2.)
         });
-        let date = (layout.shows_time && content.starts_period)
-            .then(|| render_date(content.period.clone(), palette));
-        let painter = RowPainter {
-            graph: content.graph,
-            node: content.node,
-            palette: *palette,
-            graph_left: layout.labels_width,
-            column: layout.column,
-            connector,
-            dotted: content.dotted,
-            selected,
-        };
-        let menu_row = row.clone();
+        let graph_width = layout.column.width;
+        let labels = labels_of(row);
+        let connector = (!labels.is_empty()).then(|| Connector {
+            left: px(CONNECTOR_LEFT),
+            strong: labels.iter().any(|label| label.is_current),
+        });
+        let rendered_labels =
+            self.render_labels(&content, layout.labels_width, lane_color, palette, cx);
+        let starts_period = content.period.is_some();
+        let date = content
+            .period
+            .filter(|_| layout.shows_time)
+            .map(|period| render_date(period, palette));
+        let painted = snapshot.clone();
+        let avatar = content.avatar;
+        let row_palette = *palette;
+        let dotted = content.dotted;
+        let menu_rows = snapshot.clone();
         let menu_store = self.store.clone();
         let message_color = match row {
             HistoryRow::Commit { .. } if selected => palette.text_strong,
@@ -637,7 +667,7 @@ impl GraphView {
             .w_full()
             .cursor_pointer()
             .when(content.dimmed, |row| row.opacity(UNMATCHED_OPACITY))
-            .when(content.starts_period && index > 0, |row| {
+            .when(starts_period && index > 0, |row| {
                 row.child(
                     div()
                         .absolute()
@@ -651,7 +681,23 @@ impl GraphView {
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, _, window, _| painter.paint(bounds, window),
+                    move |bounds, _, window, _| {
+                        let Some(row) = painted.rows.get(index) else {
+                            return;
+                        };
+                        let no_lanes = GraphRow::default();
+                        RowPainter {
+                            graph: painted.graph.get(index).unwrap_or(&no_lanes),
+                            node: node_kind(row, avatar.as_ref()),
+                            palette: row_palette,
+                            graph_left: layout.labels_width,
+                            column: layout.column,
+                            connector,
+                            dotted,
+                            selected,
+                        }
+                        .paint(bounds, window)
+                    },
                 )
                 .absolute()
                 .top_0()
@@ -659,7 +705,8 @@ impl GraphView {
                 .h_full()
                 .w(layout.labels_width + graph_width),
             )
-            .children(author.map(|(left, tooltip)| {
+            .children(author.map(|left| {
+                let authored = snapshot.clone();
                 div()
                     .id(("author", index))
                     .absolute()
@@ -667,9 +714,13 @@ impl GraphView {
                     .left(left)
                     .size(px(NODE_DIAMETER))
                     .rounded_full()
-                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .tooltip(move |window, cx| {
+                        let author = authored.rows.get(index).and_then(HistoryRow::commit);
+                        Tooltip::new(author.map(author_tooltip).unwrap_or_default())
+                            .build(window, cx)
+                    })
             }))
-            .child(labels)
+            .child(rendered_labels)
             .child(div().w(graph_width).h_full().flex_shrink_0())
             .child(
                 h_flex()
@@ -695,7 +746,7 @@ impl GraphView {
                                 None => summary.flex_1().min_w(px(SUMMARY_MIN_WIDTH)),
                             })
                             .truncate()
-                            .child(content.summary)
+                            .child(summary_of(row))
                             .into_any_element()
                     }))
                     .children(
@@ -706,19 +757,19 @@ impl GraphView {
             )
             .children(date)
             .on_click(cx.listener(move |view, _, window, cx| view.select_row(index, window, cx)))
-            .context_menu(move |menu, window, cx| match &menu_row {
-                HistoryRow::WorkingTree => working_tree_menu(menu, &menu_store),
-                HistoryRow::Commit { commit, .. } => {
+            .context_menu(move |menu, window, cx| match menu_rows.rows.get(index) {
+                Some(HistoryRow::WorkingTree) => working_tree_menu(menu, &menu_store),
+                Some(HistoryRow::Commit { commit, .. }) => {
                     commit_menu(menu, &menu_store, commit, window, cx)
                 }
-                HistoryRow::Stash { stash, .. } => stash_menu(menu, &menu_store, stash),
+                Some(HistoryRow::Stash { stash, .. }) => stash_menu(menu, &menu_store, stash),
+                None => menu,
             })
             .into_any_element()
     }
 
     fn render_labels(
         &self,
-        row: &HistoryRow,
         content: &RowContent,
         width: Pixels,
         lane_color: Hsla,
@@ -732,22 +783,26 @@ impl GraphView {
             .pl_2()
             .pr_2()
             .overflow_hidden();
-        let (Some(first), Some(commit)) = (content.labels.first(), row.id()) else {
+        let labels = labels_of(content.row);
+        let Some(first) = labels.first() else {
             return cell;
         };
         let index = content.index;
-        let pointed = LabelRow {
-            index,
-            commit: commit.to_string(),
-        };
-        let others = content.labels.len() - 1;
+        let pointed_rows = content.snapshot.clone();
+        let others = labels.len() - 1;
         cell.child(
             h_flex()
                 .id(("labels", index))
                 .relative()
                 .min_w_0()
                 .gap_1()
-                .child(render_label(index, first, lane_color, palette, &self.store))
+                .child(render_label(
+                    RowLabel::new(content.snapshot, index, 0),
+                    first,
+                    lane_color,
+                    palette,
+                    &self.store,
+                ))
                 .when(others > 0, |labels| {
                     labels.child(
                         div()
@@ -757,28 +812,37 @@ impl GraphView {
                     )
                 })
                 .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                    view.point_labels(pointed.clone(), *hovered, cx)
+                    let Some(commit) = pointed_rows.rows.get(index).and_then(HistoryRow::id) else {
+                        return;
+                    };
+                    let pointed = LabelRow {
+                        index,
+                        commit: commit.to_string(),
+                    };
+                    view.point_labels(pointed, *hovered, cx)
                 }))
                 .on_any_mouse_down(cx.listener(|view, _, _, cx| view.press_labels(true, cx)))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|view, _, _, cx| view.press_labels(false, cx)),
                 )
-                .children(content.list_room.map(|room| {
-                    self.render_label_list(index, &content.labels, lane_color, palette, room, cx)
-                })),
+                .children(
+                    content
+                        .list_room
+                        .map(|room| self.render_label_list(content, lane_color, palette, room, cx)),
+                ),
         )
     }
 
     fn render_label_list(
         &self,
-        index: usize,
-        labels: &[RefLabel],
+        content: &RowContent,
         lane_color: Hsla,
         palette: &Palette,
         room: Pixels,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let labels = labels_of(content.row);
         let fits = label_list_height(labels.len()) <= room;
         let inset = px(LABEL_LIST_INSET);
         let list = v_flex()
@@ -801,7 +865,8 @@ impl GraphView {
             )
             .on_mouse_down_out(cx.listener(|view, _, _, cx| view.dismiss_label_list(cx)))
             .children(labels.iter().enumerate().map(|(position, label)| {
-                self.render_listed_label(index, position, label, lane_color, palette, cx)
+                let listed = RowLabel::new(content.snapshot, content.index, position);
+                self.render_listed_label(listed, label, lane_color, palette, cx)
             }));
         div().absolute().top_0().left_0().child(
             deferred(
@@ -816,16 +881,17 @@ impl GraphView {
 
     fn render_listed_label(
         &self,
-        index: usize,
-        position: usize,
+        listed: RowLabel,
         label: &RefLabel,
         lane_color: Hsla,
         palette: &Palette,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let menu_label = label.clone();
+        let index = listed.index;
+        let menu_label = listed.clone();
         label_chip(
-            ("listed-label", position),
+            ("listed-label", listed.position),
+            listed,
             label,
             lane_color,
             palette,
@@ -837,7 +903,9 @@ impl GraphView {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |view, event: &MouseDownEvent, window, cx| {
-                view.open_label_menu(menu_label.clone(), event.position, window, cx)
+                if let Some(label) = menu_label.label() {
+                    view.open_label_menu(label.clone(), event.position, window, cx)
+                }
             }),
         )
     }
@@ -1372,6 +1440,7 @@ struct RowLayout {
     labels_width: Pixels,
     column: GraphColumn,
     shows_time: bool,
+    row_width: Pixels,
 }
 
 impl RowLayout {
@@ -1387,6 +1456,7 @@ impl RowLayout {
             labels_width,
             column: GraphColumn::new(graph_width, lane_count, first_lane),
             shows_time: message_width >= px(MESSAGE_SPACING + SUMMARY_MIN_WIDTH + TIME_WIDTH),
+            row_width,
         }
     }
 
@@ -1438,6 +1508,7 @@ impl WorkingLine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChangeCounts {
     modified: usize,
     added: usize,
@@ -1471,94 +1542,158 @@ impl ChangeCounts {
     }
 }
 
-struct RowContent {
-    index: usize,
-    selected: bool,
-    dimmed: bool,
-    graph: GraphRow,
-    node: NodeKind,
-    labels: Vec<RefLabel>,
-    list_room: Option<Pixels>,
-    dotted: Option<(usize, Segment)>,
-    summary: SharedString,
+struct PreparedRows {
+    snapshot: Weak<Snapshot>,
+    forge: Option<Forge>,
+    working_line: Option<WorkingLine>,
     changes: Option<ChangeCounts>,
-    period: SharedString,
-    starts_period: bool,
+    dates: RowDates,
 }
 
-impl RowContent {
-    fn new(snapshot: &Snapshot, index: usize, current_time: i64) -> Self {
-        let row = &snapshot.rows[index];
-        let graph = snapshot.graph.get(index).cloned().unwrap_or_default();
-        let period_of = |row: &HistoryRow| {
-            row.commit()
-                .map(|commit| relative_time(current_time, commit.commit_time))
-        };
-        let period = period_of(row);
-        let previous = index
-            .checked_sub(1)
-            .and_then(|previous| snapshot.rows.get(previous))
-            .and_then(period_of);
-        let (node, labels, summary, changes) = match row {
-            HistoryRow::WorkingTree => (
-                NodeKind::WorkingTree,
-                Vec::new(),
-                WORKING_TREE_TITLE.into(),
-                Some(ChangeCounts::of(&snapshot.status)),
-            ),
-            HistoryRow::Commit { commit, labels } => {
-                let node = if commit.is_merge() {
-                    NodeKind::Merge
-                } else {
-                    NodeKind::Author(commit.author_email.clone().into(), None)
-                };
-                (node, labels.clone(), commit.summary.clone().into(), None)
-            }
-            HistoryRow::Stash { stash, .. } => (
-                NodeKind::Stash,
-                Vec::new(),
-                stash.message.clone().into(),
-                None,
-            ),
-        };
+impl PreparedRows {
+    fn new(snapshot: &Arc<Snapshot>, current_time: i64) -> Self {
         Self {
-            index,
-            selected: false,
-            dimmed: false,
-            graph,
-            node,
-            labels,
-            list_room: None,
-            dotted: None,
-            summary,
-            changes,
-            starts_period: period.is_some() && period != previous,
-            period: period.unwrap_or_default().into(),
+            snapshot: Arc::downgrade(snapshot),
+            forge: Forge::of_remotes(&snapshot.remotes),
+            working_line: WorkingLine::of(snapshot),
+            changes: snapshot
+                .has_working_tree_row()
+                .then(|| ChangeCounts::of(&snapshot.status)),
+            dates: RowDates::new(&snapshot.rows, current_time),
         }
+    }
+
+    fn were_prepared_for(&self, snapshot: &Arc<Snapshot>) -> bool {
+        self.snapshot.as_ptr() == Arc::as_ptr(snapshot)
+    }
+}
+
+struct RowDates {
+    periods: Vec<(usize, SharedString)>,
+    reference_time: i64,
+    changes_at: i64,
+}
+
+impl RowDates {
+    fn new(rows: &[HistoryRow], reference_time: i64) -> Self {
+        let mut periods: Vec<(usize, SharedString)> = Vec::new();
+        let mut changes_at = i64::MAX;
+        for (index, row) in rows.iter().enumerate() {
+            let period = match row.commit() {
+                Some(commit) => {
+                    changes_at = changes_at
+                        .min(relative_time_changes_at(reference_time, commit.commit_time));
+                    relative_time(reference_time, commit.commit_time)
+                }
+                None => String::new(),
+            };
+            if periods.last().is_none_or(|(_, last)| *last != period) {
+                periods.push((index, period.into()));
+            }
+        }
+        Self {
+            periods,
+            reference_time,
+            changes_at,
+        }
+    }
+
+    fn read_the_same_at(&self, time: i64) -> bool {
+        (self.reference_time..self.changes_at).contains(&time)
+    }
+
+    fn period_starting_at(&self, index: usize) -> Option<SharedString> {
+        let found = self
+            .periods
+            .binary_search_by_key(&index, |(first, _)| *first)
+            .ok()?;
+        let (_, period) = &self.periods[found];
+        (!period.is_empty()).then(|| period.clone())
+    }
+}
+
+#[derive(Clone)]
+struct RowLabel {
+    snapshot: Arc<Snapshot>,
+    index: usize,
+    position: usize,
+}
+
+impl RowLabel {
+    fn new(snapshot: &Arc<Snapshot>, index: usize, position: usize) -> Self {
+        Self {
+            snapshot: snapshot.clone(),
+            index,
+            position,
+        }
+    }
+
+    fn label(&self) -> Option<&RefLabel> {
+        labels_of(self.snapshot.rows.get(self.index)?).get(self.position)
+    }
+}
+
+struct RowContent<'a> {
+    snapshot: &'a Arc<Snapshot>,
+    index: usize,
+    row: &'a HistoryRow,
+    selected: bool,
+    dimmed: bool,
+    list_room: Option<Pixels>,
+    dotted: Option<(usize, Segment)>,
+    avatar: Option<Arc<RenderImage>>,
+    changes: Option<ChangeCounts>,
+    period: Option<SharedString>,
+}
+
+fn labels_of(row: &HistoryRow) -> &[RefLabel] {
+    match row {
+        HistoryRow::Commit { labels, .. } => labels,
+        HistoryRow::WorkingTree | HistoryRow::Stash { .. } => &[],
+    }
+}
+
+fn summary_of(row: &HistoryRow) -> SharedString {
+    match row {
+        HistoryRow::WorkingTree => SharedString::new_static(WORKING_TREE_TITLE),
+        HistoryRow::Commit { commit, .. } => commit.summary.as_str().into(),
+        HistoryRow::Stash { stash, .. } => stash.message.as_str().into(),
+    }
+}
+
+fn node_kind<'a>(row: &'a HistoryRow, avatar: Option<&'a Arc<RenderImage>>) -> NodeKind<'a> {
+    match row {
+        HistoryRow::WorkingTree => NodeKind::WorkingTree,
+        HistoryRow::Commit { commit, .. } if commit.is_merge() => NodeKind::Merge,
+        HistoryRow::Commit { commit, .. } => NodeKind::Author(&commit.author_email, avatar),
+        HistoryRow::Stash { .. } => NodeKind::Stash,
     }
 }
 
 fn render_label(
-    index: usize,
+    shown: RowLabel,
     label: &RefLabel,
     lane_color: Hsla,
     palette: &Palette,
     store: &Entity<RepositoryStore>,
 ) -> impl IntoElement + use<> {
-    let chip = label_chip(("label", index), label, lane_color, palette, store, false);
+    let id = ("label", shown.index);
+    let menu_label = shown.clone();
+    let chip = label_chip(id, shown, label, lane_color, palette, store, false);
     if label.kind == RefLabelKind::DetachedHead {
         return chip.into_any_element();
     }
     let menu_store = store.clone();
-    let menu_label = label.clone();
-    chip.context_menu(move |menu, window, cx| {
-        label_menu(menu, &menu_store, &menu_label, window, cx)
+    chip.context_menu(move |menu, window, cx| match menu_label.label() {
+        Some(label) => label_menu(menu, &menu_store, label, window, cx),
+        None => menu,
     })
     .into_any_element()
 }
 
 fn label_chip(
     id: impl Into<ElementId>,
+    shown: RowLabel,
     label: &RefLabel,
     lane_color: Hsla,
     palette: &Palette,
@@ -1572,7 +1707,6 @@ fn label_chip(
         palette.text
     };
     let activated_store = store.clone();
-    let activated_label = label.clone();
     let dragged = label.reference().map(|reference| DraggedReference {
         name: label.name.clone(),
         reference,
@@ -1599,29 +1733,34 @@ fn label_chip(
             div()
                 .when(wide, |name| name.flex_1())
                 .truncate()
-                .child(label.name.clone()),
+                .child(SharedString::from(label.name.as_str())),
         )
         .children(
             trailing_icons(label)
                 .into_iter()
-                .map(|icon| render_chip_icon(icon, &label.remotes)),
+                .map(|icon| render_chip_icon(icon, &shown)),
         )
         .on_click(move |event: &ClickEvent, _, cx| {
-            if event.click_count() > 1 {
-                activate_label(&activated_store, &activated_label, cx);
+            if event.click_count() > 1
+                && let Some(label) = shown.label()
+            {
+                activate_label(&activated_store, label, cx);
             }
         })
 }
 
-fn render_chip_icon(icon: IconName, remotes: &[String]) -> AnyElement {
+fn render_chip_icon(icon: IconName, shown: &RowLabel) -> AnyElement {
     if icon != IconName::Cloud {
         return Icon::new(icon).xsmall().into_any_element();
     }
-    let tooltip: SharedString = remotes_tooltip(remotes).into();
+    let hovered = shown.clone();
     div()
         .id("remotes")
         .child(Icon::new(icon).xsmall())
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .tooltip(move |window, cx| {
+            let remotes = hovered.label().map_or(&[][..], |label| &label.remotes);
+            Tooltip::new(remotes_tooltip(remotes)).build(window, cx)
+        })
         .into_any_element()
 }
 
@@ -1836,6 +1975,14 @@ mod tests {
         }
     }
 
+    fn dated_row(id: &str, commit_time: i64) -> HistoryRow {
+        let mut row = commit_row(id, &[]);
+        if let HistoryRow::Commit { commit, .. } = &mut row {
+            commit.commit_time = commit_time;
+        }
+        row
+    }
+
     fn lane_row(lane: usize, passing: &[usize], outgoing: &[usize]) -> GraphRow {
         GraphRow {
             lane,
@@ -2000,6 +2147,66 @@ mod tests {
     }
 
     #[test]
+    fn a_date_label_starts_wherever_the_relative_date_differs_from_the_row_above() {
+        let now = 1_000_000_000;
+        let minutes = |count: i64| now - count * 60;
+        let rows = vec![
+            HistoryRow::WorkingTree,
+            dated_row("a", minutes(0)),
+            dated_row("b", minutes(0)),
+            dated_row("c", minutes(3)),
+            dated_row("d", minutes(3)),
+            dated_row("e", minutes(90)),
+            dated_row("f", minutes(3)),
+            dated_row("g", minutes(60 * 24 * 400)),
+            dated_row("h", minutes(60 * 24 * 400)),
+        ];
+        let dates = RowDates::new(&rows, now);
+        let period = |index: usize| -> Option<String> {
+            let commit = rows.get(index)?.commit()?;
+            Some(relative_time(now, commit.commit_time))
+        };
+
+        for index in 0..rows.len() {
+            let previous = index.checked_sub(1).and_then(period);
+            let expected = period(index).filter(|period| Some(period) != previous.as_ref());
+            assert_eq!(
+                dates.period_starting_at(index).map(String::from),
+                expected,
+                "row {index}"
+            );
+        }
+        assert_eq!(dates.period_starting_at(1).as_deref(), Some("just now"));
+        assert_eq!(dates.period_starting_at(rows.len()), None);
+    }
+
+    #[test]
+    fn prepared_dates_hold_until_one_of_them_reads_differently() {
+        let now = 1_000_000_000;
+        let rows = vec![
+            dated_row("a", now - 3 * 60 - 20),
+            dated_row("b", now - 2 * 3600),
+        ];
+        let dates = RowDates::new(&rows, now);
+
+        assert!(dates.read_the_same_at(now));
+        assert!(dates.read_the_same_at(now + 39));
+        assert!(!dates.read_the_same_at(now + 40));
+        assert!(!dates.read_the_same_at(now - 1));
+        assert_eq!(
+            dates.period_starting_at(0).as_deref(),
+            Some("3 minutes ago")
+        );
+        assert_eq!(
+            RowDates::new(&rows, now + 40)
+                .period_starting_at(0)
+                .as_deref(),
+            Some("4 minutes ago")
+        );
+        assert!(RowDates::new(&[HistoryRow::WorkingTree], now).read_the_same_at(i64::MAX - 1));
+    }
+
+    #[test]
     fn the_working_tree_line_is_dotted_down_to_the_head_commit_only() {
         let line = WorkingLine {
             lane: 0,
@@ -2086,6 +2293,44 @@ mod tests {
 
         wait(35, cx);
         assert_eq!(redraws.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn prepares_the_rows_once_per_history_load(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.write("a.txt", "changed\n");
+        test.write("b.txt", "new\n");
+        let (_, store, graph) = open_graph(&test, cx);
+        cx.run_until_parked();
+        let prepared = |cx: &mut TestAppContext| {
+            cx.read(|cx| {
+                let rows = &graph.read(cx).rows;
+                let shared = rows.were_prepared_for(store.read(cx).shared_snapshot());
+                (shared, rows.dates.periods.as_ptr(), rows.changes)
+            })
+        };
+        let (shared, periods, changes) = prepared(cx);
+        assert!(shared);
+        assert_eq!(
+            changes,
+            Some(ChangeCounts {
+                modified: 1,
+                added: 1,
+                deleted: 0,
+            })
+        );
+
+        graph.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(prepared(cx), (true, periods, changes));
+
+        test.write("c.txt", "new\n");
+        store.update(cx, |store, cx| store.refresh(cx));
+        cx.run_until_parked();
+        let (shared, _, changes) = prepared(cx);
+        assert!(shared);
+        assert_eq!(changes.map(|changes| changes.added), Some(2));
     }
 
     #[gpui_kit::test]

@@ -1,3 +1,4 @@
+use std::iter;
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -26,13 +27,29 @@ pub fn seed_hash(seed: &str) -> u64 {
 }
 
 pub fn seed_color(seed: &str) -> Hsla {
-    let hue = (seed_hash(seed) >> 20) % HUE_STEPS;
+    hash_color(seed_hash(seed))
+}
+
+fn hash_color(hash: u64) -> Hsla {
+    let hue = (hash >> 20) % HUE_STEPS;
     hsla(hue as f32 / HUE_STEPS as f32, 0.55, 0.62, 1.)
+}
+
+fn identicon_cells(hash: u64) -> impl Iterator<Item = (usize, usize)> {
+    (0..GRID_SIZE).flat_map(move |row| {
+        (0..MIRRORED_COLUMNS)
+            .filter(move |column| (hash >> (row * MIRRORED_COLUMNS + column)) & 1 == 1)
+            .flat_map(|column| {
+                let mirrored = GRID_SIZE - 1 - column;
+                iter::once(column).chain((mirrored != column).then_some(mirrored))
+            })
+            .map(move |column| (row, column))
+    })
 }
 
 pub fn paint_identicon(bounds: Bounds<Pixels>, seed: &str, background: Hsla, window: &mut Window) {
     let hash = seed_hash(seed);
-    let color = seed_color(seed);
+    let color = hash_color(hash);
     let diameter = bounds.size.width.min(bounds.size.height);
     window.paint_quad(fill(bounds, background).corner_radii(diameter / 2.));
 
@@ -44,20 +61,12 @@ pub fn paint_identicon(bounds: Bounds<Pixels>, seed: &str, background: Hsla, win
         bounds.origin.x + (bounds.size.width - pattern) / 2.,
         bounds.origin.y + (bounds.size.height - pattern) / 2.,
     );
-    for row in 0..GRID_SIZE {
-        for column in 0..MIRRORED_COLUMNS {
-            let bit = row * MIRRORED_COLUMNS + column;
-            if (hash >> bit) & 1 == 0 {
-                continue;
-            }
-            for target in [column, GRID_SIZE - 1 - column] {
-                let cell_origin = point(
-                    origin.x + cell * target as f32,
-                    origin.y + cell * row as f32,
-                );
-                window.paint_quad(fill(Bounds::new(cell_origin, size(cell, cell)), color));
-            }
-        }
+    for (row, column) in identicon_cells(hash) {
+        let cell_origin = point(
+            origin.x + cell * column as f32,
+            origin.y + cell * row as f32,
+        );
+        window.paint_quad(fill(Bounds::new(cell_origin, size(cell, cell)), color));
     }
 }
 
@@ -164,7 +173,31 @@ impl RenderOnce for Avatar {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+
+    #[test]
+    fn identicons_paint_each_cell_once_in_a_mirrored_pattern() {
+        for seed in ["ada@example.com", "bob@example.com", "", "Ada Lovelace"] {
+            let hash = seed_hash(seed);
+            let cells: Vec<(usize, usize)> = identicon_cells(hash).collect();
+            let unique: HashSet<(usize, usize)> = cells.iter().copied().collect();
+
+            assert_eq!(unique.len(), cells.len());
+            for &(row, column) in &cells {
+                assert!(row < GRID_SIZE && column < GRID_SIZE);
+                assert!(unique.contains(&(row, GRID_SIZE - 1 - column)));
+            }
+            for row in 0..GRID_SIZE {
+                for column in 0..MIRRORED_COLUMNS {
+                    let set = (hash >> (row * MIRRORED_COLUMNS + column)) & 1 == 1;
+                    assert_eq!(unique.contains(&(row, column)), set);
+                }
+            }
+        }
+        assert_eq!(identicon_cells(u64::MAX).count(), GRID_SIZE * GRID_SIZE);
+    }
 
     #[test]
     fn hashes_ignore_case_and_surrounding_spaces() {
