@@ -2209,6 +2209,7 @@ dependencies = [
  "gpui-kit",
  "hayro",
  "image",
+ "libc",
  "notify",
  "serde",
  "serde_json",

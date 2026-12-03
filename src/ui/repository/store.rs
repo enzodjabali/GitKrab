@@ -17,6 +17,7 @@ use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
 
 use crate::git::{Commit, Repository, Stash, Tag};
 use crate::history::{HistoryRow, RefFilter, Snapshot};
+use crate::memory;
 use crate::undo::UndoableAction;
 
 pub use diff::{DiffSource, OpenedDiff};
@@ -208,6 +209,7 @@ impl RepositoryStore {
                         Ok(snapshot) => {
                             let head_moved = snapshot.head_id != store.snapshot.head_id;
                             store.apply(snapshot);
+                            memory::return_freed_memory(cx);
                             store.load_commit_changes(cx);
                             store.follow_opened_file(head_moved, cx);
                             true

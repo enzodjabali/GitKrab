@@ -35,6 +35,7 @@ use gpui_kit::{
 };
 
 use crate::git::Repository;
+use crate::memory;
 use crate::settings::{Preferences, SettingsStore};
 use crate::watcher::RepositoryWatcher;
 
@@ -95,6 +96,7 @@ impl RepositoryView {
                     view.fetch_unless_fetched_recently(cx);
                 }
             }),
+            cx.on_release(|_, cx| memory::return_freed_memory(cx)),
         ];
         Self {
             store,
