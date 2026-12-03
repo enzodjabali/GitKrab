@@ -7,8 +7,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{WindowExt, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, SharedString,
     Styled, Subscription, Window, div, px,
@@ -19,6 +18,7 @@ use crate::settings::SettingsStore;
 use crate::theme::Palette;
 use crate::ui::dialog::{TitleWithClose, confirm_footer, open_dialog};
 use crate::ui::folder_browser::pick_folder;
+use crate::ui::spinner::Spinner;
 use crate::ui::workspace::Workspace;
 
 const DIALOG_WIDTH: f32 = 520.;
@@ -317,7 +317,7 @@ impl Render for CloneForm {
                     .gap_2()
                     .text_sm()
                     .text_color(palette.text_muted)
-                    .child(Spinner::new().small())
+                    .child(Spinner::new())
                     .child("Cloning, closing this dialog does not stop it")
             }))
             .children(error_line(&self.error, cx))

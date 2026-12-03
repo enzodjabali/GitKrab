@@ -6,7 +6,6 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -29,6 +28,7 @@ use crate::ui::repository::fold::{Foldable, FoldingList};
 use crate::ui::repository::menus::{file_view_items, folder_items};
 use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection};
 use crate::ui::segmented::SegmentedControl;
+use crate::ui::spinner::Spinner;
 
 const MESSAGE_MAX_HEIGHT: f32 = 220.;
 const EDITOR_HEIGHT: f32 = 96.;
@@ -672,7 +672,7 @@ impl Render for DetailsPanel {
                                 .gap_2()
                                 .text_sm()
                                 .text_color(palette.text_muted)
-                                .child(Spinner::new().small())
+                                .child(Spinner::new())
                                 .child("Loading the changes"),
                         )
                     })

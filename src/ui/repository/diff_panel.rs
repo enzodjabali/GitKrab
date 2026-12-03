@@ -11,7 +11,6 @@ use gpui_kit::component::diff::{
     DiffMode, DiffSide, DiffState,
 };
 use gpui_kit::component::input::SelectAll;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -38,6 +37,7 @@ use crate::ui::repository::store::{
     VersionSide, copy_support,
 };
 use crate::ui::segmented::SegmentedControl;
+use crate::ui::spinner::Spinner;
 
 const HUNK_CONTEXT_LINES: usize = 3;
 const DIFF_ROW_HEIGHT_PER_FONT_SIZE: f32 = 1.6;
@@ -1255,7 +1255,7 @@ impl Render for DiffPanel {
                 .justify_center()
                 .gap_2()
                 .text_color(palette.text_muted)
-                .child(Spinner::new().small())
+                .child(Spinner::new())
                 .child("Loading the diff")
                 .into_any_element(),
             DiffContent::Message(message) => h_flex()

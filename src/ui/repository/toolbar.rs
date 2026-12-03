@@ -1,7 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -16,6 +15,7 @@ use crate::theme::Palette;
 use crate::ui::profile_menu::ProfileMenu;
 use crate::ui::repository::commands::RepositoryCommand;
 use crate::ui::repository::store::RepositoryStore;
+use crate::ui::spinner::Spinner;
 
 pub const TOOLBAR_HEIGHT: f32 = 50.;
 const TOOL_WIDTH: f32 = 54.;
@@ -157,7 +157,7 @@ fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoElement
                         .gap_2()
                         .text_sm()
                         .text_color(palette.text_muted)
-                        .child(Spinner::new().small())
+                        .child(Spinner::new())
                         .child(activity)
                 }))
                 .child(ProfileMenu),

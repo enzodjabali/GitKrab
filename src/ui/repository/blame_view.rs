@@ -1,9 +1,8 @@
 use std::ops::Range;
 
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex};
+use gpui_kit::component::{ActiveTheme, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -17,6 +16,7 @@ use crate::time::{local_date_time, now, relative_time, relative_time_changes_at}
 use crate::ui::avatar::seed_color;
 use crate::ui::repository::date_refresh::{DateRefresh, is_scrolled_past};
 use crate::ui::repository::store::{Loadable, RepositoryStore};
+use crate::ui::spinner::Spinner;
 
 const LINE_HEIGHT: f32 = 20.;
 const GUTTER_WIDTH: f32 = 320.;
@@ -205,7 +205,7 @@ impl Render for BlameView {
         }
         match store.blame() {
             None | Some(Loadable::Loading) => centered()
-                .child(Spinner::new().small())
+                .child(Spinner::new())
                 .child("Loading the blame")
                 .into_any_element(),
             Some(Loadable::Failed(_)) => centered()

@@ -10,6 +10,7 @@ pub mod profile_menu;
 pub mod repository;
 pub mod repository_dialogs;
 pub mod segmented;
+pub mod spinner;
 pub mod start_page;
 pub mod tab_bar;
 pub mod workspace;
