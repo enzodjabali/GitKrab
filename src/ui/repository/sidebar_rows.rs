@@ -462,6 +462,7 @@ mod tests {
                 remote_branch("fork", "main"),
             ],
             tags: vec![tag("1.2.0"), tag("1.10.0"), tag("1.9.1")],
+            replacements: Vec::new(),
         }
     }
 

@@ -91,7 +91,7 @@ impl RepositoryView {
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&store, window, Self::on_store_event),
             cx.observe_window_activation(window, |view, window, cx| {
-                if window.is_window_active() {
+                if window.is_window_active() && view.is_shown(cx) {
                     view.store.update(cx, |store, cx| store.refresh(cx));
                     view.fetch_unless_fetched_recently(cx);
                 }
@@ -123,10 +123,13 @@ impl RepositoryView {
         self.fetch_unless_fetched_recently(cx);
     }
 
+    fn is_shown(&self, cx: &App) -> bool {
+        is_shown(self.store.read(cx).repository().location(), cx)
+    }
+
     fn fetch_unless_fetched_recently(&self, cx: &mut Context<Self>) {
         let auto_fetch = SettingsStore::preferences(cx).auto_fetch_minutes > 0;
-        let shown = is_shown(self.store.read(cx).repository().location(), cx);
-        if auto_fetch && shown {
+        if auto_fetch && self.is_shown(cx) {
             self.store.update(cx, |store, cx| {
                 store.fetch_unless_fetched_within(RETURN_FETCH_AGE, cx);
             });

@@ -1755,6 +1755,8 @@ fn render_change_counts(changes: ChangeCounts, palette: &Palette) -> impl IntoEl
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
 
     use super::*;
@@ -1988,18 +1990,18 @@ mod tests {
     #[test]
     fn the_working_tree_line_follows_its_lane_to_the_head_row() {
         let mut snapshot = Snapshot {
-            rows: vec![
+            rows: Arc::new(vec![
                 HistoryRow::WorkingTree,
                 commit_row("other", &["head"]),
                 commit_row("head", &["root"]),
                 commit_row("root", &[]),
-            ],
-            graph: vec![
+            ]),
+            graph: Arc::new(vec![
                 lane_row(0, &[], &[0]),
                 lane_row(1, &[0], &[0]),
                 lane_row(0, &[], &[0]),
                 lane_row(0, &[], &[]),
-            ],
+            ]),
             head_id: Some("head".to_string()),
             ..Snapshot::default()
         };
@@ -2011,8 +2013,8 @@ mod tests {
             })
         );
 
-        snapshot.rows.remove(0);
-        snapshot.graph.remove(0);
+        Arc::make_mut(&mut snapshot.rows).remove(0);
+        Arc::make_mut(&mut snapshot.graph).remove(0);
         assert_eq!(WorkingLine::of(&snapshot), None);
     }
 

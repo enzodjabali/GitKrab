@@ -1,6 +1,7 @@
 pub mod askpass;
 mod blame;
 mod blob;
+mod boundary;
 mod branch;
 mod changes;
 mod command;
@@ -19,6 +20,7 @@ mod remote;
 mod repository;
 mod reword;
 mod search;
+mod stamp;
 mod stash;
 mod status;
 mod submodule;
@@ -26,8 +28,9 @@ mod tag;
 #[cfg(test)]
 pub mod test_support;
 
-pub use blame::{Blame, BlameCommit, WorkingFileStamp};
+pub use blame::{Blame, BlameCommit};
 pub use blob::{FileVersion, SaveTarget, VersionBytes};
+pub use boundary::HistoryBoundary;
 pub use branch::{RemoteBranchCheckout, ResetMode};
 pub use changes::DiscardSnapshot;
 pub use conflict::{ConflictSide, PendingOperation};
@@ -40,6 +43,7 @@ pub use rebase::{RebaseAction, RebaseStep};
 pub use remote::{PullMode, RemoteState, rejected_as_non_fast_forward};
 pub use repository::Repository;
 pub use search::SearchMatch;
+pub use stamp::WorkingFileStamp;
 #[cfg(test)]
 pub use status::StatusReport;
 pub use submodule::{Submodule, SubmoduleState};
