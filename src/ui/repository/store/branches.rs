@@ -9,7 +9,7 @@ use crate::undo::{
 };
 
 use super::operations::Effect;
-use super::{RepositoryStore, StoreEvent};
+use super::{DivergedBranch, RepositoryStore, StoreEvent};
 
 impl RepositoryStore {
     pub fn create_branch(&mut self, name: String, start_point: String, cx: &mut Context<Self>) {
@@ -72,7 +72,16 @@ impl RepositoryStore {
         };
         self.enqueue_effect("Checking out", cx, move |repository| {
             let checkout = repository.checkout_remote_branch(&branch)?;
-            let event = standing_notice(&branch, &checkout);
+            let event = match standing_notice(&branch, &checkout) {
+                Some(StoreEvent::Diverged(diverged)) => {
+                    let remote_tip = repository.resolve(&branch.reference())?;
+                    Some(StoreEvent::Diverged(DivergedBranch {
+                        remote_tip,
+                        ..diverged
+                    }))
+                }
+                notice => notice,
+            };
             let recorded = remote_checkout_action(from, &branch.name, checkout);
             Ok(match (event, recorded) {
                 (Some(event), recorded) => Effect::Noticed { recorded, event },
@@ -254,12 +263,13 @@ fn standing_notice(branch: &RemoteBranch, checkout: &RemoteBranchCheckout) -> Op
                 .into(),
             ))
         }
-        (ahead, behind) => Some(StoreEvent::Warned(
-            format!(
-                "{local} has diverged from {remote} with {ahead} local and {behind} remote commits. Pull to merge or rebase them."
-            )
-            .into(),
-        )),
+        (ahead, behind) => Some(StoreEvent::Diverged(DivergedBranch {
+            local: local.clone(),
+            remote,
+            remote_tip: branch.target.clone(),
+            ahead,
+            behind,
+        })),
     }
 }
 
@@ -284,7 +294,10 @@ mod tests {
         };
         standing_notice(&branch, &checkout).map(|event| match event {
             StoreEvent::Informed(message) => format!("info: {message}"),
-            StoreEvent::Warned(message) => format!("warning: {message}"),
+            StoreEvent::Diverged(diverged) => format!(
+                "diverged: {} from {} by {} and {}",
+                diverged.local, diverged.remote, diverged.ahead, diverged.behind
+            ),
             _ => "other".to_string(),
         })
     }
@@ -302,9 +315,7 @@ mod tests {
         );
         assert_eq!(
             notice(2, 1).as_deref(),
-            Some(
-                "warning: main has diverged from origin/main with 2 local and 1 remote commits. Pull to merge or rebase them."
-            )
+            Some("diverged: main from origin/main by 2 and 1")
         );
     }
 }

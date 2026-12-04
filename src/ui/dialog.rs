@@ -138,15 +138,15 @@ fn dismiss_control(close: DialogClose) -> Div {
     div().key_context(DISMISS_CONTEXT).child(close)
 }
 
-pub fn confirm_footer(confirm_label: &'static str) -> DialogFooter {
-    choice_footer(confirm_label, ButtonVariant::Primary)
+pub fn confirm_footer(confirm_label: impl Into<SharedString>) -> DialogFooter {
+    choice_footer(confirm_label.into(), ButtonVariant::Primary)
 }
 
-pub fn destructive_footer(confirm_label: &'static str) -> DialogFooter {
-    choice_footer(confirm_label, ButtonVariant::Danger)
+pub fn destructive_footer(confirm_label: impl Into<SharedString>) -> DialogFooter {
+    choice_footer(confirm_label.into(), ButtonVariant::Danger)
 }
 
-fn choice_footer(confirm_label: &'static str, variant: ButtonVariant) -> DialogFooter {
+fn choice_footer(confirm_label: SharedString, variant: ButtonVariant) -> DialogFooter {
     DialogFooter::new()
         .child(dismiss_control(
             DialogClose::new().trigger(|button| button.cursor_pointer().label("Cancel")),
@@ -154,7 +154,7 @@ fn choice_footer(confirm_label: &'static str, variant: ButtonVariant) -> DialogF
         .child(div().child(DialogAction::new().child(confirm_button(confirm_label, variant))))
 }
 
-fn confirm_button(label: &'static str, variant: ButtonVariant) -> Button {
+fn confirm_button(label: SharedString, variant: ButtonVariant) -> Button {
     let clicked = Cell::new(false);
     Button::new("confirm")
         .cursor_pointer()

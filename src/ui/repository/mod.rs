@@ -46,7 +46,7 @@ use crate::watcher::RepositoryWatcher;
 use changes_panel::ChangesPanel;
 pub use commands::RepositoryCommand;
 use details::DetailsPanel;
-use dialogs::open_upstream_dialog;
+use dialogs::{open_diverged_dialog, open_upstream_dialog};
 use diff_panel::DiffPanel;
 use graph_view::GraphView;
 use pending_banner::{PendingNotice, render_pending_banner};
@@ -252,11 +252,11 @@ impl RepositoryView {
             StoreEvent::Informed(message) => {
                 window.push_notification(Notification::info(message.clone()), cx);
             }
-            StoreEvent::Warned(message) => {
-                window.push_notification(Notification::warning(message.clone()), cx);
-            }
             StoreEvent::UpstreamNeeded(branch) => {
                 open_upstream_dialog(self.store.clone(), branch.clone(), window, cx);
+            }
+            StoreEvent::Diverged(diverged) => {
+                open_diverged_dialog(self.store.clone(), diverged.clone(), window, cx);
             }
             StoreEvent::MessageEditRequested(commit) => {
                 SettingsStore::update_preferences(cx, |preferences| {
@@ -424,7 +424,7 @@ fn resized_widths(sizes: &[Pixels], preferences: &Preferences) -> (Option<u32>, 
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestQueryExt, TestWindowExt};
     use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
 
     use super::*;
@@ -509,6 +509,49 @@ mod tests {
 
         wait(100, handle, cx);
         assert!(!push_banner_is_drawn(handle, cx));
+    }
+
+    #[gpui_kit::test]
+    fn double_clicking_a_diverged_remote_branch_offers_an_undoable_reset_to_it(
+        cx: &mut TestAppContext,
+    ) {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let other = test.clone_remote();
+        other.commit_file("b.txt", "b\n", "Remote");
+        other
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+        let local = test.commit_file("c.txt", "c\n", "Local");
+        test.git(&["fetch", "--quiet", "origin"]);
+        let remote_tip = test.repository.resolve("origin/main").unwrap();
+        let (handle, view) = open_view(&test, cx);
+        let store = cx.read(|cx| view.read(cx).store.clone());
+        let origin_main =
+            cx.read(|cx| store.read(cx).snapshot().references.remote_branches[0].clone());
+
+        store.update(cx, |store, cx| {
+            store.checkout_remote_branch(origin_main, cx)
+        });
+        cx.run_until_parked();
+        wait(300, handle, cx);
+        cx.update_window(handle, |_, window, cx| {
+            assert!(window.try_find_by_label("Reset main").is_some());
+            window.click("confirm", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(test.repository.head_id(), Some(remote_tip));
+        assert_eq!(test.read("b.txt"), "b\n");
+
+        store.update(cx, |store, cx| store.undo(cx));
+        cx.run_until_parked();
+        assert_eq!(test.repository.head_id(), Some(local));
+        assert_eq!(test.read("c.txt"), "c\n");
     }
 
     #[test]

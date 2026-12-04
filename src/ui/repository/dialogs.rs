@@ -9,13 +9,13 @@ use gpui_kit::{
     Styled, Window, div, px,
 };
 
-use crate::git::{Branch, Remote, Repository};
+use crate::git::{Branch, Remote, Repository, ResetMode};
 use crate::theme::Palette;
 use crate::ui::dialog::{
     TextPrompt, TitleWithClose, confirm_footer, destructive_footer, open_alert_dialog, open_dialog,
     open_text_prompt,
 };
-use crate::ui::repository::store::{PushTarget, RepositoryStore};
+use crate::ui::repository::store::{DivergedBranch, PushTarget, RepositoryStore};
 use crate::ui::segmented::SegmentedControl;
 
 const DIALOG_WIDTH: f32 = 420.;
@@ -138,6 +138,58 @@ pub fn open_upstream_dialog(
             });
         },
     );
+}
+
+pub fn open_diverged_dialog(
+    store: Entity<RepositoryStore>,
+    diverged: DivergedBranch,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let has_changes = !store.read(cx).snapshot().status.is_clean();
+    let title = format!("{} has diverged from {}", diverged.local, diverged.remote);
+    let confirm_label = format!("Reset {}", diverged.local);
+    confirm(
+        title,
+        diverged_description(&diverged, has_changes),
+        confirm_label,
+        window,
+        cx,
+        move |cx| {
+            let diverged = diverged.clone();
+            store.update(cx, |store, cx| {
+                let still_checked_out = store
+                    .current_branch()
+                    .is_some_and(|branch| branch.name == diverged.local);
+                if still_checked_out {
+                    store.reset(diverged.remote_tip, ResetMode::Hard, cx);
+                }
+            });
+        },
+    );
+}
+
+fn diverged_description(diverged: &DivergedBranch, has_changes: bool) -> String {
+    let DivergedBranch {
+        local,
+        remote,
+        ahead,
+        behind,
+        ..
+    } = diverged;
+    let mut description = format!(
+        "{local} has {ahead} {} that {remote} does not have, and {remote} has {behind} that {local} does not have. Resetting {local} to {remote} drops its {ahead} local {}. Undo brings them back.",
+        commits(*ahead),
+        commits(*ahead)
+    );
+    if has_changes {
+        description.push_str(" Your uncommitted changes are discarded too.");
+    }
+    description
+}
+
+fn commits(count: usize) -> &'static str {
+    if count == 1 { "commit" } else { "commits" }
 }
 
 pub fn open_set_upstream_dialog(
@@ -420,20 +472,22 @@ fn check_new_tag_name(
 }
 
 pub fn confirm(
-    title: &'static str,
+    title: impl Into<SharedString>,
     description: String,
-    confirm_label: &'static str,
+    confirm_label: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
     on_confirm: impl Fn(&mut App) + 'static,
 ) {
+    let title = title.into();
+    let confirm_label = confirm_label.into();
     let on_confirm = Rc::new(on_confirm);
     open_alert_dialog(window, cx, move |alert, _, _| {
         let on_confirm = on_confirm.clone();
         alert
-            .title(title)
+            .title(title.clone())
             .description(description.clone())
-            .footer(destructive_footer(confirm_label))
+            .footer(destructive_footer(confirm_label.clone()))
             .on_ok(move |_, _, cx| {
                 on_confirm(cx);
                 true
@@ -625,6 +679,29 @@ mod tests {
             .map(|branch| branch.name.as_str())
             .collect();
         assert_eq!(kept, ["main", "on-remote"]);
+    }
+
+    #[test]
+    fn explains_what_resetting_a_diverged_branch_drops() {
+        let diverged = DivergedBranch {
+            local: "main".to_string(),
+            remote: "origin/main".to_string(),
+            remote_tip: String::new(),
+            ahead: 113,
+            behind: 528,
+        };
+        assert_eq!(
+            diverged_description(&diverged, false),
+            "main has 113 commits that origin/main does not have, and origin/main has 528 that main does not have. Resetting main to origin/main drops its 113 local commits. Undo brings them back."
+        );
+        let single = DivergedBranch {
+            ahead: 1,
+            ..diverged
+        };
+        assert_eq!(
+            diverged_description(&single, true),
+            "main has 1 commit that origin/main does not have, and origin/main has 528 that main does not have. Resetting main to origin/main drops its 1 local commit. Undo brings them back. Your uncommitted changes are discarded too."
+        );
     }
 
     #[test]

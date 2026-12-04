@@ -47,7 +47,6 @@ pub enum StoreEvent {
     Failed(SharedString),
     Succeeded(SharedString),
     Informed(SharedString),
-    Warned(SharedString),
     Revealed,
     Committed,
     CommitRequested,
@@ -55,6 +54,16 @@ pub enum StoreEvent {
     DiffOpened,
     MessageEditRequested(String),
     UpstreamNeeded(String),
+    Diverged(DivergedBranch),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DivergedBranch {
+    pub local: String,
+    pub remote: String,
+    pub remote_tip: String,
+    pub ahead: usize,
+    pub behind: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
