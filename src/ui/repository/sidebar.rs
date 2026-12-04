@@ -9,7 +9,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
     div, px,
 };
@@ -23,6 +23,7 @@ use crate::ui::repository::menus::{
     branch_menu, remote_branch_menu, remote_menu, stash_menu, submodule_menu, tag_menu,
     visibility_items,
 };
+use crate::ui::repository::presence::Presented;
 use crate::ui::repository::reference_drop::with_reference_drop;
 use crate::ui::repository::sidebar_rows::{
     Section, SidebarIndex, SidebarReference, SidebarRow, SidebarSource,
@@ -41,6 +42,7 @@ pub struct Sidebar {
     index: SidebarIndex,
     indexed_revision: usize,
     list: FoldingList<SidebarRow>,
+    filter_notice: Presented<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -68,6 +70,7 @@ impl Sidebar {
             index,
             indexed_revision,
             list: FoldingList::new(ROW_HEIGHT),
+            filter_notice: Presented::default(),
             _subscriptions: subscriptions,
         };
         sidebar.rebuild(cx);
@@ -427,7 +430,7 @@ impl Sidebar {
             )
     }
 
-    fn render_filter_notice(&self, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
+    fn render_filter_notice(&self, palette: &Palette, cx: &Context<Self>) -> Div {
         let store = self.store.clone();
         h_flex()
             .h(px(ROW_HEIGHT))
@@ -457,6 +460,11 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.list.advance(window, cx);
         let palette = Palette::of(cx);
+        let filtered = self.store.read(cx).ref_filter().is_active();
+        let filter_notice = self
+            .filter_notice
+            .sample(filtered.then_some(()), window, cx)
+            .map(|(_, appearance)| appearance);
         v_flex()
             .size_full()
             .bg(palette.panel)
@@ -473,9 +481,9 @@ impl Render for Sidebar {
                         ),
                     ),
             )
-            .when(self.store.read(cx).ref_filter().is_active(), |sidebar| {
-                sidebar.child(self.render_filter_notice(&palette, cx))
-            })
+            .children(filter_notice.map(|appearance| {
+                appearance.reveal(ROW_HEIGHT, self.render_filter_notice(&palette, cx))
+            }))
             .child(
                 div()
                     .relative()
@@ -651,6 +659,39 @@ mod tests {
         wait(200, handle, cx);
         VisualTestContext::from_window(handle, cx).simulate_click(row(1), Modifiers::none());
         assert!(collapsed("remote", cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_filter_notice_grows_in_and_stays_until_its_exit_ends(cx: &mut TestAppContext) {
+        let (_test, handle, sidebar) = open_sidebar(cx);
+        let store = cx.read(|cx| sidebar.read(cx).store.clone());
+        let notice_is_shown =
+            |cx: &TestAppContext| cx.read(|cx| sidebar.read(cx).filter_notice.shown().is_some());
+        let list_top = |cx: &TestAppContext| {
+            cx.read(|cx| sidebar.read(cx).list.scroll_handle().bounds().origin.y)
+        };
+        let unfiltered_top = list_top(cx);
+        assert!(!notice_is_shown(cx));
+
+        store.update(cx, |store, cx| {
+            store.toggle_hidden_reference("refs/heads/fix", cx)
+        });
+        cx.run_until_parked();
+        draw(handle, cx);
+        assert!(notice_is_shown(cx));
+        wait(90, handle, cx);
+        assert!(list_top(cx) > unfiltered_top && list_top(cx) < unfiltered_top + px(ROW_HEIGHT));
+        wait(150, handle, cx);
+        assert_eq!(list_top(cx), unfiltered_top + px(ROW_HEIGHT));
+
+        store.update(cx, |store, cx| store.show_every_reference(cx));
+        cx.run_until_parked();
+        draw(handle, cx);
+        wait(60, handle, cx);
+        assert!(notice_is_shown(cx));
+        wait(100, handle, cx);
+        assert!(!notice_is_shown(cx));
+        assert_eq!(list_top(cx), unfiltered_top);
     }
 
     #[gpui_kit::test]

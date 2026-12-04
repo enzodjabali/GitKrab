@@ -39,6 +39,7 @@ use crate::ui::repository::label_list::{
 use crate::ui::repository::menus::{
     branch_menu, commit_menu, remote_branch_menu, stash_menu, tag_menu, working_tree_menu,
 };
+use crate::ui::repository::presence::{Appearance, Presented};
 use crate::ui::repository::reference_drop::{DraggedReference, with_reference_drop};
 use crate::ui::repository::saved_width;
 use crate::ui::repository::store::{RepositoryStore, StoreEvent};
@@ -88,6 +89,7 @@ pub struct GraphView {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     search_is_open: bool,
+    search_bar: Presented<SearchResults>,
     pending_search: Option<Task<()>>,
     search_waiting: bool,
     label_list: LabelList,
@@ -132,6 +134,7 @@ impl GraphView {
             focus_handle: cx.focus_handle(),
             search_input,
             search_is_open: false,
+            search_bar: Presented::default(),
             pending_search: None,
             search_waiting: false,
             label_list: LabelList::default(),
@@ -247,8 +250,12 @@ impl GraphView {
     }
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let reopened = !self.search_is_open;
         self.search_is_open = true;
         self.search_input.update(cx, |input, cx| {
+            if reopened {
+                input.set_value("", window, cx);
+            }
             input.focus(window, cx);
             input.select_all(window, cx);
         });
@@ -259,8 +266,6 @@ impl GraphView {
         self.search_is_open = false;
         self.pending_search = None;
         self.search_waiting = false;
-        self.search_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
         self.store.update(cx, |store, cx| store.clear_search(cx));
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -312,16 +317,24 @@ impl GraphView {
         }
     }
 
-    fn render_search(&self, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
+    fn search_results(&self, cx: &App) -> SearchResults {
         let search = self.store.read(cx).search();
-        let position = match (search.current(), search.count()) {
-            _ if self.search_waiting || search.is_running() => "...".to_string(),
-            _ if !search.is_active() => String::new(),
-            (_, 0) => "No results".to_string(),
-            (Some(current), count) => format!("{} of {count}", current + 1),
-            (None, count) => count.to_string(),
-        };
-        let has_matches = search.count() > 0;
+        SearchResults {
+            waiting: self.search_waiting || search.is_running(),
+            active: search.is_active(),
+            current: search.current(),
+            count: search.count(),
+        }
+    }
+
+    fn render_search(
+        &self,
+        results: SearchResults,
+        appearance: Appearance,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let has_matches = results.has_matches();
         let bar = h_flex()
             .min_w_0()
             .p_1()
@@ -332,7 +345,9 @@ impl GraphView {
             .bg(palette.panel_header)
             .shadow_md()
             .occlude()
-            .on_key_down(cx.listener(Self::on_search_key_down))
+            .when(!appearance.leaving, |bar| {
+                bar.on_key_down(cx.listener(Self::on_search_key_down))
+            })
             .child(
                 div().w(px(SEARCH_WIDTH)).min_w(px(SEARCH_MIN_WIDTH)).child(
                     Input::new(&self.search_input)
@@ -346,7 +361,7 @@ impl GraphView {
                     .px_1()
                     .text_sm()
                     .text_color(palette.text_muted)
-                    .child(position),
+                    .child(results.position()),
             )
             .child(
                 Button::new("previous-match")
@@ -387,7 +402,7 @@ impl GraphView {
             .left_4()
             .right_4()
             .justify_end()
-            .child(bar)
+            .child(appearance.drop_in(bar, cx.theme().motion_tokens().distance_short))
     }
 
     fn select_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -943,6 +958,11 @@ impl Render for GraphView {
         let last_first_lane = layout.column.last_first_lane() as f32;
         self.lane_position = self.lane_position.min(last_first_lane);
         let scrollable = last_first_lane > 0.;
+        let search_results = self.search_is_open.then(|| self.search_results(cx));
+        let search_bar = self
+            .search_bar
+            .sample(search_results, window, cx)
+            .map(|(results, appearance)| (*results, appearance));
         v_flex()
             .id("commit-graph")
             .track_focus(&self.focus_handle)
@@ -978,9 +998,9 @@ impl Render for GraphView {
                     .when(scrollable, |list| {
                         list.child(self.render_lane_scrollbar(layout, &palette, cx))
                     })
-                    .when(self.search_is_open, |list| {
-                        list.child(self.render_search(&palette, cx))
-                    }),
+                    .children(search_bar.map(|(results, appearance)| {
+                        self.render_search(results, appearance, &palette, cx)
+                    })),
             )
             .when(scrollable, |graph| {
                 graph.child(self.render_lane_scroller(layout, cx))
@@ -1307,6 +1327,30 @@ impl GraphView {
         SettingsStore::update_preferences(cx, |preferences| {
             preferences.graph_column_width = Some(width.as_f32().round() as u32);
         });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SearchResults {
+    waiting: bool,
+    active: bool,
+    current: Option<usize>,
+    count: usize,
+}
+
+impl SearchResults {
+    fn position(self) -> String {
+        match (self.current, self.count) {
+            _ if self.waiting => "...".to_string(),
+            _ if !self.active => String::new(),
+            (_, 0) => "No results".to_string(),
+            (Some(current), count) => format!("{} of {count}", current + 1),
+            (None, count) => count.to_string(),
+        }
+    }
+
+    fn has_matches(self) -> bool {
+        self.count > 0
     }
 }
 
@@ -2344,6 +2388,84 @@ mod tests {
 
         assert_eq!(cx.read(|cx| store.read(cx).selected_index()), Some(0));
         assert_eq!(redraws.get(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_search_bar_keeps_its_query_and_results_while_it_leaves_and_opens_empty(
+        cx: &mut TestAppContext,
+    ) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let (handle, _, graph) = open_graph(&test, cx);
+        cx.run_until_parked();
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        };
+        let query = |cx: &TestAppContext| {
+            cx.read(|cx| graph.read(cx).search_input.read(cx).value().to_string())
+        };
+        let shown = |cx: &TestAppContext| {
+            cx.read(|cx| {
+                graph
+                    .read(cx)
+                    .search_bar
+                    .shown()
+                    .map(|results| (results.position(), results.has_matches()))
+            })
+        };
+        let search_is_focused = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                graph
+                    .read(cx)
+                    .search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            })
+            .unwrap()
+        };
+        let found = Some(("1 of 1".to_string(), true));
+
+        cx.update_window(handle, |_, window, cx| {
+            graph.update(cx, |graph, cx| {
+                graph.open_search(window, cx);
+                graph
+                    .search_input
+                    .update(cx, |input, cx| input.set_value("First", window, cx));
+                graph.search_after_delay(cx);
+            })
+        })
+        .unwrap();
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        draw(cx);
+        assert_eq!(shown(cx), found);
+
+        cx.update_window(handle, |_, window, cx| {
+            graph.update(cx, |graph, cx| graph.close_search(window, cx))
+        })
+        .unwrap();
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(60));
+        draw(cx);
+        assert_eq!(shown(cx), found);
+        assert_eq!(query(cx), "First");
+        assert!(!search_is_focused(cx));
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw(cx);
+        assert_eq!(shown(cx), None);
+
+        cx.update_window(handle, |_, window, cx| {
+            graph.update(cx, |graph, cx| graph.open_search(window, cx))
+        })
+        .unwrap();
+        draw(cx);
+        assert_eq!(shown(cx), Some((String::new(), false)));
+        assert_eq!(query(cx), "");
+        assert!(search_is_focused(cx));
     }
 
     #[gpui_kit::test]

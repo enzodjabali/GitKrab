@@ -18,6 +18,7 @@ mod menu_entries;
 mod menus;
 mod pdf_view;
 mod pending_banner;
+mod presence;
 mod push_banner;
 mod rebase_dialog;
 mod reference_drop;
@@ -47,11 +48,12 @@ use details::DetailsPanel;
 use dialogs::open_upstream_dialog;
 use diff_panel::DiffPanel;
 use graph_view::GraphView;
-use pending_banner::render_pending_banner;
+use pending_banner::{PendingNotice, render_pending_banner};
+use presence::{BANNER_HEIGHT, Presented};
 use push_banner::render_push_banner;
 use sidebar::Sidebar;
 pub use store::forget_opened_files;
-use store::{RepositoryStore, Selection, StoreEvent};
+use store::{RejectedPush, RepositoryStore, Selection, StoreEvent};
 pub use toolbar::TOOLBAR_HEIGHT;
 use toolbar::Toolbar;
 
@@ -76,12 +78,20 @@ pub struct RepositoryView {
     details: Entity<DetailsPanel>,
     changes: Entity<ChangesPanel>,
     diff: Entity<DiffPanel>,
+    pending_notice: Presented<PendingNotice>,
+    rejected_push: Presented<RejectedPush>,
     watching: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl RepositoryView {
     pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::unwatched(repository, window, cx);
+        view.watching = Some(Self::watch_for_changes(&view.store, cx));
+        view
+    }
+
+    fn unwatched(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|cx| RepositoryStore::new(repository, cx));
         let toolbar = cx.new(|cx| Toolbar::new(store.clone(), cx));
         let graph = cx.new(|cx| GraphView::new(store.clone(), window, cx));
@@ -90,7 +100,6 @@ impl RepositoryView {
         let changes = cx.new(|cx| ChangesPanel::new(store.clone(), window, cx));
         let diff = cx.new(|cx| DiffPanel::new(store.clone(), cx));
         Self::poll_for_changes(&store, window, cx);
-        let watching = Self::watch_for_changes(&store, cx);
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(&store, window, Self::on_store_event),
@@ -110,7 +119,9 @@ impl RepositoryView {
             details,
             changes,
             diff,
-            watching: Some(watching),
+            pending_notice: Presented::default(),
+            rejected_push: Presented::default(),
+            watching: None,
             _subscriptions: subscriptions,
         }
     }
@@ -289,8 +300,11 @@ async fn refresh_when_shown(
 }
 
 impl Render for RepositoryView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
+        let busy = store.activity().is_some();
+        let pending_notice = PendingNotice::of(store);
+        let push_rejected = self.rejected_push.hold_changes(store.rejected_push());
         let filling = || StyleRefinement::default().size_full();
         let center = if store.opened_diff().is_some() {
             self.diff.clone().cached(filling()).into_any_element()
@@ -329,11 +343,29 @@ impl Render for RepositoryView {
             .w_full()
             .h(px(TOOLBAR_HEIGHT))
             .flex_shrink_0();
+        let pending_banner =
+            self.pending_notice
+                .sample(pending_notice, window, cx)
+                .map(|(notice, appearance)| {
+                    appearance.reveal(
+                        BANNER_HEIGHT,
+                        render_pending_banner(&self.store, *notice, busy, cx),
+                    )
+                });
+        let push_banner =
+            self.rejected_push
+                .animate(push_rejected, window, cx)
+                .map(|(rejected, appearance)| {
+                    appearance.reveal(
+                        BANNER_HEIGHT,
+                        render_push_banner(&self.store, rejected, busy, cx),
+                    )
+                });
         v_flex()
             .size_full()
             .child(self.toolbar.clone().cached(toolbar_slot))
-            .children(render_pending_banner(&self.store, cx))
-            .children(render_push_banner(&self.store, cx))
+            .children(pending_banner)
+            .children(push_banner)
             .child(div().flex_1().overflow_hidden().child(panels))
     }
 }
@@ -386,7 +418,92 @@ fn resized_widths(sizes: &[Pixels], preferences: &Preferences) -> (Option<u32>, 
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AnyWindowHandle, TestAppContext, WindowOptions};
+
     use super::*;
+    use crate::git::test_support::TestRepository;
+    use crate::settings::{ProfileDraft, Settings};
+    use crate::{theme, ui};
+
+    fn open_view(
+        test: &TestRepository,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<RepositoryView>) {
+        let mut settings = Settings::default();
+        settings.add_profile(&ProfileDraft {
+            name: "Work".to_string(),
+            git_name: "Ada Lovelace".to_string(),
+            git_email: "ada@example.com".to_string(),
+        });
+        let opened = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(settings, cx);
+            let repository = test.repository.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| RepositoryView::unwatched(repository, window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        opened
+    }
+
+    fn draw(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    }
+
+    fn wait(milliseconds: u64, handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.executor()
+            .advance_clock(Duration::from_millis(milliseconds));
+        draw(handle, cx);
+    }
+
+    fn push_banner_is_drawn(handle: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        cx.update_window(handle, |_, window, _| {
+            window.try_find("cancel-rejected-push").is_some()
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_cancelled_push_banner_stays_drawn_until_its_exit_ends(cx: &mut TestAppContext) {
+        let test = TestRepository::with_remote();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .push_branch("origin", "main", "main", true, false)
+            .unwrap();
+        let other = test.clone_remote();
+        other.commit_file("b.txt", "b\n", "Remote");
+        other
+            .repository
+            .push_branch("origin", "main", "main", false, false)
+            .unwrap();
+        test.commit_file("c.txt", "c\n", "Local");
+        let (handle, view) = open_view(&test, cx);
+        let store = cx.read(|cx| view.read(cx).store.clone());
+        draw(handle, cx);
+        assert!(!push_banner_is_drawn(handle, cx));
+
+        store.update(cx, |store, cx| store.push(cx));
+        cx.run_until_parked();
+        draw(handle, cx);
+        wait(200, handle, cx);
+        assert!(push_banner_is_drawn(handle, cx));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.click("cancel-rejected-push", cx)
+        })
+        .unwrap();
+        assert!(cx.read(|cx| store.read(cx).rejected_push().is_none()));
+        wait(60, handle, cx);
+        assert!(push_banner_is_drawn(handle, cx));
+
+        wait(100, handle, cx);
+        assert!(!push_banner_is_drawn(handle, cx));
+    }
 
     #[test]
     fn panels_open_at_the_saved_widths_kept_within_their_limits() {
