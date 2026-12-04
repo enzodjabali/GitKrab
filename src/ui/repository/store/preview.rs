@@ -691,7 +691,7 @@ mod tests {
 
     fn head_commit(test: &TestRepository, revision: &str) -> Commit {
         test.repository
-            .log(&[revision.to_string()], 1)
+            .log(&[revision.to_string()], 0, 1)
             .unwrap()
             .remove(0)
     }
