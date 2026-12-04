@@ -15,6 +15,7 @@ use gpui_kit::{
 use crate::settings::{SettingsStore, TabEntry};
 use crate::theme::Palette;
 use crate::ui::dialog::{TextPrompt, open_text_prompt};
+use crate::ui::open_folder;
 
 const TAB_BAR_HEIGHT: f32 = 32.;
 const TAB_MAX_WIDTH: f32 = 240.;
@@ -227,11 +228,26 @@ fn repository_menu(menu: PopupMenu, path: &Path, cx: &App) -> PopupMenu {
     let folders = SettingsStore::active_profile(cx)
         .map(|profile| profile.folder_names())
         .unwrap_or_default();
+    let shown = path.to_path_buf();
+    let opened_in_terminal = path.to_path_buf();
     let closed = path.to_path_buf();
     let kept = path.to_path_buf();
     let grouped = path.to_path_buf();
 
     let mut menu = menu
+        .item(
+            PopupMenuItem::new("Open in file manager")
+                .icon(IconName::FolderOpen)
+                .on_click(move |_, _, cx| open_folder::in_file_manager(&shown, cx)),
+        )
+        .item(
+            PopupMenuItem::new("Open in terminal")
+                .icon(IconName::SquareTerminal)
+                .on_click(move |_, window, cx| {
+                    open_folder::in_terminal(opened_in_terminal.clone(), window, cx)
+                }),
+        )
+        .separator()
         .item(PopupMenuItem::new("Close").on_click(move |_, _, cx| close(&closed, cx)))
         .item(
             PopupMenuItem::new("Close other tabs").on_click(move |_, _, cx| {
@@ -412,4 +428,85 @@ fn open_rename_folder_prompt(folder: String, window: &mut Window, cx: &mut App) 
         SettingsStore::update_profile(cx, |profile| profile.rename_folder(&folder, &name));
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
+    use gpui_kit::{
+        AppContext, Context, IntoElement, MouseButton, ParentElement, Render, Role, ScrollHandle,
+        Styled, TestAppContext, Window, WindowOptions, div, point, px,
+    };
+
+    use super::TabBar;
+    use crate::settings::{Profile, Settings, SettingsStore, TabEntry};
+    use crate::{theme, ui};
+
+    struct Strip;
+
+    impl Render for Strip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(TabBar::new(ScrollHandle::new()))
+        }
+    }
+
+    fn settings_with_tabs(paths: &[&str], active: &str) -> Settings {
+        let profile = Profile {
+            id: 1,
+            name: "Work".into(),
+            tabs: paths
+                .iter()
+                .map(|path| TabEntry::Repository { path: path.into() })
+                .collect(),
+            active_repository: Some(PathBuf::from(active)),
+            ..Profile::default()
+        };
+        Settings {
+            profiles: vec![profile],
+            active_profile: Some(1),
+            ..Settings::default()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_of_a_background_tab_opens_it_in_the_file_manager_or_a_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        let settings = settings_with_tabs(&["/work/first", "/work/second repo"], "/work/first");
+        let (handle, _) = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(settings, cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Strip)).unwrap()
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let close_button = window.find(("close-tab", 1_usize)).bounds();
+            let inside_tab = point(close_button.left() - px(40.), close_button.center().y);
+            window.pointer_down(inside_tab, MouseButton::Right, cx);
+            window.pointer_up(inside_tab, MouseButton::Right, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let labels = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find_all_by_role(Role::MenuItem)
+                    .iter()
+                    .map(|item| item.label().unwrap_or_default().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+
+        assert_eq!(
+            labels[..4],
+            ["Open in file manager", "Open in terminal", "", "Close"]
+        );
+    }
 }
