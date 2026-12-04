@@ -144,6 +144,19 @@ impl TabEntry {
     fn is_folder_named(&self, folder: &str) -> bool {
         matches!(self, TabEntry::Folder { name, .. } if name == folder)
     }
+
+    fn is_at(&self, spot: TabSpot) -> bool {
+        match spot {
+            TabSpot::Repository(repository) => self.contains(repository),
+            TabSpot::Folder(folder) => self.is_folder_named(folder),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabSpot<'a> {
+    Repository(&'a Path),
+    Folder(&'a str),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -284,8 +297,21 @@ impl Profile {
             .filter(|path| path.as_path() != repository)
             .cloned()
             .collect();
+        let emptied: Vec<String> = self
+            .tabs
+            .iter()
+            .filter_map(|entry| match entry {
+                TabEntry::Folder { name, repositories } if !repositories.is_empty() => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect();
         for other in others {
             self.detach(&other);
+        }
+        for folder in emptied {
+            self.delete_folder(&folder);
         }
         self.active_repository = Some(repository.to_path_buf());
     }
@@ -350,7 +376,71 @@ impl Profile {
         if let TabEntry::Folder { repositories, .. } = &mut self.tabs[position] {
             repositories.retain(|path| path != repository);
         }
-        self.remove_empty_folders();
+    }
+
+    pub fn has_folder(&self, folder: &str) -> bool {
+        self.tabs.iter().any(|entry| entry.is_folder_named(folder))
+    }
+
+    pub fn create_folder(&mut self, folder: &str) -> bool {
+        let folder = folder.trim();
+        if folder.is_empty() || self.has_folder(folder) {
+            return false;
+        }
+        self.tabs.push(TabEntry::Folder {
+            name: folder.to_string(),
+            repositories: Vec::new(),
+        });
+        true
+    }
+
+    pub fn delete_folder(&mut self, folder: &str) {
+        self.tabs.retain(|entry| {
+            !matches!(entry, TabEntry::Folder { name, repositories } if name == folder && repositories.is_empty())
+        });
+    }
+
+    pub fn move_into_folder(&mut self, repository: &Path, folder: &str, before: Option<&Path>) {
+        if before == Some(repository)
+            || !self.has_repository(repository)
+            || !self.has_folder(folder)
+        {
+            return;
+        }
+        self.detach(repository);
+        for entry in &mut self.tabs {
+            if let TabEntry::Folder { name, repositories } = entry
+                && name == folder
+            {
+                let index = before
+                    .and_then(|before| repositories.iter().position(|path| path == before))
+                    .unwrap_or(repositories.len());
+                repositories.insert(index, repository.to_path_buf());
+            }
+        }
+    }
+
+    pub fn move_folder(&mut self, folder: &str, before: Option<TabSpot>) {
+        if before == Some(TabSpot::Folder(folder)) {
+            return;
+        }
+        let Some(position) = self
+            .tabs
+            .iter()
+            .position(|entry| entry.is_folder_named(folder))
+        else {
+            return;
+        };
+        if let Some(TabSpot::Repository(repository)) = before
+            && self.tabs[position].contains(repository)
+        {
+            return;
+        }
+        let entry = self.tabs.remove(position);
+        let index = before
+            .and_then(|before| self.tabs.iter().position(|entry| entry.is_at(before)))
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(index, entry);
     }
 
     pub fn rename_folder(&mut self, folder: &str, new_name: &str) {
@@ -400,6 +490,7 @@ impl Profile {
         for repository in closed {
             self.close_repository(&repository);
         }
+        self.delete_folder(folder);
     }
 
     fn detach(&mut self, repository: &Path) {
@@ -410,13 +501,6 @@ impl Profile {
                 repositories.retain(|path| path != repository);
             }
         }
-        self.remove_empty_folders();
-    }
-
-    fn remove_empty_folders(&mut self) {
-        self.tabs.retain(
-            |entry| !matches!(entry, TabEntry::Folder { repositories, .. } if repositories.is_empty()),
-        );
     }
 }
 
@@ -891,14 +975,82 @@ mod tests {
     }
 
     #[test]
-    fn removes_folders_once_they_are_empty() {
+    fn keeps_folders_once_they_are_empty_until_they_are_deleted() {
         let mut profile = profile_with(&["alpha", "beta"]);
         profile.move_to_folder(&path("alpha"), "Client");
 
         profile.remove_from_folder(&path("alpha"));
+        assert_eq!(layout(&profile), vec!["Client[]", "alpha", "beta"]);
 
-        assert_eq!(layout(&profile), vec!["alpha", "beta"]);
-        assert!(profile.folder_names().is_empty());
+        profile.move_to_folder(&path("beta"), "Client");
+        profile.delete_folder("Client");
+        assert_eq!(layout(&profile), vec!["Client[beta]", "alpha"]);
+
+        profile.remove_from_folder(&path("beta"));
+        profile.delete_folder("Client");
+        assert_eq!(layout(&profile), vec!["beta", "alpha"]);
+    }
+
+    #[test]
+    fn creates_empty_folders_with_unique_names_at_the_end() {
+        let mut profile = profile_with(&["alpha"]);
+
+        assert!(profile.create_folder(" Client "));
+        assert!(!profile.create_folder("Client"));
+        assert!(!profile.create_folder("  "));
+
+        assert_eq!(layout(&profile), vec!["alpha", "Client[]"]);
+        assert!(profile.has_folder("Client"));
+    }
+
+    #[test]
+    fn drags_repositories_into_and_out_of_folders() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+        profile.create_folder("Client");
+
+        profile.move_into_folder(&path("gamma"), "Client", None);
+        profile.move_into_folder(&path("alpha"), "Client", Some(&path("gamma")));
+        assert_eq!(layout(&profile), vec!["beta", "Client[alpha,gamma]"]);
+
+        profile.move_into_folder(&path("gamma"), "Client", Some(&path("alpha")));
+        assert_eq!(layout(&profile), vec!["beta", "Client[gamma,alpha]"]);
+
+        profile.move_repository(&path("alpha"), Some(&path("beta")));
+        assert_eq!(layout(&profile), vec!["alpha", "beta", "Client[gamma]"]);
+
+        profile.move_into_folder(&path("beta"), "Archive", None);
+        assert_eq!(layout(&profile), vec!["alpha", "beta", "Client[gamma]"]);
+    }
+
+    #[test]
+    fn reorders_folders_between_tabs() {
+        let mut profile = profile_with(&["alpha", "beta"]);
+        profile.create_folder("Client");
+        profile.create_folder("Archive");
+
+        profile.move_folder("Archive", Some(TabSpot::Repository(&path("alpha"))));
+        assert_eq!(
+            layout(&profile),
+            vec!["Archive[]", "alpha", "beta", "Client[]"]
+        );
+
+        profile.move_folder("Client", Some(TabSpot::Folder("Archive")));
+        assert_eq!(
+            layout(&profile),
+            vec!["Client[]", "Archive[]", "alpha", "beta"]
+        );
+
+        profile.move_folder("Client", None);
+        assert_eq!(
+            layout(&profile),
+            vec!["Archive[]", "alpha", "beta", "Client[]"]
+        );
+
+        profile.move_folder("Client", Some(TabSpot::Folder("Client")));
+        assert_eq!(
+            layout(&profile),
+            vec!["Archive[]", "alpha", "beta", "Client[]"]
+        );
     }
 
     #[test]
