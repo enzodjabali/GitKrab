@@ -13,6 +13,7 @@ pub mod segmented;
 pub mod spinner;
 pub mod start_page;
 pub mod tab_bar;
+pub mod window_placement;
 pub mod workspace;
 
 use gpui_kit::App;
