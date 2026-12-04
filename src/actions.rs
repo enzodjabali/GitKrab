@@ -34,6 +34,7 @@ actions!(
         RefreshRepository,
         SearchCommits,
         OpenFolder,
+        OpenTerminal,
         ToggleSidebar,
         ToggleDetails,
         ShowShortcuts,
@@ -207,6 +208,9 @@ fn register_repository_actions(cx: &mut App) {
     cx.on_action(|_: &OpenFolder, cx| {
         in_repository(cx, |view, _, cx| view.open_folder(cx));
     });
+    cx.on_action(|_: &OpenTerminal, cx| {
+        in_repository(cx, |view, window, cx| view.open_terminal(window, cx));
+    });
 }
 
 fn run_in_repository<A: Action>(command: RepositoryCommand, cx: &mut App) {
@@ -272,6 +276,7 @@ fn menus() -> Vec<Menu> {
         MenuItem::action("Start a Local Repo...", InitRepository),
         MenuItem::separator(),
         MenuItem::action("Open the Repo Folder", OpenFolder),
+        MenuItem::action("Open in Terminal", OpenTerminal),
     ];
     let mut help = vec![MenuItem::action("Keyboard Shortcuts", ShowShortcuts)];
     let mut menus = Vec::new();

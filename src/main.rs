@@ -15,6 +15,7 @@ mod pdf;
 mod settings;
 #[cfg(target_os = "linux")]
 mod system_clipboard;
+mod terminal;
 mod theme;
 mod time;
 mod ui;

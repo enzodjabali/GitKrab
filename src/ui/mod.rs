@@ -5,6 +5,7 @@ pub mod credential_dialog;
 pub mod dialog;
 pub mod folder_browser;
 pub mod onboarding;
+pub mod open_folder;
 pub mod open_request;
 pub mod profile_form;
 pub mod profile_menu;
