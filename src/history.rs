@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::git::{
     Branch, Commit, GitResult, Head, HistoryBoundary, PendingOperation, References, Remote,
-    RemoteBranch, Repository, Stash, Submodule, Tag, WorkingStatus,
+    RemoteBranch, Repository, SharedStrings, Stash, Submodule, Tag, WorkingStatus,
 };
 use crate::graph::{GraphNode, GraphRow, LaneState, continue_layout, layout};
 
@@ -137,11 +137,11 @@ pub enum HistoryRow {
     WorkingTree,
     Commit {
         commit: Commit,
-        labels: Vec<RefLabel>,
+        labels: Box<[RefLabel]>,
     },
     Stash {
         commit: Commit,
-        stash: Stash,
+        stash: Box<Stash>,
     },
 }
 
@@ -154,7 +154,7 @@ impl HistoryRow {
     }
 
     pub fn id(&self) -> Option<&str> {
-        self.commit().map(|commit| commit.id.as_str())
+        self.commit().map(|commit| &*commit.id)
     }
 }
 
@@ -186,6 +186,7 @@ pub struct Snapshot {
     pub filter: RefFilter,
     pub limit: usize,
     pub rows: Arc<Vec<HistoryRow>>,
+    pub shared_strings: SharedStrings,
     pub graph: Arc<Vec<GraphRow>>,
     pub lanes: LaneState,
     pub head_line_tip: Option<String>,
@@ -254,33 +255,40 @@ impl Snapshot {
         let visible_stashes = filter.visible_stashes(&stashes);
         let revisions = revisions(&visible_references, visible_stashes, head_id.is_some());
         let has_changes = !report.status.is_clean();
-        let load_page = |skip: usize, count: usize, has_changes: bool| {
-            let mut commits = repository.log(&revisions, skip, count + 1)?;
-            let has_more = commits.len() > count;
-            commits.truncate(count);
-            let rows = build_rows(
-                commits,
-                &report.head,
-                &visible_references,
-                visible_stashes,
-                has_changes,
-            );
-            GitResult::Ok((rows, has_more))
-        };
-        let (rows, has_more, extended) = match (same_history, earlier_page) {
+        let load_page =
+            |skip: usize, count: usize, has_changes: bool, shared: &mut SharedStrings| {
+                let mut commits = repository.log(&revisions, skip, count + 1, shared)?;
+                let has_more = commits.len() > count;
+                for beyond_page in commits.drain(count.min(commits.len())..) {
+                    shared.await_again(beyond_page.id);
+                }
+                let rows = build_rows(
+                    commits,
+                    &report.head,
+                    &visible_references,
+                    visible_stashes,
+                    has_changes,
+                );
+                GitResult::Ok((rows, has_more))
+            };
+        let (rows, shared_strings, has_more, extended) = match (same_history, earlier_page) {
             (Some(previous), _) => (
                 previous.rows_with_working_tree(has_changes),
+                previous.shared_strings.clone(),
                 previous.has_more,
                 None,
             ),
             (None, Some(previous)) => {
-                let (page, has_more) = load_page(previous.limit, limit - previous.limit, false)?;
+                let mut shared = previous.shared_strings.clone();
+                let (page, has_more) =
+                    load_page(previous.limit, limit - previous.limit, false, &mut shared)?;
                 let rows = previous.rows_followed_by(has_changes, page);
-                (Arc::new(rows), has_more, Some(previous))
+                (Arc::new(rows), shared, has_more, Some(previous))
             }
             (None, None) => {
-                let (rows, has_more) = load_page(0, limit, has_changes)?;
-                (Arc::new(rows), has_more, None)
+                let mut shared = SharedStrings::default();
+                let (rows, has_more) = load_page(0, limit, has_changes, &mut shared)?;
+                (Arc::new(rows), shared, has_more, None)
             }
         };
         if cancellation.is_cancelled() {
@@ -327,6 +335,7 @@ impl Snapshot {
             filter,
             limit,
             rows,
+            shared_strings,
             graph,
             lanes,
             head_line_tip,
@@ -355,7 +364,7 @@ impl Snapshot {
             .rows
             .iter()
             .filter_map(|row| match row {
-                HistoryRow::Commit { commit, .. } => Some((commit.id.as_str(), commit)),
+                HistoryRow::Commit { commit, .. } => Some((&*commit.id, commit)),
                 _ => None,
             })
             .collect();
@@ -366,20 +375,20 @@ impl Snapshot {
                 return None;
             }
             range.push((*current).clone());
-            if current.id == id {
+            if *current.id == *id {
                 range.reverse();
                 return Some(range);
             }
-            current = commits.get(current.parents.first()?.as_str())?;
+            current = commits.get(&**current.parents.first()?)?;
         }
     }
 
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
-        let parents: HashMap<&str, &[String]> = self
+        let parents: HashMap<&str, &[Arc<str>]> = self
             .rows
             .iter()
             .filter_map(HistoryRow::commit)
-            .map(|commit| (commit.id.as_str(), commit.parents.as_slice()))
+            .map(|commit| (&*commit.id, &*commit.parents))
             .collect();
         let mut pending = vec![descendant];
         let mut visited = HashSet::new();
@@ -390,7 +399,7 @@ impl Snapshot {
             if visited.insert(id)
                 && let Some(parents) = parents.get(id)
             {
-                pending.extend(parents.iter().map(String::as_str));
+                pending.extend(parents.iter().map(|parent| &**parent));
             }
         }
         false
@@ -408,16 +417,16 @@ impl Snapshot {
             return None;
         }
         let target = self.row_index(id)?;
-        let mut descendants: HashMap<&str, &[String]> = HashMap::new();
+        let mut descendants: HashMap<&str, &[Arc<str>]> = HashMap::new();
         for row in self.rows[..=target].iter().rev() {
             if let HistoryRow::Commit { commit, .. } = row
-                && (commit.id == id
+                && (*commit.id == *id
                     || commit
                         .parents
                         .iter()
-                        .any(|parent| descendants.contains_key(parent.as_str())))
+                        .any(|parent| descendants.contains_key(&**parent)))
             {
-                descendants.insert(commit.id.as_str(), commit.parents.as_slice());
+                descendants.insert(&commit.id, &commit.parents);
             }
         }
         if !descendants.contains_key(head_id) {
@@ -429,7 +438,7 @@ impl Snapshot {
             if let Some(parents) = descendants.get(commit)
                 && changed.insert(commit)
             {
-                pending.extend(parents.iter().map(String::as_str));
+                pending.extend(parents.iter().map(|parent| &**parent));
             }
         }
         Some(changed.len())
@@ -519,17 +528,20 @@ pub fn build_rows(
         rows.push(HistoryRow::WorkingTree);
     }
     for mut commit in commits {
-        if stash_internals.contains(commit.id.as_str()) {
+        if stash_internals.contains(&*commit.id) {
             continue;
         }
-        if let Some(stash) = stash_by_id.get(commit.id.as_str()) {
-            commit.parents.truncate(1);
+        if let Some(stash) = stash_by_id.get(&*commit.id) {
+            commit.parents = commit.parents.iter().take(1).cloned().collect();
             rows.push(HistoryRow::Stash {
                 commit,
-                stash: (*stash).clone(),
+                stash: Box::new((*stash).clone()),
             });
         } else {
-            let labels = labels.remove(commit.id.as_str()).unwrap_or_default();
+            let labels = labels
+                .remove(&*commit.id)
+                .map(Vec::into_boxed_slice)
+                .unwrap_or_default();
             rows.push(HistoryRow::Commit { commit, labels });
         }
     }
@@ -611,7 +623,7 @@ fn build_graph(
     extended: Option<&Snapshot>,
 ) -> (Arc<Vec<GraphRow>>, LaneState, usize) {
     const WORKING_TREE_ID: &str = "";
-    let head_parents: Vec<String> = head_id.map(str::to_string).into_iter().collect();
+    let head_parents: Vec<Arc<str>> = head_id.map(Arc::from).into_iter().collect();
     let nodes: Vec<GraphNode> = rows
         .iter()
         .map(|row| match row.commit() {
@@ -677,16 +689,16 @@ mod tests {
 
     fn commit(id: &str, parents: &[&str]) -> Commit {
         Commit {
-            id: id.to_string(),
-            parents: parents.iter().map(|parent| parent.to_string()).collect(),
-            author_name: "Ada".to_string(),
-            author_email: "ada@example.com".to_string(),
+            id: id.into(),
+            parents: parents.iter().map(|parent| Arc::from(*parent)).collect(),
+            author_name: "Ada".into(),
+            author_email: "ada@example.com".into(),
             author_time: 0,
-            committer_name: "Ada".to_string(),
-            committer_email: "ada@example.com".to_string(),
+            committer_name: "Ada".into(),
+            committer_email: "ada@example.com".into(),
             commit_time: 0,
-            summary: id.to_string(),
-            body: String::new(),
+            summary: id.into(),
+            body: Box::default(),
         }
     }
 
@@ -710,7 +722,7 @@ mod tests {
                     .into_iter()
                     .map(|commit| HistoryRow::Commit {
                         commit,
-                        labels: Vec::new(),
+                        labels: Box::default(),
                     })
                     .collect(),
             ),
@@ -734,7 +746,7 @@ mod tests {
             range.map(|commits| {
                 commits
                     .into_iter()
-                    .map(|commit| commit.id)
+                    .map(|commit| commit.id.to_string())
                     .collect::<Vec<_>>()
             })
         };
@@ -1066,7 +1078,9 @@ mod tests {
 
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0], HistoryRow::WorkingTree);
-        assert!(matches!(&rows[1], HistoryRow::Stash { commit, .. } if commit.parents == ["a"]));
+        assert!(
+            matches!(&rows[1], HistoryRow::Stash { commit, .. } if *commit.parents == [Arc::from("a")])
+        );
         assert_eq!(rows[2].id(), Some("a"));
     }
 
@@ -1115,8 +1129,8 @@ mod tests {
         assert!(!snapshot.has_more);
         assert_eq!(snapshot.status.unstaged.len(), 1);
         let merge = snapshot.rows[1].commit().unwrap();
-        assert_eq!(merge.summary, "Merge feature");
-        assert_eq!(snapshot.head_id.as_deref(), Some(merge.id.as_str()));
+        assert_eq!(&*merge.summary, "Merge feature");
+        assert_eq!(snapshot.head_id.as_deref(), Some(&*merge.id));
         assert_eq!(snapshot.references_containing_head, None);
         assert_eq!(label_names(&snapshot.rows[1]), vec!["main"]);
         assert_eq!(snapshot.row_index(&merge.id), Some(1));
@@ -1149,20 +1163,20 @@ mod tests {
         test.git(&["checkout", "--quiet", "main"]);
         commit_at(&test, "b.txt", "Second", "2026-01-01T11:00:00");
         let lanes = |snapshot: &Snapshot| -> Vec<usize> {
-            snapshot.graph.iter().map(|row| row.lane).collect()
+            snapshot.graph.iter().map(GraphRow::lane).collect()
         };
 
         let clean = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
-        assert_eq!(clean.rows[0].commit().unwrap().summary, "Topic work");
+        assert_eq!(&*clean.rows[0].commit().unwrap().summary, "Topic work");
         assert_eq!(lanes(&clean), vec![1, 0, 0]);
-        assert_eq!(clean.graph[1].incoming, Vec::<usize>::new());
-        assert_eq!(clean.graph[2].incoming, vec![0, 1]);
+        assert_eq!(clean.graph[1].incoming().count(), 0);
+        assert!(clean.graph[2].incoming().eq([0, 1]));
 
         test.write("notes.txt", "draft");
         let changed = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
         assert!(changed.has_working_tree_row());
         assert_eq!(lanes(&changed), vec![0, 1, 0, 0]);
-        assert_eq!(changed.graph[1].passing, vec![0]);
+        assert!(changed.graph[1].passing().eq([0]));
         assert_eq!(changed.lane_count, 2);
     }
 
@@ -1187,7 +1201,7 @@ mod tests {
             assert!(page.has_more && !loaded.has_more);
             assert_eq!(page.rows[..], loaded.rows[..3]);
             assert_eq!(page.graph[..], loaded.graph[..3]);
-            page.graph.iter().map(|row| row.lane).collect()
+            page.graph.iter().map(GraphRow::lane).collect()
         };
 
         assert_eq!(first_page_lanes(&["checkout", "--quiet", "old"]), [1, 2, 2]);
@@ -1217,8 +1231,8 @@ mod tests {
         let loaded = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
 
         assert_eq!(page.graph[..], loaded.graph[..3]);
-        assert_eq!(page.graph[1].outgoing, [1, 0]);
-        assert_eq!(page.graph[2].passing, [0]);
+        assert!(page.graph[1].outgoing().eq([1, 0]));
+        assert!(page.graph[2].passing().eq([0]));
     }
 
     #[test]
@@ -1260,7 +1274,7 @@ mod tests {
         };
         let fresh = || Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
         let lanes = |snapshot: &Snapshot| -> Vec<usize> {
-            snapshot.graph.iter().map(|row| row.lane).collect()
+            snapshot.graph.iter().map(GraphRow::lane).collect()
         };
 
         let clean = fresh();
@@ -1541,7 +1555,7 @@ mod tests {
                 .rows
                 .iter()
                 .filter_map(HistoryRow::commit)
-                .map(|commit| commit.summary.clone())
+                .map(|commit| commit.summary.to_string())
                 .collect()
         };
         let mut filter = RefFilter::default();
@@ -1712,7 +1726,7 @@ mod tests {
         solo.toggle_solo("refs/heads/three");
 
         let loaded = Snapshot::load(&test.repository, 1000, all.clone()).unwrap();
-        assert!(loaded.graph.iter().any(|row| row.outgoing.len() > 2));
+        assert!(loaded.graph.iter().any(|row| row.outgoing().count() > 2));
         assert!(loaded.lane_count > 2);
         assert!(matches!(loaded.rows[0], HistoryRow::Stash { .. }));
 
@@ -1731,24 +1745,71 @@ mod tests {
     }
 
     #[test]
+    fn shares_each_id_and_identity_across_the_loaded_pages() {
+        let test = TestRepository::new();
+        generate_history(&test);
+        let all = RefFilter::default();
+        let mut limit = 3;
+        let mut snapshot = Snapshot::load(&test.repository, limit, all.clone()).unwrap();
+        while snapshot.has_more {
+            limit += 3;
+            snapshot = snapshot
+                .reload(&test.repository, limit, all.clone())
+                .unwrap();
+        }
+        let commits: Vec<&Commit> = snapshot
+            .rows
+            .iter()
+            .filter_map(HistoryRow::commit)
+            .collect();
+        let ids: HashMap<&str, &Arc<str>> = commits
+            .iter()
+            .map(|commit| (&*commit.id, &commit.id))
+            .collect();
+        let mut identities: HashMap<&str, &Arc<str>> = HashMap::new();
+        let mut shared_parents = 0;
+
+        assert!(commits.len() > 40);
+        for commit in &commits {
+            for parent in &commit.parents {
+                if let Some(id) = ids.get(&**parent) {
+                    assert!(Arc::ptr_eq(parent, id), "parent {parent}");
+                    shared_parents += 1;
+                }
+            }
+            for identity in [
+                &commit.author_name,
+                &commit.author_email,
+                &commit.committer_name,
+                &commit.committer_email,
+            ] {
+                let first = *identities.entry(identity).or_insert(identity);
+                assert!(Arc::ptr_eq(identity, first), "identity {identity}");
+            }
+        }
+        assert!(shared_parents >= commits.len() - 1);
+    }
+
+    #[test]
     fn appends_the_next_page_until_the_history_or_the_working_tree_changes() {
         let test = TestRepository::new();
         let ids = generate_history(&test);
         let all = RefFilter::default();
         let summary = |snapshot: &Snapshot, index: usize| -> String {
-            snapshot.rows[index].commit().unwrap().summary.clone()
+            snapshot.rows[index].commit().unwrap().summary.to_string()
         };
         let mut first = Snapshot::load(&test.repository, 4, all.clone()).unwrap();
         let fresh = |limit| Snapshot::load(&test.repository, limit, all.clone()).unwrap();
         let original = summary(&first, 1);
         if let HistoryRow::Commit { commit, .. } = &mut Arc::make_mut(&mut first.rows)[1] {
-            commit.summary = "known".to_string();
+            commit.summary = "known".into();
         }
-        Arc::make_mut(&mut first.graph)[1].passing = vec![42];
+        let row = &mut Arc::make_mut(&mut first.graph)[1];
+        *row = GraphRow::new(row.lane(), &[42], &[], &[]);
 
         let next = first.reload(&test.repository, 8, all.clone()).unwrap();
         assert_eq!(summary(&next, 1), "known");
-        assert_eq!(next.graph[1].passing, [42]);
+        assert!(next.graph[1].passing().eq([42]));
         assert_eq!(next.rows[2..], fresh(8).rows[2..]);
         assert_eq!(next.graph[2..], fresh(8).graph[2..]);
         assert_eq!(next.lanes, fresh(8).lanes);

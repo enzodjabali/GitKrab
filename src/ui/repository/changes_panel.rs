@@ -828,6 +828,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::git::SharedStrings;
     use crate::git::test_support::TestRepository;
     use crate::settings::{Settings, SettingsStore};
     use crate::{theme, ui};
@@ -1071,7 +1072,10 @@ mod tests {
         ] {
             test.commit_file("a.txt", message, message);
             let head = test.repository.head_id().unwrap();
-            let commits = test.repository.log(&[head], 0, 1).unwrap();
+            let commits = test
+                .repository
+                .log(&[head], 0, 1, &mut SharedStrings::default())
+                .unwrap();
             let read = test.repository.head_message().unwrap();
             let (summary, description) = split_message(&read);
 

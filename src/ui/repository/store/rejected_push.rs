@@ -148,18 +148,18 @@ mod tests {
     fn commit(id: &str, parents: &[&str]) -> HistoryRow {
         HistoryRow::Commit {
             commit: Commit {
-                id: id.to_string(),
-                parents: parents.iter().map(|parent| parent.to_string()).collect(),
-                author_name: String::new(),
-                author_email: String::new(),
+                id: id.into(),
+                parents: parents.iter().map(|parent| (*parent).into()).collect(),
+                author_name: "".into(),
+                author_email: "".into(),
                 author_time: 0,
-                committer_name: String::new(),
-                committer_email: String::new(),
+                committer_name: "".into(),
+                committer_email: "".into(),
                 commit_time: 0,
-                summary: id.to_string(),
-                body: String::new(),
+                summary: id.into(),
+                body: Box::default(),
             },
-            labels: Vec::new(),
+            labels: Box::default(),
         }
     }
 

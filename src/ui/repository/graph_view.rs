@@ -628,7 +628,7 @@ impl GraphView {
         let selected = content.selected;
         let listed = content.list_room.is_some();
         let snapshot = content.snapshot;
-        let lane = snapshot.graph.get(index).map_or(0, |graph| graph.lane);
+        let lane = snapshot.graph.get(index).map_or(0, GraphRow::lane);
         let lane_color = palette.lane(lane);
         let author = row.commit().map(|_| {
             let (node_x, _) = layout.column.node_x(lane);
@@ -1489,7 +1489,7 @@ impl WorkingLine {
         if !matches!(snapshot.rows.first(), Some(HistoryRow::WorkingTree)) {
             return None;
         }
-        let lane = *snapshot.graph.first()?.outgoing.first()?;
+        let lane = snapshot.graph.first()?.outgoing().next()?;
         let head = snapshot
             .head_id
             .as_deref()
@@ -1656,7 +1656,7 @@ fn labels_of(row: &HistoryRow) -> &[RefLabel] {
 fn summary_of(row: &HistoryRow) -> SharedString {
     match row {
         HistoryRow::WorkingTree => SharedString::new_static(WORKING_TREE_TITLE),
-        HistoryRow::Commit { commit, .. } => commit.summary.as_str().into(),
+        HistoryRow::Commit { commit, .. } => SharedString::from(&*commit.summary),
         HistoryRow::Stash { stash, .. } => stash.message.as_str().into(),
     }
 }
@@ -1875,7 +1875,7 @@ fn label_menu(
                 .rows
                 .iter()
                 .filter_map(HistoryRow::commit)
-                .find(|commit| snapshot.head_id.as_ref() == Some(&commit.id))
+                .find(|commit| snapshot.head_id.as_deref() == Some(&*commit.id))
                 .cloned();
             match head {
                 Some(commit) => commit_menu(menu, store, &commit, window, cx),
@@ -1960,18 +1960,18 @@ mod tests {
     fn commit_row(id: &str, parents: &[&str]) -> HistoryRow {
         HistoryRow::Commit {
             commit: Commit {
-                id: id.to_string(),
-                parents: parents.iter().map(|parent| parent.to_string()).collect(),
-                author_name: "Ada".to_string(),
-                author_email: "ada@example.com".to_string(),
+                id: id.into(),
+                parents: parents.iter().map(|parent| (*parent).into()).collect(),
+                author_name: "Ada".into(),
+                author_email: "ada@example.com".into(),
                 author_time: 0,
-                committer_name: "Ada".to_string(),
-                committer_email: "ada@example.com".to_string(),
+                committer_name: "Ada".into(),
+                committer_email: "ada@example.com".into(),
                 commit_time: 0,
-                summary: id.to_string(),
-                body: String::new(),
+                summary: id.into(),
+                body: Box::default(),
             },
-            labels: Vec::new(),
+            labels: Box::default(),
         }
     }
 
@@ -1984,12 +1984,7 @@ mod tests {
     }
 
     fn lane_row(lane: usize, passing: &[usize], outgoing: &[usize]) -> GraphRow {
-        GraphRow {
-            lane,
-            passing: passing.to_vec(),
-            incoming: Vec::new(),
-            outgoing: outgoing.to_vec(),
-        }
+        GraphRow::new(lane, passing, &[], outgoing)
     }
 
     #[test]
@@ -2023,21 +2018,21 @@ mod tests {
     #[test]
     fn the_avatar_names_the_author_and_a_different_committer() {
         let mut commit = Commit {
-            author_name: "Ada Lovelace".to_string(),
-            author_email: "ada@example.com".to_string(),
-            committer_name: "Ada Lovelace".to_string(),
-            committer_email: "ada@example.com".to_string(),
-            id: "a".repeat(40),
-            parents: Vec::new(),
+            author_name: "Ada Lovelace".into(),
+            author_email: "ada@example.com".into(),
+            committer_name: "Ada Lovelace".into(),
+            committer_email: "ada@example.com".into(),
+            id: "a".repeat(40).into(),
+            parents: Box::default(),
             author_time: 0,
             commit_time: 0,
-            summary: String::new(),
-            body: String::new(),
+            summary: Box::default(),
+            body: Box::default(),
         };
         assert_eq!(author_tooltip(&commit), "Ada Lovelace <ada@example.com>");
 
-        commit.committer_name = "Bob".to_string();
-        commit.committer_email = "bob@example.com".to_string();
+        commit.committer_name = "Bob".into();
+        commit.committer_email = "bob@example.com".into();
         assert_eq!(
             author_tooltip(&commit),
             "Ada Lovelace <ada@example.com>\nCommitted by Bob <bob@example.com>"

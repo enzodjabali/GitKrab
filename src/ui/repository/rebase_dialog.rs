@@ -120,7 +120,7 @@ impl RebasePlan {
                     _ => String::new(),
                 };
                 Ok(RebaseStep {
-                    commit: row.commit.id.clone(),
+                    commit: row.commit.id.to_string(),
                     action: row.action,
                     message,
                 })
@@ -192,7 +192,7 @@ impl RebasePlan {
                                 palette.text_strong
                             })
                             .when(dropped, |summary| summary.line_through())
-                            .child(row.commit.summary.clone()),
+                            .child(SharedString::from(&*row.commit.summary)),
                     )
                     .child(mover("move-up", IconName::ChevronUp, index.checked_sub(1)))
                     .child(mover("move-down", IconName::ChevronDown, below)),
@@ -281,7 +281,7 @@ pub fn open_rebase_dialog(
     };
     let base = commits
         .first()
-        .and_then(|commit| commit.parents.first().cloned());
+        .and_then(|commit| commit.parents.first().map(ToString::to_string));
     let planned_head = state.snapshot().head_id.clone();
     let rewrites_pushed_commits = state
         .current_branch()

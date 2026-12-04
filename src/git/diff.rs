@@ -155,9 +155,9 @@ impl Repository {
             .args(PATCH_OPTIONS)
     }
 
-    fn comparison_base(&self, parents: &[String]) -> GitResult<String> {
+    fn comparison_base(&self, parents: &[impl AsRef<str>]) -> GitResult<String> {
         match parents.first() {
-            Some(parent) => Ok(parent.clone()),
+            Some(parent) => Ok(parent.as_ref().to_string()),
             None => self.empty_tree(),
         }
     }
@@ -204,6 +204,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::*;
+    use crate::git::SharedStrings;
     use crate::git::test_support::TestRepository;
 
     #[test]
@@ -265,7 +266,10 @@ mod tests {
     }
 
     fn commit_at(test: &TestRepository, revision: &str) -> Commit {
-        let commits = test.repository.log(&[revision.to_string()], 0, 1).unwrap();
+        let commits = test
+            .repository
+            .log(&[revision.to_string()], 0, 1, &mut SharedStrings::default())
+            .unwrap();
         commits.into_iter().next().unwrap()
     }
 

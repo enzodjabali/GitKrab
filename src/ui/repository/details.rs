@@ -107,7 +107,7 @@ impl DetailsPanel {
             .store
             .read(cx)
             .selected_commit()
-            .map(|commit| commit.id.as_str());
+            .map(|commit| &*commit.id);
         if self.editor.as_ref().is_some_and(|editor| {
             Some(editor.commit.as_str()) != selected || changed_commits.is_none()
         }) {
@@ -120,7 +120,7 @@ impl DetailsPanel {
         let store = self.store.read(cx);
         let snapshot = store.snapshot();
         let key = RewordKey {
-            commit: store.selected_commit()?.id.clone(),
+            commit: store.selected_commit()?.id.to_string(),
             head: snapshot.head.clone(),
             head_id: snapshot.head_id.clone(),
             pending: snapshot.pending,
@@ -175,7 +175,7 @@ impl DetailsPanel {
     pub fn edit_message(&mut self, commit: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_rewording(cx);
         let selected = self.store.read(cx).selected_commit().cloned();
-        if let Some(selected) = selected.filter(|selected| selected.id == commit) {
+        if let Some(selected) = selected.filter(|selected| *selected.id == *commit) {
             self.start_editing(&selected, window, cx);
         }
     }
@@ -202,7 +202,7 @@ impl DetailsPanel {
         summary.focus_handle(cx).focus(window, cx);
         let original = full_message(&summary.read(cx).value(), &description.read(cx).value());
         self.editor = Some(MessageEditor {
-            commit: commit.id.clone(),
+            commit: commit.id.to_string(),
             original,
             summary,
             description,
@@ -301,7 +301,7 @@ impl DetailsPanel {
                                     .min_w_0()
                                     .text_lg()
                                     .text_color(palette.text_strong)
-                                    .child(commit.summary.clone()),
+                                    .child(SharedString::from(&*commit.summary)),
                             )
                             .when(changed_commits.is_some(), |row| {
                                 row.child(
@@ -323,7 +323,7 @@ impl DetailsPanel {
                                 .min_w_0()
                                 .text_sm()
                                 .text_color(palette.text)
-                                .child(commit.body.clone()),
+                                .child(SharedString::from(&*commit.body)),
                         )
                     })
                     .overflow_y_scrollbar(),
@@ -419,7 +419,7 @@ impl DetailsPanel {
 
     fn render_commit(&self, commit: &Commit, cx: &Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let id = commit.id.clone();
+        let id = commit.id.to_string();
         let parents = commit.parents.clone();
         let store = self.store.clone();
         let forge = Forge::of_remotes(&self.store.read(cx).snapshot().remotes);
@@ -458,7 +458,7 @@ impl DetailsPanel {
                     .items_start()
                     .child(
                         Avatar::new(commit.author_email.clone())
-                            .commit(forge, commit.id.clone())
+                            .commit(forge, commit.id.to_string())
                             .diameter(px(36.)),
                     )
                     .child(
@@ -469,7 +469,7 @@ impl DetailsPanel {
                                 div()
                                     .truncate()
                                     .text_color(palette.text_strong)
-                                    .child(commit.author_name.clone()),
+                                    .child(SharedString::from(&commit.author_name)),
                             )
                             .child(
                                 div()
@@ -510,7 +510,7 @@ impl DetailsPanel {
                                             .on_click(move |_, _, cx| {
                                                 let parent = parent.clone();
                                                 store.update(cx, |store, cx| {
-                                                    store.reveal_commit(parent, cx)
+                                                    store.reveal_commit(parent.to_string(), cx)
                                                 });
                                             })
                                     },

@@ -1,7 +1,7 @@
 use super::diff::parse_name_status;
 use super::error::GitResult;
 use super::log::parse_commit;
-use super::model::{ChangeKind, Commit, FileChange};
+use super::model::{ChangeKind, Commit, FileChange, SharedStrings};
 use super::repository::Repository;
 
 const RECORD_SEPARATOR: char = '\u{1e}';
@@ -35,11 +35,12 @@ impl Repository {
 
 fn parse_file_history(output: &str, path: &str) -> Vec<FileRevision> {
     let mut current_path = path.to_string();
+    let mut shared = SharedStrings::default();
     output
         .split(RECORD_SEPARATOR)
         .filter_map(|record| {
             let (commit, status) = record.split_once(COMMIT_TERMINATOR)?;
-            let commit = parse_commit(commit)?;
+            let commit = parse_commit(commit, &mut shared)?;
             let change = parse_name_status(status.trim_start_matches('\n'))
                 .into_iter()
                 .next()
@@ -74,11 +75,11 @@ mod tests {
 
         let ids: Vec<&str> = history
             .iter()
-            .map(|revision| revision.commit.id.as_str())
+            .map(|revision| &*revision.commit.id)
             .collect();
         assert_eq!(ids, vec![edited.as_str(), created.as_str()]);
-        assert_eq!(history[0].commit.summary, "Extend the notes");
-        assert_eq!(history[0].commit.body, "With a body.");
+        assert_eq!(&*history[0].commit.summary, "Extend the notes");
+        assert_eq!(&*history[0].commit.body, "With a body.");
         assert_eq!(history[0].change.kind, ChangeKind::Modified);
         assert_eq!(history[1].change.kind, ChangeKind::Added);
         assert_eq!(history[1].change.path, "notes.txt");
@@ -98,7 +99,7 @@ mod tests {
             .iter()
             .map(|revision| {
                 (
-                    revision.commit.summary.as_str(),
+                    &*revision.commit.summary,
                     revision.change.kind,
                     revision.change.path.as_str(),
                 )
@@ -128,7 +129,7 @@ mod tests {
 
         let ids: Vec<&str> = history
             .iter()
-            .map(|revision| revision.commit.id.as_str())
+            .map(|revision| &*revision.commit.id)
             .collect();
         assert_eq!(ids, vec![created.as_str()]);
     }
@@ -145,7 +146,7 @@ mod tests {
 
         assert_eq!(from_first.len(), 1);
         assert_eq!(limited.len(), 2);
-        assert_eq!(limited[0].commit.summary, "Third");
+        assert_eq!(&*limited[0].commit.summary, "Third");
     }
 
     #[cfg(unix)]

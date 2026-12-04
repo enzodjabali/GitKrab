@@ -81,7 +81,7 @@ impl RepositoryStore {
         };
         let stash = self.find_stash(&commit.id).cloned();
         let repository = self.repository.clone();
-        let id = commit.id.clone();
+        let id = commit.id.to_string();
         self.commit_files.loading = Some(id.clone());
         cx.spawn(async move |store, cx| {
             let loaded = cx
@@ -119,7 +119,7 @@ impl RepositoryStore {
     }
 
     fn wanted_commits(&self, with_neighbours: bool) -> Vec<&str> {
-        let selected = self.selected_commit().map(|commit| commit.id.as_str());
+        let selected = self.selected_commit().map(|commit| &*commit.id);
         let neighbours = self
             .selected_index()
             .filter(|_| with_neighbours)
