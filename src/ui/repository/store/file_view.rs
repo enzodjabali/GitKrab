@@ -103,7 +103,7 @@ impl RepositoryStore {
         };
         self.opened_diff = Some(OpenedDiff::new(
             revision.change.clone(),
-            DiffSource::Commit(revision.commit.id.clone()),
+            DiffSource::Commit(revision.commit.id.to_string()),
         ));
         self.inspection.forget_blame();
         self.diff_revision += 1;
@@ -137,7 +137,7 @@ impl RepositoryStore {
     pub(super) fn history_revision(&self, id: &str) -> Option<&FileRevision> {
         match &self.inspection.history {
             Some(Loadable::Ready(revisions)) => {
-                revisions.iter().find(|revision| revision.commit.id == id)
+                revisions.iter().find(|revision| *revision.commit.id == *id)
             }
             _ => None,
         }

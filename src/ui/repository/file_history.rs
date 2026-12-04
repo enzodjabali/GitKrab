@@ -69,7 +69,7 @@ impl FileHistoryList {
         range
             .filter_map(|index| {
                 let revision = revisions.get(index)?;
-                let selected = shown == Some(revision.commit.id.as_str());
+                let selected = shown == Some(&*revision.commit.id);
                 Some(self.render_row(
                     index,
                     revision,
@@ -94,7 +94,7 @@ impl FileHistoryList {
         let commit = &revision.commit;
         let hover = palette.hover;
         let store = self.store.clone();
-        let id = commit.id.clone();
+        let id = commit.id.to_string();
         let path = revision.change.path.clone();
         h_flex()
             .id(("file-revision", index))
@@ -107,7 +107,7 @@ impl FileHistoryList {
             .when(!selected, |row| row.hover(move |row| row.bg(hover)))
             .child(
                 Avatar::new(commit.author_email.clone())
-                    .commit(forge.cloned(), commit.id.clone())
+                    .commit(forge.cloned(), id.clone())
                     .diameter(px(26.)),
             )
             .child(
@@ -119,14 +119,18 @@ impl FileHistoryList {
                             .truncate()
                             .text_sm()
                             .text_color(palette.text_strong)
-                            .child(commit.summary.clone()),
+                            .child(SharedString::from(&*commit.summary)),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .text_xs()
                             .text_color(palette.text_muted)
-                            .child(div().truncate().child(commit.author_name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(SharedString::from(&commit.author_name)),
+                            )
                             .child(
                                 div()
                                     .flex_shrink_0()

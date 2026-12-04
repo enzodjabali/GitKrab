@@ -228,7 +228,7 @@ impl RowPainter<'_> {
     }
 
     fn is_pinned(&self) -> bool {
-        self.column.node_x(self.graph.lane).1
+        self.column.node_x(self.graph.lane()).1
     }
 
     fn is_dotted(&self, lane: usize, segment: Segment) -> bool {
@@ -240,7 +240,7 @@ impl RowPainter<'_> {
     }
 
     fn node_position(&self, bounds: Bounds<Pixels>) -> Point<Pixels> {
-        let (x, _) = self.column.node_x(self.graph.lane);
+        let (x, _) = self.column.node_x(self.graph.lane());
         point(bounds.left() + self.graph_left + x, self.middle(bounds))
     }
 
@@ -253,7 +253,7 @@ impl RowPainter<'_> {
         };
         let color = mix(
             self.palette.canvas,
-            self.palette.lane(self.graph.lane),
+            self.palette.lane(self.graph.lane()),
             amount,
         );
         let band = Bounds::from_corners(
@@ -269,7 +269,7 @@ impl RowPainter<'_> {
         };
         let node = self.node_position(bounds);
         let start = point(bounds.left() + connector.left, node.y);
-        let color = self.palette.lane(self.graph.lane);
+        let color = self.palette.lane(self.graph.lane());
         let (width, color) = if connector.strong {
             (LINE_WIDTH, color)
         } else {
@@ -320,9 +320,9 @@ impl RowPainter<'_> {
         } else {
             lanes.right()
         };
-        let joined = self.graph.incoming.iter().chain(&self.graph.outgoing);
-        for lane in joined.filter(|lane| !self.column.node_x(**lane).1) {
-            let color = self.palette.lane(*lane).opacity(1. - PINNED_DIMMING);
+        let joined = self.graph.incoming().chain(self.graph.outgoing());
+        for lane in joined.filter(|lane| !self.column.node_x(*lane).1) {
+            let color = self.palette.lane(lane).opacity(1. - PINNED_DIMMING);
             stroke(window, color, false, |path| {
                 path.move_to(point(edge, node.y));
                 path.line_to(node);
@@ -336,17 +336,17 @@ impl RowPainter<'_> {
         let bottom = bounds.bottom();
         let corner = |x: Pixels| px(CORNER_RADIUS).min((x - node.x).abs());
 
-        for lane in &self.graph.passing {
-            self.paint_straight(bounds, *lane, Segment::Passing, top, bottom, window);
+        for lane in self.graph.passing() {
+            self.paint_straight(bounds, lane, Segment::Passing, top, bottom, window);
         }
 
-        for lane in &self.graph.incoming {
-            if *lane == self.graph.lane {
-                self.paint_straight(bounds, *lane, Segment::Incoming, top, node.y, window);
-            } else if self.joins_shown_lanes(*lane) {
-                let x = self.lane_x(bounds, *lane);
-                let dotted = self.is_dotted(*lane, Segment::Incoming);
-                stroke(window, self.palette.lane(*lane), dotted, |path| {
+        for lane in self.graph.incoming() {
+            if lane == self.graph.lane() {
+                self.paint_straight(bounds, lane, Segment::Incoming, top, node.y, window);
+            } else if self.joins_shown_lanes(lane) {
+                let x = self.lane_x(bounds, lane);
+                let dotted = self.is_dotted(lane, Segment::Incoming);
+                stroke(window, self.palette.lane(lane), dotted, |path| {
                     let radius = corner(x);
                     let toward_node = if x > node.x { -radius } else { radius };
                     path.move_to(point(x, top));
@@ -357,13 +357,13 @@ impl RowPainter<'_> {
             }
         }
 
-        for lane in &self.graph.outgoing {
-            if *lane == self.graph.lane {
-                self.paint_straight(bounds, *lane, Segment::Outgoing, node.y, bottom, window);
-            } else if self.joins_shown_lanes(*lane) {
-                let x = self.lane_x(bounds, *lane);
-                let dotted = self.is_dotted(*lane, Segment::Outgoing);
-                stroke(window, self.palette.lane(*lane), dotted, |path| {
+        for lane in self.graph.outgoing() {
+            if lane == self.graph.lane() {
+                self.paint_straight(bounds, lane, Segment::Outgoing, node.y, bottom, window);
+            } else if self.joins_shown_lanes(lane) {
+                let x = self.lane_x(bounds, lane);
+                let dotted = self.is_dotted(lane, Segment::Outgoing);
+                stroke(window, self.palette.lane(lane), dotted, |path| {
                     let radius = corner(x);
                     let toward_node = if x > node.x { -radius } else { radius };
                     path.move_to(node);
@@ -376,7 +376,7 @@ impl RowPainter<'_> {
     }
 
     fn joins_shown_lanes(&self, lane: usize) -> bool {
-        let (node_x, _) = self.column.node_x(self.graph.lane);
+        let (node_x, _) = self.column.node_x(self.graph.lane());
         self.column
             .shows_line_between(self.column.lane_x(lane), node_x)
     }
@@ -410,7 +410,7 @@ impl RowPainter<'_> {
 
     fn paint_node(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let center = self.node_position(bounds);
-        let color = self.palette.lane(self.graph.lane);
+        let color = self.palette.lane(self.graph.lane());
         self.paint_node_at(center, color, window);
         if self.is_pinned() {
             let diameter = match self.node {

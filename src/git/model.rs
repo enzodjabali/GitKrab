@@ -1,15 +1,18 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
-    pub id: String,
-    pub parents: Vec<String>,
-    pub author_name: String,
-    pub author_email: String,
+    pub id: Arc<str>,
+    pub parents: Box<[Arc<str>]>,
+    pub author_name: Arc<str>,
+    pub author_email: Arc<str>,
     pub author_time: i64,
-    pub committer_name: String,
-    pub committer_email: String,
+    pub committer_name: Arc<str>,
+    pub committer_email: Arc<str>,
     pub commit_time: i64,
-    pub summary: String,
-    pub body: String,
+    pub summary: Box<str>,
+    pub body: Box<str>,
 }
 
 impl Commit {
@@ -20,6 +23,39 @@ impl Commit {
     pub fn is_merge(&self) -> bool {
         self.parents.len() > 1
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedStrings {
+    identities: HashSet<Arc<str>>,
+    awaited_ids: HashSet<Arc<str>>,
+}
+
+impl SharedStrings {
+    pub fn identity(&mut self, value: &str) -> Arc<str> {
+        shared(&mut self.identities, value)
+    }
+
+    pub fn parent_id(&mut self, id: &str) -> Arc<str> {
+        shared(&mut self.awaited_ids, id)
+    }
+
+    pub fn commit_id(&mut self, id: &str) -> Arc<str> {
+        self.awaited_ids.take(id).unwrap_or_else(|| Arc::from(id))
+    }
+
+    pub fn await_again(&mut self, id: Arc<str>) {
+        self.awaited_ids.insert(id);
+    }
+}
+
+fn shared(values: &mut HashSet<Arc<str>>, value: &str) -> Arc<str> {
+    if let Some(shared) = values.get(value) {
+        return shared.clone();
+    }
+    let shared: Arc<str> = Arc::from(value);
+    values.insert(shared.clone());
+    shared
 }
 
 pub fn short_id(id: &str) -> &str {

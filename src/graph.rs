@@ -1,29 +1,85 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 const MAINLINE_LANE: usize = 0;
+const LANES_PER_WORD: usize = u32::BITS as usize;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphRow {
-    pub lane: usize,
-    pub passing: Vec<usize>,
-    pub incoming: Vec<usize>,
-    pub outgoing: Vec<usize>,
+    lanes: Box<[u32]>,
+    outgoing_start: u32,
+    passing_start: u32,
+}
+
+impl Default for GraphRow {
+    fn default() -> Self {
+        Self::new(MAINLINE_LANE, &[], &[], &[])
+    }
 }
 
 impl GraphRow {
-    pub fn widest_lane(&self) -> usize {
-        self.passing
+    pub fn new(lane: usize, passing: &[usize], incoming: &[usize], outgoing: &[usize]) -> Self {
+        let outgoing_start = 1 + incoming.len();
+        let passing_start = outgoing_start + outgoing.len();
+        let words = passing
             .iter()
-            .chain(&self.incoming)
-            .chain(&self.outgoing)
-            .copied()
-            .fold(self.lane, usize::max)
+            .max()
+            .map_or(0, |widest| widest / LANES_PER_WORD + 1);
+        let mut lanes: Vec<u32> = [lane]
+            .iter()
+            .chain(incoming)
+            .chain(outgoing)
+            .map(|lane| *lane as u32)
+            .chain(std::iter::repeat_n(0, words))
+            .collect();
+        for lane in passing {
+            lanes[passing_start + lane / LANES_PER_WORD] |= 1 << (lane % LANES_PER_WORD);
+        }
+        Self {
+            lanes: lanes.into_boxed_slice(),
+            outgoing_start: outgoing_start as u32,
+            passing_start: passing_start as u32,
+        }
     }
+
+    pub fn lane(&self) -> usize {
+        self.lanes[0] as usize
+    }
+
+    pub fn passing(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        self.lanes[self.passing_start as usize..]
+            .iter()
+            .enumerate()
+            .flat_map(|(index, word)| {
+                (0..LANES_PER_WORD)
+                    .filter(move |bit| word & (1 << bit) != 0)
+                    .map(move |bit| index * LANES_PER_WORD + bit)
+            })
+    }
+
+    pub fn incoming(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        widened(&self.lanes[1..self.outgoing_start as usize])
+    }
+
+    pub fn outgoing(&self) -> impl Iterator<Item = usize> + Clone + '_ {
+        widened(&self.lanes[self.outgoing_start as usize..self.passing_start as usize])
+    }
+
+    pub fn widest_lane(&self) -> usize {
+        widened(&self.lanes[..self.passing_start as usize])
+            .chain(self.passing().last())
+            .max()
+            .unwrap_or(MAINLINE_LANE)
+    }
+}
+
+fn widened(lanes: &[u32]) -> impl Iterator<Item = usize> + Clone + '_ {
+    lanes.iter().map(|lane| *lane as usize)
 }
 
 pub struct GraphNode<'a> {
     pub id: &'a str,
-    pub parents: &'a [String],
+    pub parents: &'a [Arc<str>],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -75,7 +131,7 @@ fn mainline_tip<'a>(nodes: &[GraphNode<'a>], head: &str) -> Option<&'a str> {
             || node
                 .parents
                 .first()
-                .is_some_and(|parent| reaching_head.contains(parent.as_str()));
+                .is_some_and(|parent| reaching_head.contains(&**parent));
         if reaches {
             reaching_head.insert(node.id);
             tip = Some(node.id);
@@ -155,11 +211,11 @@ impl<'a> Lanes<'a> {
             .map(|(lane, _)| lane)
             .collect();
         if on_mainline {
-            self.mainline = node.parents.first().map(String::as_str);
+            self.mainline = node.parents.first().map(|parent| &**parent);
         }
 
         let mut outgoing = Vec::with_capacity(node.parents.len());
-        for (position, parent) in node.parents.iter().enumerate() {
+        for (position, parent) in node.parents.iter().map(|parent| &**parent).enumerate() {
             let target = if position == 0 {
                 lane
             } else {
@@ -180,12 +236,7 @@ impl<'a> Lanes<'a> {
         while self.slots.last() == Some(&None) {
             self.slots.pop();
         }
-        GraphRow {
-            lane,
-            passing,
-            incoming,
-            outgoing,
-        }
+        GraphRow::new(lane, &passing, &incoming, &outgoing)
     }
 
     fn waits(&self, lane: usize, id: &str) -> bool {
@@ -233,9 +284,9 @@ mod tests {
     use super::*;
 
     fn with_nodes<T>(history: &[(&str, &[&str])], use_nodes: impl FnOnce(&[GraphNode]) -> T) -> T {
-        let parents: Vec<Vec<String>> = history
+        let parents: Vec<Vec<Arc<str>>> = history
             .iter()
-            .map(|(_, parents)| parents.iter().map(|parent| parent.to_string()).collect())
+            .map(|(_, parents)| parents.iter().map(|parent| Arc::from(*parent)).collect())
             .collect();
         let nodes: Vec<GraphNode> = history
             .iter()
@@ -254,7 +305,19 @@ mod tests {
     }
 
     fn lanes(rows: &[GraphRow]) -> Vec<usize> {
-        rows.iter().map(|row| row.lane).collect()
+        rows.iter().map(GraphRow::lane).collect()
+    }
+
+    fn passing(row: &GraphRow) -> Vec<usize> {
+        row.passing().collect()
+    }
+
+    fn incoming(row: &GraphRow) -> Vec<usize> {
+        row.incoming().collect()
+    }
+
+    fn outgoing(row: &GraphRow) -> Vec<usize> {
+        row.outgoing().collect()
     }
 
     fn assert_continues_like_a_full_layout(history: &[(&str, &[&str])], head: Option<&str>) {
@@ -315,27 +378,47 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_lanes_of_a_row_in_one_compact_allocation() {
+        let row = GraphRow::new(2, &[0, 1, 4], &[2, 3], &[2, 5]);
+        let wide = GraphRow::new(40, &[1, 31, 32, 70], &[40], &[40, 3]);
+
+        assert_eq!(row.lane(), 2);
+        assert_eq!(passing(&row), vec![0, 1, 4]);
+        assert_eq!(incoming(&row), vec![2, 3]);
+        assert_eq!(outgoing(&row), vec![2, 5]);
+        assert_eq!(row.widest_lane(), 5);
+        assert_eq!(passing(&wide), vec![1, 31, 32, 70]);
+        assert_eq!(incoming(&wide), vec![40]);
+        assert_eq!(outgoing(&wide), vec![40, 3]);
+        assert_eq!(wide.widest_lane(), 70);
+        assert_eq!(GraphRow::default().lane(), 0);
+        assert_eq!(GraphRow::default().widest_lane(), 0);
+        assert!(passing(&GraphRow::default()).is_empty());
+        assert!(size_of::<GraphRow>() <= 24);
+    }
+
+    #[test]
     fn keeps_a_linear_history_in_one_lane() {
         let rows = rows(&[("c", &["b"]), ("b", &["a"]), ("a", &[])]);
 
-        assert!(rows.iter().all(|row| row.lane == 0));
-        assert_eq!(rows[0].incoming, Vec::<usize>::new());
-        assert_eq!(rows[0].outgoing, vec![0]);
-        assert_eq!(rows[1].incoming, vec![0]);
-        assert_eq!(rows[2].outgoing, Vec::<usize>::new());
-        assert!(rows.iter().all(|row| row.passing.is_empty()));
+        assert!(rows.iter().all(|row| row.lane() == 0));
+        assert_eq!(incoming(&rows[0]), Vec::<usize>::new());
+        assert_eq!(outgoing(&rows[0]), vec![0]);
+        assert_eq!(incoming(&rows[1]), vec![0]);
+        assert_eq!(outgoing(&rows[2]), Vec::<usize>::new());
+        assert!(rows.iter().all(|row| row.passing().next().is_none()));
     }
 
     #[test]
     fn puts_a_second_branch_in_its_own_lane() {
         let rows = rows(&[("main2", &["base"]), ("feature1", &["base"]), ("base", &[])]);
 
-        assert_eq!(rows[0].lane, 0);
-        assert_eq!(rows[1].lane, 1);
-        assert_eq!(rows[1].passing, vec![0]);
-        assert_eq!(rows[1].outgoing, vec![1]);
-        assert_eq!(rows[2].lane, 0);
-        assert_eq!(rows[2].incoming, vec![0, 1]);
+        assert_eq!(rows[0].lane(), 0);
+        assert_eq!(rows[1].lane(), 1);
+        assert_eq!(passing(&rows[1]), vec![0]);
+        assert_eq!(outgoing(&rows[1]), vec![1]);
+        assert_eq!(rows[2].lane(), 0);
+        assert_eq!(incoming(&rows[2]), vec![0, 1]);
     }
 
     #[test]
@@ -347,16 +430,16 @@ mod tests {
             ("base", &[]),
         ]);
 
-        assert_eq!(rows[0].lane, 0);
-        assert_eq!(rows[0].outgoing, vec![0, 1]);
-        assert_eq!(rows[1].lane, 1);
-        assert_eq!(rows[1].incoming, vec![1]);
-        assert_eq!(rows[1].passing, vec![0]);
-        assert_eq!(rows[1].outgoing, vec![1]);
-        assert_eq!(rows[2].lane, 0);
-        assert_eq!(rows[2].passing, vec![1]);
-        assert_eq!(rows[3].lane, 0);
-        assert_eq!(rows[3].incoming, vec![0, 1]);
+        assert_eq!(rows[0].lane(), 0);
+        assert_eq!(outgoing(&rows[0]), vec![0, 1]);
+        assert_eq!(rows[1].lane(), 1);
+        assert_eq!(incoming(&rows[1]), vec![1]);
+        assert_eq!(passing(&rows[1]), vec![0]);
+        assert_eq!(outgoing(&rows[1]), vec![1]);
+        assert_eq!(rows[2].lane(), 0);
+        assert_eq!(passing(&rows[2]), vec![1]);
+        assert_eq!(rows[3].lane(), 0);
+        assert_eq!(incoming(&rows[3]), vec![0, 1]);
     }
 
     #[test]
@@ -373,10 +456,10 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![0, 1, 0, 1, 0]);
-        assert_eq!(rows[0].outgoing, vec![0, 1]);
-        assert_eq!(rows[2].passing, vec![1]);
-        assert_eq!(rows[3].passing, vec![0]);
-        assert_eq!(rows[4].incoming, vec![0, 1]);
+        assert_eq!(outgoing(&rows[0]), vec![0, 1]);
+        assert_eq!(passing(&rows[2]), vec![1]);
+        assert_eq!(passing(&rows[3]), vec![0]);
+        assert_eq!(incoming(&rows[4]), vec![0, 1]);
     }
 
     #[test]
@@ -395,13 +478,13 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![0, 0, 0, 1, 2, 3, 0]);
-        assert_eq!(rows[0].outgoing, vec![0, 1]);
-        assert_eq!(rows[1].outgoing, vec![0, 2]);
-        assert_eq!(rows[2].outgoing, vec![0, 3]);
-        assert_eq!(rows[3].outgoing, vec![1]);
-        assert_eq!(rows[4].incoming, vec![1, 2]);
-        assert_eq!(rows[5].incoming, vec![2, 3]);
-        assert_eq!(rows[6].incoming, vec![0, 3]);
+        assert_eq!(outgoing(&rows[0]), vec![0, 1]);
+        assert_eq!(outgoing(&rows[1]), vec![0, 2]);
+        assert_eq!(outgoing(&rows[2]), vec![0, 3]);
+        assert_eq!(outgoing(&rows[3]), vec![1]);
+        assert_eq!(incoming(&rows[4]), vec![1, 2]);
+        assert_eq!(incoming(&rows[5]), vec![2, 3]);
+        assert_eq!(incoming(&rows[6]), vec![0, 3]);
         assert!(rows.iter().all(|row| row.widest_lane() <= 3));
     }
 
@@ -421,9 +504,9 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![0, 1, 0, 1, 0, 1, 0]);
-        assert_eq!(rows[4].outgoing, vec![0, 1]);
-        assert_eq!(rows[4].passing, vec![1]);
-        assert_eq!(rows[6].incoming, vec![0, 1]);
+        assert_eq!(outgoing(&rows[4]), vec![0, 1]);
+        assert_eq!(passing(&rows[4]), vec![1]);
+        assert_eq!(incoming(&rows[6]), vec![0, 1]);
     }
 
     #[test]
@@ -439,10 +522,10 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![1, 0, 1, 0]);
-        assert_eq!(rows[0].passing, Vec::<usize>::new());
-        assert_eq!(rows[1].incoming, Vec::<usize>::new());
-        assert_eq!(rows[1].passing, vec![1]);
-        assert_eq!(rows[3].incoming, vec![0, 1]);
+        assert_eq!(passing(&rows[0]), Vec::<usize>::new());
+        assert_eq!(incoming(&rows[1]), Vec::<usize>::new());
+        assert_eq!(passing(&rows[1]), vec![1]);
+        assert_eq!(incoming(&rows[3]), vec![0, 1]);
     }
 
     #[test]
@@ -461,9 +544,9 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![1, 0, 1, 1, 0, 1, 0]);
-        assert_eq!(rows[1].outgoing, vec![0, 1]);
-        assert_eq!(rows[3].outgoing, vec![1, 0]);
-        assert_eq!(rows[4].outgoing, vec![0, 1]);
+        assert_eq!(outgoing(&rows[1]), vec![0, 1]);
+        assert_eq!(outgoing(&rows[3]), vec![1, 0]);
+        assert_eq!(outgoing(&rows[4]), vec![0, 1]);
         assert!(rows.iter().all(|row| row.widest_lane() <= 1));
     }
 
@@ -475,8 +558,8 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![1, 0, 0]);
-        assert_eq!(rows[1].outgoing, vec![0]);
-        assert_eq!(rows[2].incoming, vec![0, 1]);
+        assert_eq!(outgoing(&rows[1]), vec![0]);
+        assert_eq!(incoming(&rows[2]), vec![0, 1]);
     }
 
     #[test]
@@ -493,8 +576,8 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![0, 0, 1, 0, 0]);
-        assert_eq!(rows[3].incoming, vec![0]);
-        assert_eq!(rows[4].incoming, vec![0, 1]);
+        assert_eq!(incoming(&rows[3]), vec![0]);
+        assert_eq!(incoming(&rows[4]), vec![0, 1]);
     }
 
     #[test]
@@ -511,9 +594,9 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![1, 1, 0, 0, 0]);
-        assert_eq!(rows[1].outgoing, vec![1, 0]);
-        assert_eq!(rows[2].incoming, vec![0]);
-        assert_eq!(rows[4].incoming, vec![0, 1]);
+        assert_eq!(outgoing(&rows[1]), vec![1, 0]);
+        assert_eq!(incoming(&rows[2]), vec![0]);
+        assert_eq!(incoming(&rows[4]), vec![0, 1]);
         assert!(rows.iter().all(|row| row.widest_lane() <= 1));
     }
 
@@ -530,9 +613,9 @@ mod tests {
             Some("octopus"),
         );
 
-        assert_eq!(rows[0].outgoing, vec![0, 1, 2]);
+        assert_eq!(outgoing(&rows[0]), vec![0, 1, 2]);
         assert_eq!(lanes(&rows), vec![0, 2, 1, 0, 0]);
-        assert_eq!(rows[4].incoming, vec![0, 1, 2]);
+        assert_eq!(incoming(&rows[4]), vec![0, 1, 2]);
     }
 
     #[test]
@@ -549,9 +632,9 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![0, 1, 0, 1, 0]);
-        assert_eq!(rows[3].passing, Vec::<usize>::new());
-        assert_eq!(rows[3].outgoing, Vec::<usize>::new());
-        assert_eq!(rows[4].incoming, Vec::<usize>::new());
+        assert_eq!(passing(&rows[3]), Vec::<usize>::new());
+        assert_eq!(outgoing(&rows[3]), Vec::<usize>::new());
+        assert_eq!(incoming(&rows[4]), Vec::<usize>::new());
     }
 
     #[test]
@@ -564,9 +647,9 @@ mod tests {
             ("root", &[]),
         ]);
 
-        assert_eq!(rows[3].lane, 1);
-        assert_eq!(rows[3].passing, vec![0]);
-        assert_eq!(rows[4].incoming, vec![0, 1]);
+        assert_eq!(rows[3].lane(), 1);
+        assert_eq!(passing(&rows[3]), vec![0]);
+        assert_eq!(incoming(&rows[4]), vec![0, 1]);
         assert_eq!(rows[3].widest_lane(), 1);
     }
 
@@ -580,11 +663,11 @@ mod tests {
             ("base", &[]),
         ]);
 
-        assert_eq!(rows[1].lane, 1);
-        assert_eq!(rows[1].outgoing, vec![1, 0]);
-        assert_eq!(rows[2].incoming, vec![0]);
-        assert_eq!(rows[4].lane, 0);
-        assert_eq!(rows[4].incoming, vec![0, 1]);
+        assert_eq!(rows[1].lane(), 1);
+        assert_eq!(outgoing(&rows[1]), vec![1, 0]);
+        assert_eq!(incoming(&rows[2]), vec![0]);
+        assert_eq!(rows[4].lane(), 0);
+        assert_eq!(incoming(&rows[4]), vec![0, 1]);
     }
 
     #[test]
@@ -594,9 +677,9 @@ mod tests {
             Some("tip"),
         );
 
-        assert_eq!(rows[1].lane, 1);
-        assert_eq!(rows[1].passing, vec![0]);
-        assert_eq!(rows[1].outgoing, vec![1]);
+        assert_eq!(rows[1].lane(), 1);
+        assert_eq!(passing(&rows[1]), vec![0]);
+        assert_eq!(outgoing(&rows[1]), vec![1]);
     }
 
     #[test]
@@ -604,7 +687,7 @@ mod tests {
         let rows = rows_from(&[("tip", &["base"]), ("base", &[])], Some("absent"));
 
         assert_eq!(lanes(&rows), vec![1, 1]);
-        assert_eq!(rows[0].outgoing, vec![1]);
+        assert_eq!(outgoing(&rows[0]), vec![1]);
     }
 
     #[test]
@@ -615,7 +698,7 @@ mod tests {
         );
 
         assert_eq!(lanes(&rows), vec![1, 1]);
-        assert_eq!(rows[0].outgoing, vec![1, 0]);
-        assert_eq!(rows[1].passing, vec![0]);
+        assert_eq!(outgoing(&rows[0]), vec![1, 0]);
+        assert_eq!(passing(&rows[1]), vec![0]);
     }
 }

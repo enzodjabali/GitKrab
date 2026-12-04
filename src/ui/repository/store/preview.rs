@@ -301,8 +301,8 @@ impl PreviewVersions {
     }
 }
 
-fn first_parent(parents: &[String]) -> Option<&str> {
-    parents.first().map(String::as_str)
+fn first_parent(parents: &[impl AsRef<str>]) -> Option<&str> {
+    parents.first().map(AsRef::as_ref)
 }
 
 fn has_before(change: &FileChange) -> bool {
@@ -651,6 +651,7 @@ impl RepositoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::SharedStrings;
     use crate::git::test_support::TestRepository;
     use crate::pdf::sample;
 
@@ -691,7 +692,7 @@ mod tests {
 
     fn head_commit(test: &TestRepository, revision: &str) -> Commit {
         test.repository
-            .log(&[revision.to_string()], 0, 1)
+            .log(&[revision.to_string()], 0, 1, &mut SharedStrings::default())
             .unwrap()
             .remove(0)
     }
@@ -724,7 +725,7 @@ mod tests {
     fn in_commit(change: &FileChange, commit: &Commit) -> Option<PreviewVersions> {
         PreviewVersions::of(
             change,
-            &DiffSource::Commit(commit.id.clone()),
+            &DiffSource::Commit(commit.id.to_string()),
             Some(commit),
             None,
             None,
