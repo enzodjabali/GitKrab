@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Sizable, h_flex, v_flex};
+use gpui_kit::component::{Sizable, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, Focusable, IntoElement, ParentElement, Render,
@@ -15,6 +15,7 @@ use crate::settings::{Profile, ProfileDraft};
 use crate::theme::Palette;
 use crate::ui::avatar::Avatar;
 use crate::ui::folder_browser::pick_file;
+use crate::ui::spinner::SpinnerLabel;
 
 const AVATAR_PREVIEW_DIAMETER: f32 = 56.;
 const AVATAR_HINT: &str = "PNG, JPEG, GIF, WebP or BMP";
@@ -208,10 +209,12 @@ impl ProfileForm {
                             Button::new("choose-avatar")
                                 .cursor_pointer()
                                 .small()
-                                .label("Choose image...")
-                                .loading(reading)
+                                .label_spinning("Choose image...", reading, Size::Small)
+                                .when(reading, |button| button.opacity(0.8))
                                 .on_click(cx.listener(|form, _, window, cx| {
-                                    form.choose_avatar(window, cx);
+                                    if form.reading_avatar.is_none() {
+                                        form.choose_avatar(window, cx);
+                                    }
                                 })),
                         )
                         .when(self.has_avatar(), |row| {
@@ -352,5 +355,40 @@ mod tests {
         });
         assert!(!in_atlas_after_a_frame(handle, &third, cx));
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reading_an_image_asks_for_no_frames(cx: &mut TestAppContext) {
+        let (handle, host) = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let form = cx.new(|cx| ProfileForm::new(None, window, cx));
+                cx.new(|_| Host { form: Some(form) })
+            })
+            .unwrap()
+        });
+        let form = host.read_with(cx, |host, _| host.form.clone()).unwrap();
+        form.update(cx, |form, cx| {
+            form.reading_avatar = Some(cx.spawn(async |_, _| std::future::pending().await));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        let requested: usize = (0..10)
+            .map(|_| {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_millis(100));
+                let requested = cx
+                    .update_window(handle, |_, window, cx| window.simulate_next_frame(cx))
+                    .unwrap();
+                cx.run_until_parked();
+                requested
+            })
+            .sum();
+        assert_eq!(requested, 0);
     }
 }

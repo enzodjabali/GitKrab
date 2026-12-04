@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::AppMenuBar;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, Sizable, TitleBar, h_flex, status_bar::StatusBar, v_flex};
+use gpui_kit::component::{ActiveTheme, TitleBar, h_flex, status_bar::StatusBar, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, Decorations, Entity, IntoElement, ParentElement,
     Render, ScrollHandle, SharedString, Styled, Subscription, TitlebarOptions, Window,
@@ -18,6 +17,7 @@ use crate::theme::{self, Palette};
 use crate::ui::onboarding::Onboarding;
 use crate::ui::profile_menu::ProfileMenu;
 use crate::ui::repository::{RepositoryView, TOOLBAR_HEIGHT};
+use crate::ui::spinner::Spinner;
 use crate::ui::start_page::StartPage;
 use crate::ui::tab_bar::{TabBar, repository_label};
 use crate::version::VERSION;
@@ -377,7 +377,7 @@ impl Workspace {
             .gap_2()
             .bg(palette.canvas)
             .text_color(palette.text_muted)
-            .child(Spinner::new().small())
+            .child(Spinner::new())
             .child("Opening the repository")
             .into_any_element()
     }

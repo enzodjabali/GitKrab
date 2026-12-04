@@ -2,8 +2,7 @@ use std::ops::Range;
 
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Sizable, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -19,6 +18,7 @@ use crate::ui::avatar::Avatar;
 use crate::ui::repository::date_refresh::{DateRefresh, is_scrolled_past};
 use crate::ui::repository::menus::show_in_file_manager;
 use crate::ui::repository::store::{DiffSource, Loadable, RepositoryStore};
+use crate::ui::spinner::Spinner;
 
 pub const FILE_HISTORY_WIDTH: f32 = 320.;
 const ROW_HEIGHT: f32 = 46.;
@@ -187,7 +187,7 @@ impl Render for FileHistoryList {
                 .gap_2()
                 .text_sm()
                 .text_color(palette.text_muted)
-                .child(Spinner::new().small())
+                .child(Spinner::new())
                 .child("Loading the history")
                 .into_any_element(),
             Some(Loadable::Failed(error)) => message(error.clone()),

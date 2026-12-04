@@ -7,7 +7,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Sizable, Size, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
@@ -25,6 +25,7 @@ use crate::ui::repository::fold::FoldingList;
 use crate::ui::repository::menus::{file_view_items, folder_items};
 use crate::ui::repository::store::{DiffSource, RepositoryStore, Selection, StoreEvent};
 use crate::ui::segmented::SegmentedControl;
+use crate::ui::spinner::SpinnerLabel;
 
 const ROW_GROUP: &str = "change-row";
 const DESCRIPTION_HEIGHT: f32 = 96.;
@@ -599,8 +600,7 @@ impl ChangesPanel {
             .child(
                 Button::new("commit")
                     .primary()
-                    .label(label)
-                    .loading(busy)
+                    .label_spinning(label, busy, Size::Medium)
                     .clickable_when(self.can_commit(cx))
                     .on_click(cx.listener(|panel, _, _, cx| panel.commit(cx))),
             )
