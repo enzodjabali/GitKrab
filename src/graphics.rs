@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SOFTWARE_DRIVER_LIBRARY: &str = "libvulkan_lvp";
 const DRIVER_FOLDER: &str = "vulkan/icd.d";
@@ -27,6 +28,8 @@ const DEFAULT_CONFIG_DIRS: &str = "/etc/xdg";
 const DEFAULT_DATA_DIRS: &str = "/usr/local/share:/usr/share";
 const SYSTEM_CONFIG_DIR: &str = "/etc";
 
+static DRIVER_LIST_REPLACED: AtomicBool = AtomicBool::new(false);
+
 pub fn avoid_software_vulkan_on_x11() {
     if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
         return;
@@ -37,6 +40,15 @@ pub fn avoid_software_vulkan_on_x11() {
     };
     for name in DRIVER_LIST_VARIABLES {
         unsafe { std::env::set_var(name, &drivers) };
+    }
+    DRIVER_LIST_REPLACED.store(true, Ordering::Relaxed);
+}
+
+pub fn variables_set_for_this_app() -> &'static [&'static str] {
+    if DRIVER_LIST_REPLACED.load(Ordering::Relaxed) {
+        &DRIVER_LIST_VARIABLES
+    } else {
+        &[]
     }
 }
 

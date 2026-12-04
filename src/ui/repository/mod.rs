@@ -40,6 +40,7 @@ use gpui_kit::{
 use crate::git::Repository;
 use crate::memory;
 use crate::settings::{Preferences, SettingsStore};
+use crate::ui::open_folder;
 use crate::watcher::RepositoryWatcher;
 
 use changes_panel::ChangesPanel;
@@ -153,7 +154,12 @@ impl RepositoryView {
     }
 
     pub fn open_folder(&mut self, cx: &mut Context<Self>) {
-        cx.open_with_system(self.store.read(cx).repository().root());
+        open_folder::in_file_manager(self.store.read(cx).repository().root(), cx);
+    }
+
+    pub fn open_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.store.read(cx).repository().root().to_path_buf();
+        open_folder::in_terminal(root, window, cx);
     }
 
     pub fn search_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use crate::git::Repository;
-use crate::settings::SettingsStore;
+use crate::settings::{ProfileId, SettingsStore};
 use crate::theme::Palette;
 use crate::ui::dialog::{TitleWithClose, confirm_footer, open_dialog};
 use crate::ui::folder_browser::pick_folder;
@@ -41,8 +41,31 @@ pub fn open_repository(path: &Path, window: &mut Window, cx: &mut App) {
 }
 
 fn show_repository(repository: Repository, window: &mut Window, cx: &mut App) {
+    if let Some(profile) = SettingsStore::get(cx).active_profile {
+        show_repository_in_profile(profile, repository, window, cx);
+    }
+}
+
+pub fn show_repository_in_profile(
+    profile: ProfileId,
+    repository: Repository,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let location = repository.location().to_path_buf();
-    SettingsStore::update_profile(cx, |profile| profile.open_repository(&location));
+    let found = SettingsStore::update(cx, |settings| {
+        let found = settings
+            .profile_mut(profile)
+            .map(|chosen| chosen.open_repository(&location))
+            .is_some();
+        if found {
+            settings.active_profile = Some(profile);
+        }
+        found
+    });
+    if !found {
+        return;
+    }
     let workspace = Root::read(window, cx)
         .view()
         .clone()
