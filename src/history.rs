@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::git::{
-    Branch, Commit, GitResult, Head, PendingOperation, References, Remote, RemoteBranch,
-    Repository, Stash, Submodule, Tag, WorkingStatus,
+    Branch, Commit, GitResult, Head, HistoryBoundary, PendingOperation, References, Remote,
+    RemoteBranch, Repository, SharedStrings, Stash, Submodule, Tag, WorkingStatus,
 };
-use crate::graph::{GraphNode, GraphRow, layout};
+use crate::graph::{GraphNode, GraphRow, LaneState, continue_layout, layout};
 
 const HEAD_REVISION: &str = "HEAD";
 const DETACHED_LABEL: &str = "HEAD";
@@ -121,6 +123,7 @@ impl RefFilter {
                 .filter(|tag| self.shows(&tag.reference()))
                 .cloned()
                 .collect(),
+            replacements: Vec::new(),
         }
     }
 
@@ -134,11 +137,11 @@ pub enum HistoryRow {
     WorkingTree,
     Commit {
         commit: Commit,
-        labels: Vec<RefLabel>,
+        labels: Box<[RefLabel]>,
     },
     Stash {
         commit: Commit,
-        stash: Stash,
+        stash: Box<Stash>,
     },
 }
 
@@ -151,7 +154,20 @@ impl HistoryRow {
     }
 
     pub fn id(&self) -> Option<&str> {
-        self.commit().map(|commit| commit.id.as_str())
+        self.commit().map(|commit| &*commit.id)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -161,14 +177,18 @@ pub struct Snapshot {
     pub head_id: Option<String>,
     pub references_containing_head: Option<HashSet<String>>,
     pub references: References,
+    pub boundary: HistoryBoundary,
     pub remotes: Vec<Remote>,
     pub stashes: Vec<Stash>,
     pub submodules: Vec<Submodule>,
     pub status: WorkingStatus,
     pub pending: Option<PendingOperation>,
     pub filter: RefFilter,
-    pub rows: Vec<HistoryRow>,
-    pub graph: Vec<GraphRow>,
+    pub limit: usize,
+    pub rows: Arc<Vec<HistoryRow>>,
+    pub shared_strings: SharedStrings,
+    pub graph: Arc<Vec<GraphRow>>,
+    pub lanes: LaneState,
     pub head_line_tip: Option<String>,
     pub lane_count: usize,
     pub has_more: bool,
@@ -180,16 +200,36 @@ impl Snapshot {
         Self::default().reload(repository, limit, filter)
     }
 
+    #[cfg(test)]
     pub fn reload(
         &self,
         repository: &Repository,
         limit: usize,
         filter: RefFilter,
     ) -> GitResult<Self> {
+        let never_cancelled = Cancellation::default();
+        self.reload_unless_cancelled(repository, limit, filter, &never_cancelled)
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn reload_unless_cancelled(
+        &self,
+        repository: &Repository,
+        limit: usize,
+        filter: RefFilter,
+        cancellation: &Cancellation,
+    ) -> GitResult<Option<Self>> {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
         let report = repository.status()?;
         let remotes = repository.remotes()?;
         let references = repository.references(&remotes)?;
         let stashes = repository.stashes()?;
+        let boundary = repository.history_boundary();
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
         let head_id = match &report.head {
             Head::Detached(id) => Some(id.clone()),
             Head::Branch(name) => references
@@ -201,52 +241,107 @@ impl Snapshot {
         };
         let unchanged = (self.head_id == head_id
             && self.references == references
+            && self.boundary == boundary
             && self.stashes == stashes
             && self.filter == filter)
             .then_some(self);
+        let same_head = unchanged.filter(|previous| previous.head.as_ref() == Some(&report.head));
+        let same_history = same_head.filter(|previous| {
+            previous.limit == limit || (previous.limit < limit && !previous.has_more)
+        });
+        let earlier_page = same_head.filter(|previous| previous.limit < limit);
 
         let visible_references = filter.visible_references(&references);
         let visible_stashes = filter.visible_stashes(&stashes);
         let revisions = revisions(&visible_references, visible_stashes, head_id.is_some());
-        let mut commits = repository.log(&revisions, limit + 1)?;
-        let has_more = commits.len() > limit;
-        commits.truncate(limit);
-
-        let rows = build_rows(
-            commits,
-            &report.head,
-            &visible_references,
-            visible_stashes,
-            !report.status.is_clean(),
-        );
+        let has_changes = !report.status.is_clean();
+        let load_page =
+            |skip: usize, count: usize, has_changes: bool, shared: &mut SharedStrings| {
+                let mut commits = repository.log(&revisions, skip, count + 1, shared)?;
+                let has_more = commits.len() > count;
+                for beyond_page in commits.drain(count.min(commits.len())..) {
+                    shared.await_again(beyond_page.id);
+                }
+                let rows = build_rows(
+                    commits,
+                    &report.head,
+                    &visible_references,
+                    visible_stashes,
+                    has_changes,
+                );
+                GitResult::Ok((rows, has_more))
+            };
+        let (rows, shared_strings, has_more, extended) = match (same_history, earlier_page) {
+            (Some(previous), _) => (
+                previous.rows_with_working_tree(has_changes),
+                previous.shared_strings.clone(),
+                previous.has_more,
+                None,
+            ),
+            (None, Some(previous)) => {
+                let mut shared = previous.shared_strings.clone();
+                let (page, has_more) =
+                    load_page(previous.limit, limit - previous.limit, false, &mut shared)?;
+                let rows = previous.rows_followed_by(has_changes, page);
+                (Arc::new(rows), shared, has_more, Some(previous))
+            }
+            (None, None) => {
+                let mut shared = SharedStrings::default();
+                let (rows, has_more) = load_page(0, limit, has_changes, &mut shared)?;
+                (Arc::new(rows), shared, has_more, None)
+            }
+        };
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
         let head_line_tip =
             head_line_tip(repository, &rows, head_id.as_deref(), &revisions, unchanged)?;
-        let graph = build_graph(&rows, head_id.as_deref(), head_line_tip.as_deref());
-        let lane_count = graph
-            .iter()
-            .map(|row| row.widest_lane() + 1)
-            .max()
-            .unwrap_or(0);
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let same_graph = same_history.filter(|previous| {
+            Arc::ptr_eq(&previous.rows, &rows) && previous.head_line_tip == head_line_tip
+        });
+        let (graph, lanes, lane_count) = match same_graph {
+            Some(previous) => (
+                previous.graph.clone(),
+                previous.lanes.clone(),
+                previous.lane_count,
+            ),
+            None => build_graph(
+                &rows,
+                head_id.as_deref(),
+                head_line_tip.as_deref(),
+                extended.filter(|previous| previous.has_working_tree_row() == has_changes),
+            ),
+        };
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
         let references_containing_head =
             references_containing_head(repository, &rows, head_id.as_deref(), &filter, unchanged)?;
 
-        Ok(Self {
+        Ok(Some(Self {
             head: Some(report.head),
             head_id,
             references_containing_head,
             references,
+            boundary,
             remotes,
             stashes,
             submodules: repository.submodules().unwrap_or_default(),
             status: report.status,
             pending: repository.pending_operation(),
             filter,
+            limit,
             rows,
+            shared_strings,
             graph,
+            lanes,
             head_line_tip,
             lane_count,
             has_more,
-        })
+        }))
     }
 
     pub fn revisions(&self) -> Vec<String> {
@@ -269,7 +364,7 @@ impl Snapshot {
             .rows
             .iter()
             .filter_map(|row| match row {
-                HistoryRow::Commit { commit, .. } => Some((commit.id.as_str(), commit)),
+                HistoryRow::Commit { commit, .. } => Some((&*commit.id, commit)),
                 _ => None,
             })
             .collect();
@@ -280,20 +375,20 @@ impl Snapshot {
                 return None;
             }
             range.push((*current).clone());
-            if current.id == id {
+            if *current.id == *id {
                 range.reverse();
                 return Some(range);
             }
-            current = commits.get(current.parents.first()?.as_str())?;
+            current = commits.get(&**current.parents.first()?)?;
         }
     }
 
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
-        let parents: HashMap<&str, &[String]> = self
+        let parents: HashMap<&str, &[Arc<str>]> = self
             .rows
             .iter()
             .filter_map(HistoryRow::commit)
-            .map(|commit| (commit.id.as_str(), commit.parents.as_slice()))
+            .map(|commit| (&*commit.id, &*commit.parents))
             .collect();
         let mut pending = vec![descendant];
         let mut visited = HashSet::new();
@@ -304,7 +399,7 @@ impl Snapshot {
             if visited.insert(id)
                 && let Some(parents) = parents.get(id)
             {
-                pending.extend(parents.iter().map(String::as_str));
+                pending.extend(parents.iter().map(|parent| &**parent));
             }
         }
         false
@@ -322,16 +417,16 @@ impl Snapshot {
             return None;
         }
         let target = self.row_index(id)?;
-        let mut descendants: HashMap<&str, &[String]> = HashMap::new();
+        let mut descendants: HashMap<&str, &[Arc<str>]> = HashMap::new();
         for row in self.rows[..=target].iter().rev() {
             if let HistoryRow::Commit { commit, .. } = row
-                && (commit.id == id
+                && (*commit.id == *id
                     || commit
                         .parents
                         .iter()
-                        .any(|parent| descendants.contains_key(parent.as_str())))
+                        .any(|parent| descendants.contains_key(&**parent)))
             {
-                descendants.insert(commit.id.as_str(), commit.parents.as_slice());
+                descendants.insert(&commit.id, &commit.parents);
             }
         }
         if !descendants.contains_key(head_id) {
@@ -343,7 +438,7 @@ impl Snapshot {
             if let Some(parents) = descendants.get(commit)
                 && changed.insert(commit)
             {
-                pending.extend(parents.iter().map(String::as_str));
+                pending.extend(parents.iter().map(|parent| &**parent));
             }
         }
         Some(changed.len())
@@ -355,6 +450,25 @@ impl Snapshot {
 
     pub fn has_working_tree_row(&self) -> bool {
         matches!(self.rows.first(), Some(HistoryRow::WorkingTree))
+    }
+
+    fn rows_with_working_tree(&self, has_changes: bool) -> Arc<Vec<HistoryRow>> {
+        if self.has_working_tree_row() == has_changes {
+            return self.rows.clone();
+        }
+        Arc::new(self.rows_followed_by(has_changes, Vec::new()))
+    }
+
+    fn rows_followed_by(&self, has_changes: bool, page: Vec<HistoryRow>) -> Vec<HistoryRow> {
+        let working_tree = has_changes.then_some(HistoryRow::WorkingTree);
+        let commits = self.rows[usize::from(self.has_working_tree_row())..]
+            .iter()
+            .cloned();
+        working_tree
+            .into_iter()
+            .chain(commits)
+            .chain(page)
+            .collect()
     }
 }
 
@@ -414,17 +528,20 @@ pub fn build_rows(
         rows.push(HistoryRow::WorkingTree);
     }
     for mut commit in commits {
-        if stash_internals.contains(commit.id.as_str()) {
+        if stash_internals.contains(&*commit.id) {
             continue;
         }
-        if let Some(stash) = stash_by_id.get(commit.id.as_str()) {
-            commit.parents.truncate(1);
+        if let Some(stash) = stash_by_id.get(&*commit.id) {
+            commit.parents = commit.parents.iter().take(1).cloned().collect();
             rows.push(HistoryRow::Stash {
                 commit,
-                stash: (*stash).clone(),
+                stash: Box::new((*stash).clone()),
             });
         } else {
-            let labels = labels.remove(commit.id.as_str()).unwrap_or_default();
+            let labels = labels
+                .remove(&*commit.id)
+                .map(Vec::into_boxed_slice)
+                .unwrap_or_default();
             rows.push(HistoryRow::Commit { commit, labels });
         }
     }
@@ -503,9 +620,10 @@ fn build_graph(
     rows: &[HistoryRow],
     head_id: Option<&str>,
     head_line_tip: Option<&str>,
-) -> Vec<GraphRow> {
+    extended: Option<&Snapshot>,
+) -> (Arc<Vec<GraphRow>>, LaneState, usize) {
     const WORKING_TREE_ID: &str = "";
-    let head_parents: Vec<String> = head_id.map(str::to_string).into_iter().collect();
+    let head_parents: Vec<Arc<str>> = head_id.map(Arc::from).into_iter().collect();
     let nodes: Vec<GraphNode> = rows
         .iter()
         .map(|row| match row.commit() {
@@ -519,7 +637,26 @@ fn build_graph(
             },
         })
         .collect();
-    layout(&nodes, head_line_tip.or(head_id))
+    let head = head_line_tip.or(head_id);
+    let continued = extended.and_then(|previous| {
+        let (page, lanes) = continue_layout(&previous.lanes, &nodes, previous.graph.len(), head)?;
+        let lane_count = previous.lane_count.max(lane_count(&page));
+        let graph = previous.graph.iter().cloned().chain(page).collect();
+        Some((Arc::new(graph), lanes, lane_count))
+    });
+    continued.unwrap_or_else(|| {
+        let (graph, lanes) = layout(&nodes, head);
+        let lane_count = lane_count(&graph);
+        (Arc::new(graph), lanes, lane_count)
+    })
+}
+
+fn lane_count(graph: &[GraphRow]) -> usize {
+    graph
+        .iter()
+        .map(|row| row.widest_lane() + 1)
+        .max()
+        .unwrap_or(0)
 }
 
 fn head_line_tip(
@@ -552,16 +689,16 @@ mod tests {
 
     fn commit(id: &str, parents: &[&str]) -> Commit {
         Commit {
-            id: id.to_string(),
-            parents: parents.iter().map(|parent| parent.to_string()).collect(),
-            author_name: "Ada".to_string(),
-            author_email: "ada@example.com".to_string(),
+            id: id.into(),
+            parents: parents.iter().map(|parent| Arc::from(*parent)).collect(),
+            author_name: "Ada".into(),
+            author_email: "ada@example.com".into(),
             author_time: 0,
-            committer_name: "Ada".to_string(),
-            committer_email: "ada@example.com".to_string(),
+            committer_name: "Ada".into(),
+            committer_email: "ada@example.com".into(),
             commit_time: 0,
-            summary: id.to_string(),
-            body: String::new(),
+            summary: id.into(),
+            body: Box::default(),
         }
     }
 
@@ -580,13 +717,15 @@ mod tests {
     fn snapshot_of(commits: Vec<Commit>, head: &str) -> Snapshot {
         Snapshot {
             head_id: Some(head.to_string()),
-            rows: commits
-                .into_iter()
-                .map(|commit| HistoryRow::Commit {
-                    commit,
-                    labels: Vec::new(),
-                })
-                .collect(),
+            rows: Arc::new(
+                commits
+                    .into_iter()
+                    .map(|commit| HistoryRow::Commit {
+                        commit,
+                        labels: Box::default(),
+                    })
+                    .collect(),
+            ),
             ..Snapshot::default()
         }
     }
@@ -607,7 +746,7 @@ mod tests {
             range.map(|commits| {
                 commits
                     .into_iter()
-                    .map(|commit| commit.id)
+                    .map(|commit| commit.id.to_string())
                     .collect::<Vec<_>>()
             })
         };
@@ -781,6 +920,7 @@ mod tests {
                 target: "a".to_string(),
                 annotated: true,
             }],
+            replacements: Vec::new(),
         };
         let rows = build_rows(
             vec![commit("b", &["a"]), commit("a", &[])],
@@ -825,6 +965,7 @@ mod tests {
                 remote("origin", "review", "b"),
             ],
             tags: vec![tag("1.0.0", true), tag("nightly", false)],
+            replacements: Vec::new(),
         };
         let rows = build_rows(
             vec![commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])],
@@ -879,6 +1020,7 @@ mod tests {
                 target: "a".to_string(),
                 annotated: false,
             }],
+            replacements: Vec::new(),
         };
         let rows = build_rows(
             vec![commit("b", &["a"]), commit("a", &[])],
@@ -936,7 +1078,9 @@ mod tests {
 
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0], HistoryRow::WorkingTree);
-        assert!(matches!(&rows[1], HistoryRow::Stash { commit, .. } if commit.parents == ["a"]));
+        assert!(
+            matches!(&rows[1], HistoryRow::Stash { commit, .. } if *commit.parents == [Arc::from("a")])
+        );
         assert_eq!(rows[2].id(), Some("a"));
     }
 
@@ -985,8 +1129,8 @@ mod tests {
         assert!(!snapshot.has_more);
         assert_eq!(snapshot.status.unstaged.len(), 1);
         let merge = snapshot.rows[1].commit().unwrap();
-        assert_eq!(merge.summary, "Merge feature");
-        assert_eq!(snapshot.head_id.as_deref(), Some(merge.id.as_str()));
+        assert_eq!(&*merge.summary, "Merge feature");
+        assert_eq!(snapshot.head_id.as_deref(), Some(&*merge.id));
         assert_eq!(snapshot.references_containing_head, None);
         assert_eq!(label_names(&snapshot.rows[1]), vec!["main"]);
         assert_eq!(snapshot.row_index(&merge.id), Some(1));
@@ -1019,20 +1163,20 @@ mod tests {
         test.git(&["checkout", "--quiet", "main"]);
         commit_at(&test, "b.txt", "Second", "2026-01-01T11:00:00");
         let lanes = |snapshot: &Snapshot| -> Vec<usize> {
-            snapshot.graph.iter().map(|row| row.lane).collect()
+            snapshot.graph.iter().map(GraphRow::lane).collect()
         };
 
         let clean = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
-        assert_eq!(clean.rows[0].commit().unwrap().summary, "Topic work");
+        assert_eq!(&*clean.rows[0].commit().unwrap().summary, "Topic work");
         assert_eq!(lanes(&clean), vec![1, 0, 0]);
-        assert_eq!(clean.graph[1].incoming, Vec::<usize>::new());
-        assert_eq!(clean.graph[2].incoming, vec![0, 1]);
+        assert_eq!(clean.graph[1].incoming().count(), 0);
+        assert!(clean.graph[2].incoming().eq([0, 1]));
 
         test.write("notes.txt", "draft");
         let changed = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
         assert!(changed.has_working_tree_row());
         assert_eq!(lanes(&changed), vec![0, 1, 0, 0]);
-        assert_eq!(changed.graph[1].passing, vec![0]);
+        assert!(changed.graph[1].passing().eq([0]));
         assert_eq!(changed.lane_count, 2);
     }
 
@@ -1057,7 +1201,7 @@ mod tests {
             assert!(page.has_more && !loaded.has_more);
             assert_eq!(page.rows[..], loaded.rows[..3]);
             assert_eq!(page.graph[..], loaded.graph[..3]);
-            page.graph.iter().map(|row| row.lane).collect()
+            page.graph.iter().map(GraphRow::lane).collect()
         };
 
         assert_eq!(first_page_lanes(&["checkout", "--quiet", "old"]), [1, 2, 2]);
@@ -1087,8 +1231,8 @@ mod tests {
         let loaded = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
 
         assert_eq!(page.graph[..], loaded.graph[..3]);
-        assert_eq!(page.graph[1].outgoing, [1, 0]);
-        assert_eq!(page.graph[2].passing, [0]);
+        assert!(page.graph[1].outgoing().eq([1, 0]));
+        assert!(page.graph[2].passing().eq([0]));
     }
 
     #[test]
@@ -1109,6 +1253,203 @@ mod tests {
         assert_eq!(reload(&snapshot).head_line_tip.as_deref(), Some("known"));
         test.git(&["branch", "other"]);
         assert_eq!(reload(&snapshot).head_line_tip, Some(second));
+    }
+
+    fn shares_the_history(previous: &Snapshot, next: &Snapshot) -> bool {
+        Arc::ptr_eq(&previous.rows, &next.rows) && Arc::ptr_eq(&previous.graph, &next.graph)
+    }
+
+    #[test]
+    fn reuses_the_history_while_only_the_working_tree_changes() {
+        let test = TestRepository::new();
+        commit_at(&test, "a.txt", "First", "2026-01-01T10:00:00");
+        test.git(&["checkout", "--quiet", "-b", "topic"]);
+        commit_at(&test, "topic.txt", "Topic work", "2026-01-01T12:00:00");
+        test.git(&["checkout", "--quiet", "main"]);
+        commit_at(&test, "b.txt", "Second", "2026-01-01T11:00:00");
+        let reload = |snapshot: &Snapshot| {
+            snapshot
+                .reload(&test.repository, 100, RefFilter::default())
+                .unwrap()
+        };
+        let fresh = || Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
+        let lanes = |snapshot: &Snapshot| -> Vec<usize> {
+            snapshot.graph.iter().map(GraphRow::lane).collect()
+        };
+
+        let clean = fresh();
+        let idle = reload(&clean);
+        assert!(shares_the_history(&clean, &idle));
+        assert_eq!(idle, clean);
+
+        test.write("notes.txt", "draft");
+        let edited = reload(&idle);
+        assert!(!shares_the_history(&idle, &edited));
+        assert_eq!(edited, fresh());
+        assert!(edited.has_working_tree_row());
+        assert_eq!(edited.rows[1..], clean.rows[..]);
+        assert_eq!(lanes(&clean), vec![1, 0, 0]);
+        assert_eq!(lanes(&edited), vec![0, 1, 0, 0]);
+
+        test.write("a.txt", "changed");
+        let edited_again = reload(&edited);
+        assert!(shares_the_history(&edited, &edited_again));
+        assert_ne!(edited_again.status, edited.status);
+        assert_eq!(edited_again, fresh());
+
+        test.git(&["checkout", "--quiet", "--", "a.txt"]);
+        std::fs::remove_file(test.repository.root().join("notes.txt")).unwrap();
+        let discarded = reload(&edited_again);
+        assert!(!discarded.has_working_tree_row());
+        assert_eq!(discarded, fresh());
+        assert_eq!(discarded.rows, clean.rows);
+        assert_eq!(discarded.graph, clean.graph);
+    }
+
+    #[test]
+    fn rebuilds_the_history_when_the_head_a_reference_a_stash_the_filter_or_the_limit_changes() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.commit_file("a.txt", "b\n", "Second");
+        test.git(&["remote", "add", "origin", "/nowhere"]);
+        let first = first.as_str();
+        let rebuilt = |previous: Snapshot, change: &[&[&str]], limit: usize, filter: &RefFilter| {
+            for arguments in change {
+                test.git(arguments);
+            }
+            let reloaded = previous
+                .reload(&test.repository, limit, filter.clone())
+                .unwrap();
+            let fresh = Snapshot::load(&test.repository, limit, filter.clone()).unwrap();
+            assert!(!shares_the_history(&previous, &reloaded), "{change:?}");
+            assert_eq!(reloaded, fresh, "{change:?}");
+            reloaded
+        };
+        let all = RefFilter::default();
+        let mut hidden = RefFilter::default();
+        hidden.toggle_hidden("refs/heads/topic");
+        let mut snapshot = Snapshot::load(&test.repository, 100, all.clone()).unwrap();
+
+        snapshot = rebuilt(
+            snapshot,
+            &[&["commit", "--quiet", "--allow-empty", "-m", "Third"]],
+            100,
+            &all,
+        );
+        snapshot = rebuilt(
+            snapshot,
+            &[&[
+                "commit",
+                "--quiet",
+                "--amend",
+                "--allow-empty",
+                "-m",
+                "Amended",
+            ]],
+            100,
+            &all,
+        );
+        snapshot = rebuilt(snapshot, &[&["branch", "topic", first]], 100, &all);
+        snapshot = rebuilt(
+            snapshot,
+            &[&["branch", "--force", "topic", "HEAD"]],
+            100,
+            &all,
+        );
+        snapshot = rebuilt(snapshot, &[], 100, &hidden);
+        snapshot = rebuilt(snapshot, &[], 100, &all);
+        snapshot = rebuilt(
+            snapshot,
+            &[&["branch", "--delete", "--force", "topic"]],
+            100,
+            &all,
+        );
+        snapshot = rebuilt(snapshot, &[&["tag", "1.0.0", first]], 100, &all);
+        snapshot = rebuilt(snapshot, &[&["tag", "--force", "1.0.0", "HEAD"]], 100, &all);
+        snapshot = rebuilt(snapshot, &[&["tag", "--delete", "1.0.0"]], 100, &all);
+        snapshot = rebuilt(
+            snapshot,
+            &[&["update-ref", "refs/remotes/origin/main", first]],
+            100,
+            &all,
+        );
+        snapshot = rebuilt(
+            snapshot,
+            &[&["update-ref", "refs/remotes/origin/main", "HEAD"]],
+            100,
+            &all,
+        );
+        snapshot = rebuilt(snapshot, &[&["checkout", "--quiet", "--detach"]], 100, &all);
+        snapshot = rebuilt(snapshot, &[&["checkout", "--quiet", first]], 100, &all);
+        snapshot = rebuilt(snapshot, &[&["checkout", "--quiet", "main"]], 100, &all);
+        snapshot = rebuilt(snapshot, &[], 2, &all);
+        assert!(snapshot.has_more);
+        snapshot = rebuilt(snapshot, &[], 100, &all);
+        test.write("a.txt", "draft\n");
+        snapshot = rebuilt(snapshot, &[&["stash", "push", "--quiet"]], 100, &all);
+        assert!(matches!(snapshot.rows[0], HistoryRow::Stash { .. }));
+        test.write("a.txt", "second draft\n");
+        snapshot = rebuilt(snapshot, &[&["stash", "push", "--quiet"]], 100, &all);
+        snapshot = rebuilt(snapshot, &[&["stash", "drop", "--quiet"]], 100, &all);
+        snapshot = rebuilt(snapshot, &[&["stash", "pop", "--quiet"]], 100, &all);
+        assert!(snapshot.has_working_tree_row());
+        assert!(snapshot.stashes.is_empty());
+    }
+
+    #[test]
+    fn rebuilds_the_history_when_the_shallow_boundary_or_a_replacement_changes() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let second = test.commit_file("a.txt", "b\n", "Second");
+        test.commit_file("a.txt", "c\n", "Third");
+        let shallow_file = test.repository.git_directory().join("shallow");
+        let rebuilt = |previous: &Snapshot| {
+            let reloaded = previous
+                .reload(&test.repository, 100, RefFilter::default())
+                .unwrap();
+            let fresh = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
+            assert!(!shares_the_history(previous, &reloaded));
+            assert_eq!(reloaded, fresh);
+            reloaded
+        };
+
+        std::fs::write(&shallow_file, format!("{second}\n")).unwrap();
+        let shallow = Snapshot::load(&test.repository, 100, RefFilter::default()).unwrap();
+        assert_eq!(shallow.rows.len(), 2);
+        std::fs::remove_file(&shallow_file).unwrap();
+        let deepened = rebuilt(&shallow);
+        assert_eq!(deepened.rows.len(), 3);
+        assert_eq!(deepened.references, shallow.references);
+        assert_eq!(deepened.head_id, shallow.head_id);
+
+        test.git(&["replace", "--graft", &second]);
+        let grafted = rebuilt(&deepened);
+        assert_eq!(grafted.rows.len(), 2);
+        test.git(&["replace", "--delete", &second]);
+        let restored = rebuilt(&grafted);
+        assert_eq!(restored.rows.len(), 3);
+    }
+
+    #[test]
+    fn a_cancelled_reload_stops_before_it_runs_git() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        let cancellation = Cancellation::default();
+        let running = Snapshot::default()
+            .reload_unless_cancelled(&test.repository, 100, RefFilter::default(), &cancellation)
+            .unwrap();
+        assert!(running.is_some());
+
+        cancellation.cancel();
+        std::fs::remove_dir_all(test.repository.git_directory()).unwrap();
+        let cancelled = Snapshot::default().reload_unless_cancelled(
+            &test.repository,
+            100,
+            RefFilter::default(),
+            &cancellation,
+        );
+
+        assert!(matches!(cancelled, Ok(None)));
     }
 
     #[test]
@@ -1214,7 +1555,7 @@ mod tests {
                 .rows
                 .iter()
                 .filter_map(HistoryRow::commit)
-                .map(|commit| commit.summary.clone())
+                .map(|commit| commit.summary.to_string())
                 .collect()
         };
         let mut filter = RefFilter::default();
@@ -1302,5 +1643,186 @@ mod tests {
             HistoryRow::Stash { stash, .. } if stash.message.ends_with("Work in progress")
         ));
         assert_eq!(snapshot.lane_count, 1);
+    }
+
+    fn generate_history(test: &TestRepository) -> Vec<String> {
+        let branches = ["main", "one", "two", "three", "four"];
+        let mut seed: u64 = 7;
+        let mut pick = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % bound
+        };
+        let mut ids = Vec::new();
+        commit_at(test, "main.txt", "Base", "1767225600 +0000");
+        for branch in &branches[1..] {
+            test.git(&["branch", branch]);
+        }
+        for step in 0..48 {
+            let skew = if pick(4) == 0 { 5400 } else { 0 };
+            let time = format!("{} +0000", 1_767_229_200 + step * 60 - skew);
+            let branch = branches[pick(branches.len())];
+            let other = branches[pick(branches.len())];
+            let third = branches[pick(branches.len())];
+            test.git(&["checkout", "--quiet", branch]);
+            match pick(6) {
+                0 if other != branch => {
+                    let merge = ["merge", "--quiet", "--no-ff", "--no-edit", other];
+                    git_at(test, &time, &merge);
+                }
+                1 if other != branch && third != branch && third != other => {
+                    let octopus = ["merge", "--quiet", "--no-ff", "--no-edit", other, third];
+                    git_at(test, &time, &octopus);
+                }
+                _ => commit_at(
+                    test,
+                    &format!("{branch}.txt"),
+                    &format!("{branch} {step}"),
+                    &time,
+                ),
+            }
+            ids.push(test.repository.head_id().unwrap());
+        }
+        test.git(&["checkout", "--quiet", "main"]);
+        test.git(&["tag", "1.0.0", &ids[20]]);
+        test.write("main.txt", "draft");
+        test.write("untracked.txt", "new");
+        test.git(&["stash", "push", "--quiet", "--include-untracked"]);
+        ids
+    }
+
+    fn assert_pages_match_full_loads(test: &TestRepository, filter: &RefFilter) -> usize {
+        let full = |limit| Snapshot::load(&test.repository, limit, filter.clone()).unwrap();
+        let mut deepest = 0;
+        for page in [2, 5, 13] {
+            let mut limit = page;
+            let mut snapshot = full(limit);
+            while snapshot.has_more {
+                limit += page;
+                snapshot = snapshot
+                    .reload(&test.repository, limit, filter.clone())
+                    .unwrap();
+                assert_eq!(snapshot, full(limit), "page {page}, limit {limit}");
+            }
+            let beyond = snapshot
+                .reload(&test.repository, limit + page, filter.clone())
+                .unwrap();
+            assert!(Arc::ptr_eq(&beyond.rows, &snapshot.rows));
+            assert_eq!(beyond, full(limit + page));
+            deepest = deepest.max(snapshot.rows.len());
+        }
+        deepest
+    }
+
+    #[test]
+    fn loads_the_history_page_by_page_as_a_full_load_would() {
+        let test = TestRepository::new();
+        let ids = generate_history(&test);
+        let all = RefFilter::default();
+        let mut hidden = RefFilter::default();
+        hidden.toggle_hidden("refs/heads/two");
+        let mut solo = RefFilter::default();
+        solo.toggle_solo("refs/heads/three");
+
+        let loaded = Snapshot::load(&test.repository, 1000, all.clone()).unwrap();
+        assert!(loaded.graph.iter().any(|row| row.outgoing().count() > 2));
+        assert!(loaded.lane_count > 2);
+        assert!(matches!(loaded.rows[0], HistoryRow::Stash { .. }));
+
+        assert_eq!(
+            assert_pages_match_full_loads(&test, &all),
+            loaded.rows.len()
+        );
+        assert_pages_match_full_loads(&test, &hidden);
+        assert_pages_match_full_loads(&test, &solo);
+        test.write("notes.txt", "draft");
+        assert_pages_match_full_loads(&test, &all);
+        test.git(&["checkout", "--quiet", "--detach", &ids[3]]);
+        assert_pages_match_full_loads(&test, &all);
+        test.git(&["checkout", "--quiet", "--detach", &ids[40]]);
+        assert_pages_match_full_loads(&test, &hidden);
+    }
+
+    #[test]
+    fn shares_each_id_and_identity_across_the_loaded_pages() {
+        let test = TestRepository::new();
+        generate_history(&test);
+        let all = RefFilter::default();
+        let mut limit = 3;
+        let mut snapshot = Snapshot::load(&test.repository, limit, all.clone()).unwrap();
+        while snapshot.has_more {
+            limit += 3;
+            snapshot = snapshot
+                .reload(&test.repository, limit, all.clone())
+                .unwrap();
+        }
+        let commits: Vec<&Commit> = snapshot
+            .rows
+            .iter()
+            .filter_map(HistoryRow::commit)
+            .collect();
+        let ids: HashMap<&str, &Arc<str>> = commits
+            .iter()
+            .map(|commit| (&*commit.id, &commit.id))
+            .collect();
+        let mut identities: HashMap<&str, &Arc<str>> = HashMap::new();
+        let mut shared_parents = 0;
+
+        assert!(commits.len() > 40);
+        for commit in &commits {
+            for parent in &commit.parents {
+                if let Some(id) = ids.get(&**parent) {
+                    assert!(Arc::ptr_eq(parent, id), "parent {parent}");
+                    shared_parents += 1;
+                }
+            }
+            for identity in [
+                &commit.author_name,
+                &commit.author_email,
+                &commit.committer_name,
+                &commit.committer_email,
+            ] {
+                let first = *identities.entry(identity).or_insert(identity);
+                assert!(Arc::ptr_eq(identity, first), "identity {identity}");
+            }
+        }
+        assert!(shared_parents >= commits.len() - 1);
+    }
+
+    #[test]
+    fn appends_the_next_page_until_the_history_or_the_working_tree_changes() {
+        let test = TestRepository::new();
+        let ids = generate_history(&test);
+        let all = RefFilter::default();
+        let summary = |snapshot: &Snapshot, index: usize| -> String {
+            snapshot.rows[index].commit().unwrap().summary.to_string()
+        };
+        let mut first = Snapshot::load(&test.repository, 4, all.clone()).unwrap();
+        let fresh = |limit| Snapshot::load(&test.repository, limit, all.clone()).unwrap();
+        let original = summary(&first, 1);
+        if let HistoryRow::Commit { commit, .. } = &mut Arc::make_mut(&mut first.rows)[1] {
+            commit.summary = "known".into();
+        }
+        let row = &mut Arc::make_mut(&mut first.graph)[1];
+        *row = GraphRow::new(row.lane(), &[42], &[], &[]);
+
+        let next = first.reload(&test.repository, 8, all.clone()).unwrap();
+        assert_eq!(summary(&next, 1), "known");
+        assert!(next.graph[1].passing().eq([42]));
+        assert_eq!(next.rows[2..], fresh(8).rows[2..]);
+        assert_eq!(next.graph[2..], fresh(8).graph[2..]);
+        assert_eq!(next.lanes, fresh(8).lanes);
+
+        test.write("main.txt", "edited");
+        let edited = next.reload(&test.repository, 12, all.clone()).unwrap();
+        assert!(edited.has_working_tree_row());
+        assert_eq!(summary(&edited, 2), "known");
+        assert_eq!(edited.graph, fresh(12).graph);
+
+        test.git(&["branch", "moved", &ids[0]]);
+        let moved = edited.reload(&test.repository, 16, all.clone()).unwrap();
+        assert_eq!(summary(&moved, 2), original);
+        assert_eq!(moved, fresh(16));
     }
 }

@@ -6,7 +6,13 @@ use gpui_kit::{
     AppContext, ClipboardItem, Context, DevicePixels, Image, RenderImage, SvgRenderer, SvgSize,
     Task, size,
 };
-use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{
+    DynamicImage, Frame, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, Limits, Pixel,
+    RgbaImage,
+};
+use pic_scale::{
+    ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
+};
 
 use crate::brand::APP_ID;
 use crate::file_kind::{FileKind, format_size};
@@ -20,6 +26,7 @@ use crate::system_clipboard::{put_file, put_image};
 use super::{DiffSource, RepositoryStore, StoreEvent};
 
 const IMAGE_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+const DOWNSCALING: ResamplingFunction = ResamplingFunction::Lanczos3;
 const STASH_UNTRACKED_PARENT: usize = 2;
 const COPY_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -97,7 +104,8 @@ fn put_file(_: &std::path::Path) -> Result<(), String> {
 pub(super) struct PreviewLimits {
     bytes: u64,
     pixels: u64,
-    texture_side: u32,
+    image_side: u32,
+    drawing_side: u32,
     pages: usize,
 }
 
@@ -105,7 +113,8 @@ impl PreviewLimits {
     pub(super) const DEFAULT: Self = Self {
         bytes: 64 * 1024 * 1024,
         pixels: 50_000_000,
-        texture_side: 3072,
+        image_side: 2048,
+        drawing_side: 3072,
         pages: 1000,
     };
 }
@@ -292,8 +301,8 @@ impl PreviewVersions {
     }
 }
 
-fn first_parent(parents: &[String]) -> Option<&str> {
-    parents.first().map(String::as_str)
+fn first_parent(parents: &[impl AsRef<str>]) -> Option<&str> {
+    parents.first().map(AsRef::as_ref)
 }
 
 fn has_before(change: &FileChange) -> bool {
@@ -331,7 +340,7 @@ fn read_image(
     bytes: &[u8],
     format: ImageFormat,
     limits: PreviewLimits,
-) -> image::ImageResult<Option<PreviewImage>> {
+) -> Result<Option<PreviewImage>, Box<dyn std::error::Error>> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut decoding = Limits::default();
     decoding.max_alloc = Some(IMAGE_MEMORY_LIMIT);
@@ -345,10 +354,7 @@ fn read_image(
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
-    if width.max(height) > limits.texture_side {
-        image = image.thumbnail(limits.texture_side, limits.texture_side);
-    }
-    let mut pixels = image.into_rgba8();
+    let mut pixels = downscale(image, shown_size(width, height, limits.image_side))?;
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -357,6 +363,92 @@ fn read_image(
         width,
         height,
     }))
+}
+
+fn shown_size(width: u32, height: u32, longest_side: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= longest_side {
+        return (width, height);
+    }
+    let scale = f64::from(longest_side) / f64::from(longest);
+    let scaled = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+    (scaled(width), scaled(height))
+}
+
+fn downscale(image: DynamicImage, (width, height): (u32, u32)) -> Result<RgbaImage, PicScaleError> {
+    if (image.width(), image.height()) == (width, height) {
+        return Ok(image.into_rgba8());
+    }
+    let source = ImageSize::new(image.width() as usize, image.height() as usize);
+    let target = ImageSize::new(width as usize, height as usize);
+    let scaler = Scaler::new(DOWNSCALING);
+    let sixteen_bits = u16::BITS as usize;
+    let shown: DynamicImage = match image {
+        DynamicImage::ImageLuma8(pixels) => {
+            resample(&pixels, &*scaler.plan_planar_resampling(source, target)?)?.into()
+        }
+        DynamicImage::ImageLumaA8(pixels) => resample(
+            &pixels,
+            &*scaler.plan_gray_alpha_resampling(source, target, true)?,
+        )?
+        .into(),
+        DynamicImage::ImageRgb8(pixels) => {
+            resample(&pixels, &*scaler.plan_rgb_resampling(source, target)?)?.into()
+        }
+        DynamicImage::ImageRgba8(pixels) => resample(
+            &pixels,
+            &*scaler.plan_rgba_resampling(source, target, true)?,
+        )?
+        .into(),
+        DynamicImage::ImageLuma16(pixels) => resample(
+            &pixels,
+            &*scaler.plan_planar_resampling16(source, target, sixteen_bits)?,
+        )?
+        .into(),
+        DynamicImage::ImageLumaA16(pixels) => resample(
+            &pixels,
+            &*scaler.plan_gray_alpha_resampling16(source, target, true, sixteen_bits)?,
+        )?
+        .into(),
+        DynamicImage::ImageRgb16(pixels) => resample(
+            &pixels,
+            &*scaler.plan_rgb_resampling16(source, target, sixteen_bits)?,
+        )?
+        .into(),
+        DynamicImage::ImageRgba16(pixels) => resample(
+            &pixels,
+            &*scaler.plan_rgba_resampling16(source, target, true, sixteen_bits)?,
+        )?
+        .into(),
+        DynamicImage::ImageRgb32F(pixels) => {
+            resample(&pixels, &*scaler.plan_rgb_resampling_f32(source, target)?)?.into()
+        }
+        DynamicImage::ImageRgba32F(pixels) => resample(
+            &pixels,
+            &*scaler.plan_rgba_resampling_f32(source, target, true)?,
+        )?
+        .into(),
+        other => other.thumbnail_exact(width, height),
+    };
+    Ok(shown.into_rgba8())
+}
+
+fn resample<P: Pixel, const N: usize>(
+    pixels: &ImageBuffer<P, Vec<P::Subpixel>>,
+    plan: &Resampling<P::Subpixel, N>,
+) -> Result<ImageBuffer<P, Vec<P::Subpixel>>, PicScaleError>
+where
+    P::Subpixel: std::fmt::Debug,
+{
+    let (source, target) = (plan.source_size(), plan.target_size());
+    let mut shown = ImageBuffer::new(target.width as u32, target.height as u32);
+    let mut store = ImageStoreMut::from_slice(&mut shown, target.width, target.height)?;
+    store.bit_depth = 8 * size_of::<P::Subpixel>();
+    plan.resample(
+        &ImageStore::from_slice(pixels, source.width, source.height)?,
+        &mut store,
+    )?;
+    Ok(shown)
 }
 
 fn decode_drawing(
@@ -369,7 +461,7 @@ fn decode_drawing(
         Err(error) => return unreadable_image(error),
     };
     let (width, height) = (natural.width(), natural.height());
-    let scale = (limits.texture_side as f32 / width.max(height)).min(2.);
+    let scale = (limits.drawing_side as f32 / width.max(height)).min(2.);
     let target = size(
         DevicePixels((width * scale).round().max(1.) as i32),
         DevicePixels((height * scale).round().max(1.) as i32),
@@ -559,6 +651,7 @@ impl RepositoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::SharedStrings;
     use crate::git::test_support::TestRepository;
     use crate::pdf::sample;
 
@@ -573,13 +666,21 @@ mod tests {
         }
     }
 
-    fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
-        let image = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
+    fn encoded(image: impl Into<DynamicImage>) -> Vec<u8> {
         let mut bytes = Vec::new();
         image
+            .into()
             .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
             .unwrap();
         bytes
+    }
+
+    fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        encoded(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba(color),
+        ))
     }
 
     fn commit_bytes(test: &TestRepository, path: &str, content: &[u8], message: &str) -> Commit {
@@ -591,7 +692,7 @@ mod tests {
 
     fn head_commit(test: &TestRepository, revision: &str) -> Commit {
         test.repository
-            .log(&[revision.to_string()], 1)
+            .log(&[revision.to_string()], 0, 1, &mut SharedStrings::default())
             .unwrap()
             .remove(0)
     }
@@ -624,7 +725,7 @@ mod tests {
     fn in_commit(change: &FileChange, commit: &Commit) -> Option<PreviewVersions> {
         PreviewVersions::of(
             change,
-            &DiffSource::Commit(commit.id.clone()),
+            &DiffSource::Commit(commit.id.to_string()),
             Some(commit),
             None,
             None,
@@ -863,7 +964,7 @@ mod tests {
             ..PreviewLimits::DEFAULT
         };
         let small_texture = PreviewLimits {
-            texture_side: 16,
+            image_side: 16,
             ..PreviewLimits::DEFAULT
         };
 
@@ -890,6 +991,125 @@ mod tests {
         assert_eq!(
             scaled.image.size(0),
             size(DevicePixels(16), DevicePixels(16))
+        );
+    }
+
+    #[test]
+    fn fits_the_longest_side_and_keeps_the_aspect_ratio() {
+        assert_eq!(shown_size(6000, 4000, 2048), (2048, 1365));
+        assert_eq!(shown_size(4000, 6000, 2048), (1365, 2048));
+        assert_eq!(shown_size(3000, 3000, 2048), (2048, 2048));
+        assert_eq!(shown_size(2049, 1025, 2048), (2048, 1024));
+        assert_eq!(shown_size(20000, 3, 2048), (2048, 1));
+        assert_eq!(shown_size(2048, 1536, 2048), (2048, 1536));
+        assert_eq!(shown_size(640, 480, 2048), (640, 480));
+    }
+
+    #[test]
+    fn downscales_large_images_without_darkening_their_colors() {
+        let limits = PreviewLimits {
+            image_side: 32,
+            ..PreviewLimits::DEFAULT
+        };
+        let read = |image: DynamicImage| {
+            read_image(&encoded(image), ImageFormat::Png, limits)
+                .unwrap()
+                .expect("the image is shown")
+        };
+        let pixels = |image: &PreviewImage| -> Vec<[u8; 4]> {
+            image.image.as_bytes(0).unwrap().as_chunks::<4>().0.to_vec()
+        };
+
+        let opaque = read(image::RgbImage::from_pixel(96, 48, image::Rgb([10, 200, 30])).into());
+        let cut_out = read(
+            image::RgbaImage::from_fn(48, 96, |_, y| {
+                image::Rgba(if y < 48 { [255; 4] } else { [0; 4] })
+            })
+            .into(),
+        );
+
+        assert_eq!((opaque.width, opaque.height), (96, 48));
+        assert_eq!(
+            opaque.image.size(0),
+            size(DevicePixels(32), DevicePixels(16))
+        );
+        assert!(
+            pixels(&opaque)
+                .iter()
+                .all(|pixel| *pixel == [30, 200, 10, 255])
+        );
+        assert_eq!((cut_out.width, cut_out.height), (48, 96));
+        assert_eq!(
+            cut_out.image.size(0),
+            size(DevicePixels(16), DevicePixels(32))
+        );
+        let edge: Vec<[u8; 4]> = pixels(&cut_out)
+            .into_iter()
+            .filter(|pixel| (1..255).contains(&pixel[3]))
+            .collect();
+        assert!(!edge.is_empty());
+        assert!(
+            edge.iter()
+                .flat_map(|pixel| &pixel[..3])
+                .all(|channel| *channel >= 250)
+        );
+    }
+
+    #[test]
+    fn downscales_every_pixel_type_in_its_own_depth() {
+        let source = DynamicImage::from(image::RgbaImage::from_pixel(
+            96,
+            48,
+            image::Rgba([10, 200, 30, 128]),
+        ));
+        let pixel_types: Vec<DynamicImage> = vec![
+            source.to_luma8().into(),
+            source.to_luma_alpha8().into(),
+            source.to_rgb8().into(),
+            source.to_rgba8().into(),
+            source.to_luma16().into(),
+            source.to_luma_alpha16().into(),
+            source.to_rgb16().into(),
+            source.to_rgba16().into(),
+            source.to_rgb32f().into(),
+            source.to_rgba32f().into(),
+        ];
+
+        for image in pixel_types {
+            let color = image.color();
+            let expected = image.to_rgba8().get_pixel(0, 0).0;
+            let shown = downscale(image, (32, 16)).unwrap();
+
+            assert_eq!(shown.dimensions(), (32, 16), "{color:?}");
+            assert!(
+                shown.pixels().all(|pixel| pixel
+                    .0
+                    .iter()
+                    .zip(expected)
+                    .all(|(channel, wanted)| channel.abs_diff(wanted) <= 2)),
+                "{color:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_large_drawings_sharper_than_images() {
+        let test = TestRepository::new();
+        let drawing = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="100"><rect width="1500" height="100" fill="#08f"/></svg>"##;
+        let commit = commit_bytes(&test, "banner.svg", drawing, "Add the banner");
+
+        let preview = load(
+            &test,
+            in_commit(&change("banner.svg", None, ChangeKind::Added), &commit),
+        );
+
+        let PreviewContent::Image(banner) = &preview.after.as_ref().unwrap().content else {
+            panic!("the drawing is shown");
+        };
+        assert_eq!((banner.width, banner.height), (1500, 100));
+        assert_eq!(
+            banner.image.size(0),
+            size(DevicePixels(3000), DevicePixels(200))
         );
     }
 

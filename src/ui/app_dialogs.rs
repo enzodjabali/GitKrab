@@ -9,8 +9,8 @@ use gpui_kit::{App, IntoElement, ParentElement, Styled, Window, div, px};
 use crate::actions::SHORTCUTS;
 use crate::brand::{APP_NAME, PUBLISHER, logo};
 use crate::settings::{Appearance, SettingsStore};
-use crate::theme::{Palette, set_appearance};
-use crate::ui::dialog::TitleWithClose;
+use crate::theme::{Palette, apply_appearance};
+use crate::ui::dialog::{TitleWithClose, open_dialog};
 use crate::ui::profile_menu::open_manage_profiles_dialog;
 use crate::ui::segmented::SegmentedControl;
 use crate::version::VERSION;
@@ -19,6 +19,11 @@ const DIALOG_WIDTH: f32 = 480.;
 const ABOUT_LOGO_SIZE: f32 = 96.;
 const PREFERENCES_WIDTH: f32 = 600.;
 const SHORTCUTS_HEIGHT: f32 = 420.;
+const APPEARANCE_CHOICES: [(Appearance, &str); 3] = [
+    (Appearance::System, "System"),
+    (Appearance::Dark, "Dark"),
+    (Appearance::Light, "Light"),
+];
 const AUTO_FETCH_CHOICES: [(u32, &str); 5] = [
     (0, "Off"),
     (1, "1 min"),
@@ -61,12 +66,12 @@ fn setting(
 }
 
 pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
+    open_dialog(window, cx, |dialog, _, cx| {
         let palette = Palette::of(cx);
         let preferences = SettingsStore::preferences(cx).clone();
-        let appearance = [(Appearance::Dark, "Dark"), (Appearance::Light, "Light")]
-            .into_iter()
-            .fold(SegmentedControl::new(), |control, (choice, label)| {
+        let appearance = APPEARANCE_CHOICES.into_iter().fold(
+            SegmentedControl::new(),
+            |control, (choice, label)| {
                 control.segment_named(
                     label.to_string(),
                     preferences.appearance == choice,
@@ -74,10 +79,11 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
                         SettingsStore::update_preferences(cx, |preferences| {
                             preferences.appearance = choice;
                         });
-                        set_appearance(choice, cx);
+                        apply_appearance(cx);
                     },
                 )
-            });
+            },
+        );
         let auto_fetch = AUTO_FETCH_CHOICES.into_iter().fold(
             SegmentedControl::new(),
             |control, (minutes, label)| {
@@ -109,7 +115,7 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
                     .gap_5()
                     .child(setting(
                         "Appearance",
-                        "The colors used by the whole application.",
+                        "The colors used by the whole application. System follows the light or dark mode of the operating system.",
                         appearance,
                         &palette,
                     ))
@@ -140,7 +146,7 @@ pub fn open_preferences_dialog(window: &mut Window, cx: &mut App) {
 }
 
 pub fn open_shortcuts_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
+    open_dialog(window, cx, |dialog, _, cx| {
         let palette = Palette::of(cx);
         let rows = SHORTCUTS.iter().map(|shortcut| {
             h_flex()
@@ -167,7 +173,7 @@ pub fn open_shortcuts_dialog(window: &mut Window, cx: &mut App) {
 }
 
 pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, window, cx| {
+    open_dialog(window, cx, |dialog, window, cx| {
         let palette = Palette::of(cx);
         dialog
             .title_with_close("About")
@@ -177,7 +183,7 @@ pub fn open_about_dialog(window: &mut Window, cx: &mut App) {
                     .gap_1()
                     .items_center()
                     .py_4()
-                    .child(logo(px(ABOUT_LOGO_SIZE), window))
+                    .children(logo(px(ABOUT_LOGO_SIZE), window))
                     .child(
                         div()
                             .pt_2()

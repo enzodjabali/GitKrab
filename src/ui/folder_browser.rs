@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     PathPromptOptions, Render, StatefulInteractiveElement, Styled, Window, div, px,
@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::git::SaveTarget;
 use crate::theme::Palette;
-use crate::ui::dialog::{TitleWithClose, confirm_footer};
+use crate::ui::dialog::{TitleWithClose, confirm_footer, open_dialog};
 
 const DIALOG_WIDTH: f32 = 520.;
 const LIST_HEIGHT: f32 = 320.;
@@ -122,7 +122,7 @@ fn open_folder_browser(
     cx: &mut App,
 ) {
     let browser = cx.new(|cx| FolderBrowser::new(start, files, window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    open_dialog(window, cx, move |dialog, _, _| {
         let browser_to_confirm = browser.clone();
         let on_picked = on_picked.clone();
         dialog

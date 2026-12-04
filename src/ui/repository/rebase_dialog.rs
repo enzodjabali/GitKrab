@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -12,7 +12,7 @@ use gpui_kit::{
 use crate::git::{Commit, RebaseAction, RebaseStep};
 use crate::theme::Palette;
 use crate::ui::clickable::Clickable;
-use crate::ui::dialog::{TitleWithClose, confirm_footer};
+use crate::ui::dialog::{TitleWithClose, confirm_footer, open_dialog};
 use crate::ui::repository::store::RepositoryStore;
 use crate::ui::segmented::SegmentedControl;
 
@@ -120,7 +120,7 @@ impl RebasePlan {
                     _ => String::new(),
                 };
                 Ok(RebaseStep {
-                    commit: row.commit.id.clone(),
+                    commit: row.commit.id.to_string(),
                     action: row.action,
                     message,
                 })
@@ -192,7 +192,7 @@ impl RebasePlan {
                                 palette.text_strong
                             })
                             .when(dropped, |summary| summary.line_through())
-                            .child(row.commit.summary.clone()),
+                            .child(SharedString::from(&*row.commit.summary)),
                     )
                     .child(mover("move-up", IconName::ChevronUp, index.checked_sub(1)))
                     .child(mover("move-down", IconName::ChevronDown, below)),
@@ -281,14 +281,14 @@ pub fn open_rebase_dialog(
     };
     let base = commits
         .first()
-        .and_then(|commit| commit.parents.first().cloned());
+        .and_then(|commit| commit.parents.first().map(ToString::to_string));
     let planned_head = state.snapshot().head_id.clone();
     let rewrites_pushed_commits = state
         .current_branch()
         .is_some_and(|branch| branch.upstream.is_some() && commits.len() > branch.ahead);
     let plan = cx.new(|_| RebasePlan::new(commits, rewrites_pushed_commits));
 
-    window.open_dialog(cx, move |dialog, _, _| {
+    open_dialog(window, cx, move |dialog, _, _| {
         let submitted = plan.clone();
         let store = store.clone();
         let base = base.clone();

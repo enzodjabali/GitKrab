@@ -168,6 +168,7 @@ fn is_valid_reference(reference: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::SharedStrings;
     use crate::git::test_support::TestRepository;
 
     #[test]
@@ -192,10 +193,10 @@ mod tests {
 
     fn summaries(repository: &Repository) -> Vec<String> {
         repository
-            .log(&["HEAD".to_string()], 10)
+            .log(&["HEAD".to_string()], 0, 10, &mut SharedStrings::default())
             .unwrap()
             .into_iter()
-            .map(|commit| commit.summary)
+            .map(|commit| commit.summary.into_string())
             .collect()
     }
 

@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::form::{field, v_form};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{WindowExt, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render, SharedString,
     Styled, Window, div, px,
@@ -12,7 +12,8 @@ use gpui_kit::{
 use crate::git::{Branch, Remote, Repository};
 use crate::theme::Palette;
 use crate::ui::dialog::{
-    TextPrompt, TitleWithClose, confirm_footer, destructive_footer, open_text_prompt,
+    TextPrompt, TitleWithClose, confirm_footer, destructive_footer, open_alert_dialog, open_dialog,
+    open_text_prompt,
 };
 use crate::ui::repository::store::{PushTarget, RepositoryStore};
 use crate::ui::segmented::SegmentedControl;
@@ -216,7 +217,7 @@ fn open_upstream_form(
     });
     let needs_focus = Cell::new(true);
     let on_submit = Rc::new(on_submit);
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         if needs_focus.replace(false) {
             form.read(cx)
                 .remote_branch
@@ -427,7 +428,7 @@ pub fn confirm(
     on_confirm: impl Fn(&mut App) + 'static,
 ) {
     let on_confirm = Rc::new(on_confirm);
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    open_alert_dialog(window, cx, move |alert, _, _| {
         let on_confirm = on_confirm.clone();
         alert
             .title(title)
@@ -450,7 +451,7 @@ fn open_pair_dialog(
 ) {
     let needs_focus = Cell::new(true);
     let on_submit = Rc::new(on_submit);
-    window.open_dialog(cx, move |dialog, window, cx| {
+    open_dialog(window, cx, move |dialog, window, cx| {
         if needs_focus.replace(false) {
             form.read(cx).first.focus_handle(cx).focus(window, cx);
         }

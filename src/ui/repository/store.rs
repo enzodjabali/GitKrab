@@ -13,10 +13,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::{AppContext, Context, EventEmitter, SharedString};
+use gpui_kit::{AppContext, Context, EventEmitter, SharedString, Task};
 
 use crate::git::{Commit, Repository, Stash, Tag};
-use crate::history::{HistoryRow, RefFilter, Snapshot};
+use crate::history::{Cancellation, HistoryRow, RefFilter, Snapshot};
+use crate::memory;
 use crate::undo::UndoableAction;
 
 pub use diff::{DiffSource, OpenedDiff};
@@ -82,6 +83,17 @@ impl SnapshotRevisions {
     }
 }
 
+struct Reload {
+    cancellation: Cancellation,
+    _task: Task<()>,
+}
+
+impl Drop for Reload {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+    }
+}
+
 pub struct RepositoryStore {
     repository: Repository,
     snapshot: Arc<Snapshot>,
@@ -89,7 +101,7 @@ pub struct RepositoryStore {
     selection: Selection,
     commit_limit: usize,
     loading: bool,
-    generation: usize,
+    reloading: Option<Reload>,
     commit_files: CommitFiles,
     commit_changes_revision: usize,
     opened_diff: Option<OpenedDiff>,
@@ -121,7 +133,7 @@ impl RepositoryStore {
             selection: Selection::Nothing,
             commit_limit: INITIAL_COMMIT_LIMIT,
             loading: false,
-            generation: 0,
+            reloading: None,
             commit_files: CommitFiles::default(),
             commit_changes_revision: 0,
             opened_diff: None,
@@ -168,6 +180,10 @@ impl RepositoryStore {
         &self.snapshot
     }
 
+    pub fn shared_snapshot(&self) -> &Arc<Snapshot> {
+        &self.snapshot
+    }
+
     pub fn snapshot_revisions(&self) -> SnapshotRevisions {
         self.snapshot_revisions
     }
@@ -181,22 +197,24 @@ impl RepositoryStore {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
         self.loading = true;
-        let generation = self.generation;
         let repository = self.repository.clone();
         let limit = self.commit_limit;
         let filter = self.ref_filter.clone();
         let previous = self.snapshot.clone();
-        cx.spawn(async move |store, cx| {
+        let cancellation = Cancellation::default();
+        let reload_cancellation = cancellation.clone();
+        let task = cx.spawn(async move |store, cx| {
             let loaded = cx
-                .background_spawn(async move { previous.reload(&repository, limit, filter) })
+                .background_spawn(async move {
+                    previous.reload_unless_cancelled(&repository, limit, filter, &cancellation)
+                })
                 .await;
+            let Some(loaded) = loaded.transpose() else {
+                return;
+            };
             store
                 .update(cx, |store, cx| {
-                    if store.generation != generation {
-                        return;
-                    }
                     store.loading = false;
                     let changed = match loaded {
                         Ok(snapshot) if snapshot == *store.snapshot => {
@@ -208,6 +226,7 @@ impl RepositoryStore {
                         Ok(snapshot) => {
                             let head_moved = snapshot.head_id != store.snapshot.head_id;
                             store.apply(snapshot);
+                            memory::return_freed_memory(cx);
                             store.load_commit_changes(cx);
                             store.follow_opened_file(head_moved, cx);
                             true
@@ -225,8 +244,11 @@ impl RepositoryStore {
                     }
                 })
                 .ok();
-        })
-        .detach();
+        });
+        self.reloading = Some(Reload {
+            cancellation: reload_cancellation,
+            _task: task,
+        });
     }
 
     pub fn ref_filter(&self) -> &RefFilter {
@@ -375,10 +397,235 @@ fn selection_for(row: &HistoryRow) -> Selection {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::rc::Rc;
+    use std::time::{Duration, SystemTime};
+
+    use gpui_kit::{Entity, TestAppContext};
+
     use super::*;
+    use crate::git::test_support::TestRepository;
     use crate::git::{
-        ChangeKind, FileChange, References, Remote, Submodule, SubmoduleState, WorkingStatus,
+        ChangeKind, FileChange, References, Remote, Submodule, SubmoduleState, WorkingFileStamp,
+        WorkingStatus,
     };
+    use crate::settings::{ProfileDraft, Settings, SettingsStore};
+    use crate::{theme, ui};
+
+    const SETTLED_AFTER: Duration = Duration::from_millis(2200);
+
+    pub(super) fn open_store(
+        test: &TestRepository,
+        cx: &mut TestAppContext,
+    ) -> Entity<RepositoryStore> {
+        let mut settings = Settings::default();
+        settings.add_profile(&ProfileDraft {
+            name: "Work".to_string(),
+            git_name: "Ada Lovelace".to_string(),
+            git_email: "ada@example.com".to_string(),
+        });
+        let store = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(settings, cx);
+            cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx))
+        });
+        cx.run_until_parked();
+        store
+    }
+
+    fn open_unstaged(store: &Entity<RepositoryStore>, path: &str, cx: &mut TestAppContext) {
+        store.update(cx, |store, cx| {
+            let change = store
+                .snapshot()
+                .status
+                .unstaged
+                .iter()
+                .find(|change| change.path == path)
+                .cloned()
+                .unwrap();
+            store.open_diff(change, DiffSource::Unstaged, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn set_modified(path: &Path, moment: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(moment))
+            .unwrap();
+    }
+
+    fn settle(test: &TestRepository, path: &str) {
+        let past = SystemTime::now() - Duration::from_secs(60);
+        set_modified(&test.repository.root().join(path), past);
+        set_modified(&test.repository.git_directory().join("index"), past);
+        std::thread::sleep(SETTLED_AFTER);
+    }
+
+    fn refresh(store: &Entity<RepositoryStore>, cx: &mut TestAppContext) {
+        store.update(cx, |store, cx| store.refresh(cx));
+        cx.run_until_parked();
+    }
+
+    fn shown_hunks(store: &Entity<RepositoryStore>, cx: &mut TestAppContext) -> Vec<String> {
+        cx.read(|cx| {
+            let opened = store.read(cx).opened_diff().unwrap();
+            opened
+                .hunks
+                .iter()
+                .map(|hunk| String::from_utf8_lossy(&hunk.patch).into_owned())
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn an_idle_refresh_leaves_the_history_and_the_opened_diff_alone(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "one\ntwo\nthree\n", "First");
+        test.write("a.txt", "one\n2\nthree\n");
+        settle(&test, "a.txt");
+        let store = open_store(&test, cx);
+        open_unstaged(&store, "a.txt", cx);
+        let rows = cx.read(|cx| store.read(cx).snapshot().rows.clone());
+        let notifications = Rc::new(Cell::new(0));
+        let counted = notifications.clone();
+        let _subscription =
+            cx.update(|cx| cx.observe(&store, move |_, _| counted.set(counted.get() + 1)));
+
+        refresh(&store, cx);
+
+        let diff_reloads = usize::from(!WorkingFileStamp::TELLS_EVERY_REWRITE);
+        assert_eq!(notifications.get(), diff_reloads);
+        assert!(cx.read(|cx| Arc::ptr_eq(&store.read(cx).snapshot().rows, &rows)));
+        assert_eq!(shown_hunks(&store, cx).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_new_refresh_cancels_the_one_still_running(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "one\n", "First");
+        let store = open_store(&test, cx);
+        let second = test.commit_file("a.txt", "two\n", "Second");
+        let applied = Rc::new(Cell::new(0));
+        let counted = applied.clone();
+        let _subscription = cx.update(|cx| {
+            cx.observe(&store, move |store, cx| {
+                if store.read(cx).snapshot().head_id.is_some() {
+                    counted.set(counted.get() + 1);
+                }
+            })
+        });
+
+        let first = store.update(cx, |store, cx| {
+            store.refresh(cx);
+            let first = store.reloading.as_ref().unwrap().cancellation.clone();
+            store.refresh(cx);
+            first
+        });
+        assert!(first.is_cancelled());
+        cx.run_until_parked();
+
+        assert_eq!(applied.get(), 1);
+        cx.read(|cx| {
+            let store = store.read(cx);
+            assert_eq!(store.snapshot().head_id.as_deref(), Some(second.as_str()));
+            assert!(!store.is_loading());
+            assert!(
+                !store
+                    .reloading
+                    .as_ref()
+                    .unwrap()
+                    .cancellation
+                    .is_cancelled()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_opened_diff_follows_edits_made_elsewhere_and_staged_hunks(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let lines: String = (1..=30).map(|line| format!("line {line}\n")).collect();
+        let edited = |changes: &[(&str, &str)]| {
+            changes
+                .iter()
+                .fold(lines.clone(), |text, (from, to)| text.replace(from, to))
+        };
+        test.commit_file("a.txt", &lines, "First");
+        test.write("a.txt", &edited(&[("line 2\n", "line two\n")]));
+        settle(&test, "a.txt");
+        let store = open_store(&test, cx);
+        open_unstaged(&store, "a.txt", cx);
+        assert_eq!(shown_hunks(&store, cx).len(), 1);
+
+        test.write(
+            "a.txt",
+            &edited(&[
+                ("line 2\n", "line two\n"),
+                ("line 29\n", "line twenty-nine\n"),
+            ]),
+        );
+        refresh(&store, cx);
+        let hunks = shown_hunks(&store, cx);
+        assert_eq!(hunks.len(), 2);
+        assert!(hunks[1].contains("+line twenty-nine"));
+
+        store.update(cx, |store, cx| store.stage_hunk(0, cx));
+        cx.run_until_parked();
+        let hunks = shown_hunks(&store, cx);
+        assert_eq!(hunks.len(), 1);
+        assert!(hunks[0].contains("+line twenty-nine"));
+    }
+
+    #[gpui_kit::test]
+    fn the_opened_diff_follows_a_rewrite_that_keeps_the_size_and_the_time(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "one\ntwo\nthree\n", "First");
+        test.write("a.txt", "one\n2\nthree\n");
+        settle(&test, "a.txt");
+        let store = open_store(&test, cx);
+        open_unstaged(&store, "a.txt", cx);
+        let path = test.repository.root().join("a.txt");
+        let written = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap();
+
+        test.write("a.txt", "one\n3\nthree\n");
+        set_modified(&path, written);
+        refresh(&store, cx);
+
+        let hunks = shown_hunks(&store, cx);
+        assert_eq!(hunks.len(), 1);
+        assert!(hunks[0].contains("+3"));
+    }
+
+    #[gpui_kit::test]
+    fn the_opened_diff_follows_an_attributes_edit_that_leaves_the_status_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let test = TestRepository::new();
+        test.commit_file(".gitattributes", "*.md -diff\n", "Attributes");
+        test.commit_file("a.txt", "one\ntwo\nthree\n", "First");
+        test.write(".gitattributes", "*.rs -diff\n");
+        test.write("a.txt", "one\n2\nthree\n");
+        settle(&test, "a.txt");
+        let store = open_store(&test, cx);
+        open_unstaged(&store, "a.txt", cx);
+        assert_eq!(shown_hunks(&store, cx).len(), 1);
+        let status = cx.read(|cx| store.read(cx).snapshot().status.clone());
+
+        test.write(".gitattributes", "*.txt -diff\n");
+        std::thread::sleep(SETTLED_AFTER);
+        refresh(&store, cx);
+
+        assert_eq!(
+            cx.read(|cx| store.read(cx).snapshot().status.clone()),
+            status
+        );
+        assert!(shown_hunks(&store, cx).is_empty());
+    }
 
     fn tag(name: &str) -> Tag {
         Tag {
@@ -407,7 +654,7 @@ mod tests {
         };
         let moved = Snapshot {
             head_id: Some("head-id".to_string()),
-            rows: vec![HistoryRow::WorkingTree],
+            rows: Arc::new(vec![HistoryRow::WorkingTree]),
             has_more: true,
             ..previous.clone()
         };

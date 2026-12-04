@@ -9,19 +9,21 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px,
 };
 
 use crate::git::{Submodule, SubmoduleState};
 use crate::settings::SettingsStore;
 use crate::theme::Palette;
 use crate::ui::repository::dialogs::open_add_remote_dialog;
+use crate::ui::repository::fold::{FoldingList, chevron};
 use crate::ui::repository::menus::{
     branch_menu, remote_branch_menu, remote_menu, stash_menu, submodule_menu, tag_menu,
     visibility_items,
 };
+use crate::ui::repository::presence::Presented;
 use crate::ui::repository::reference_drop::with_reference_drop;
 use crate::ui::repository::sidebar_rows::{
     Section, SidebarIndex, SidebarReference, SidebarRow, SidebarSource,
@@ -39,8 +41,8 @@ pub struct Sidebar {
     collapsed: HashSet<String>,
     index: SidebarIndex,
     indexed_revision: usize,
-    rows: Vec<SidebarRow>,
-    scroll_handle: UniformListScrollHandle,
+    list: FoldingList<SidebarRow>,
+    filter_notice: Presented<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -67,8 +69,8 @@ impl Sidebar {
             collapsed: HashSet::new(),
             index,
             indexed_revision,
-            rows: Vec::new(),
-            scroll_handle: UniformListScrollHandle::new(),
+            list: FoldingList::new(ROW_HEIGHT),
+            filter_notice: Presented::default(),
             _subscriptions: subscriptions,
         };
         sidebar.rebuild(cx);
@@ -84,9 +86,14 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
+    fn listed_rows(&self, cx: &App) -> Vec<SidebarRow> {
         let filter = self.filter.read(cx).value();
-        self.rows = self.index.rows(&filter, &self.collapsed);
+        self.index.rows(&filter, &self.collapsed)
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let rows = self.listed_rows(cx);
+        self.list.set_rows(rows);
         cx.notify();
     }
 
@@ -94,7 +101,9 @@ impl Sidebar {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key.to_string());
         }
-        self.rebuild(cx);
+        let rows = self.listed_rows(cx);
+        self.list.toggle_rows(key, rows, cx);
+        cx.notify();
     }
 
     fn reveal(&mut self, reference: &SidebarReference, cx: &mut Context<Self>) {
@@ -129,7 +138,7 @@ impl Sidebar {
         });
     }
 
-    fn render_rows(
+    fn render_items(
         &mut self,
         range: Range<usize>,
         _window: &mut Window,
@@ -140,46 +149,48 @@ impl Sidebar {
             Selection::Commit(id) => Some(id.clone()),
             _ => None,
         };
-        range
-            .filter_map(|index| {
-                let row = self.rows.get(index)?;
-                Some(match row {
-                    SidebarRow::Section {
-                        section,
-                        shown,
-                        total,
-                        expanded,
-                    } => self.render_section(*section, *shown, *total, *expanded, &palette, cx),
-                    SidebarRow::Group {
-                        key,
-                        label,
-                        depth,
-                        expanded,
-                        is_remote,
-                    } => self.render_group(
-                        index, key, label, *depth, *expanded, *is_remote, &palette, cx,
-                    ),
-                    SidebarRow::Reference {
-                        reference,
-                        label,
-                        depth,
-                    } => {
-                        let is_selected = reference
-                            .target()
-                            .is_some_and(|target| selected.as_deref() == Some(target));
-                        self.render_reference(
-                            index,
-                            reference,
-                            label,
-                            *depth,
-                            is_selected,
-                            &palette,
-                            cx,
-                        )
-                    }
-                })
-            })
-            .collect()
+        let selected = selected.as_deref();
+        let cx = &*cx;
+        self.list.render_items(range, |index, row| {
+            self.render_row(index, row, selected, &palette, cx)
+        })
+    }
+
+    fn render_row(
+        &self,
+        index: usize,
+        row: &SidebarRow,
+        selected: Option<&str>,
+        palette: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        match row {
+            SidebarRow::Section {
+                section,
+                shown,
+                total,
+                expanded,
+            } => self.render_section(*section, *shown, *total, *expanded, palette, cx),
+            SidebarRow::Group {
+                key,
+                label,
+                depth,
+                expanded,
+                is_remote,
+            } => self.render_group(
+                index, key, label, *depth, *expanded, *is_remote, palette, cx,
+            ),
+            SidebarRow::Reference {
+                reference,
+                label,
+                depth,
+            } => {
+                let is_selected = reference
+                    .target()
+                    .is_some_and(|target| selected == Some(target));
+                self.render_reference(index, reference, label, *depth, is_selected, palette, cx)
+            }
+        }
     }
 
     fn render_section(
@@ -247,7 +258,10 @@ impl Sidebar {
                     .text_color(palette.count)
                     .child(format!("{shown}/{total}")),
             )
-            .child(chevron(expanded, palette))
+            .child(chevron(
+                self.list.openness_of(section.key(), expanded),
+                palette,
+            ))
             .on_click(cx.listener(move |sidebar, _, _, cx| sidebar.toggle(section.key(), cx)))
             .into_any_element()
     }
@@ -269,9 +283,10 @@ impl Sidebar {
             (false, true) => IconName::FolderOpen,
             (false, false) => IconName::Folder,
         };
+        let openness = self.list.openness_of(key, expanded);
         let key = key.to_string();
         let row = row_frame(("sidebar-group", index), depth, palette)
-            .child(chevron(expanded, palette))
+            .child(chevron(openness, palette))
             .child(Icon::new(icon).small().text_color(palette.text_muted))
             .child(div().flex_1().truncate().child(label.to_string()))
             .on_click(cx.listener(move |sidebar, _, _, cx| sidebar.toggle(&key, cx)));
@@ -415,7 +430,7 @@ impl Sidebar {
             )
     }
 
-    fn render_filter_notice(&self, palette: &Palette, cx: &Context<Self>) -> impl IntoElement {
+    fn render_filter_notice(&self, palette: &Palette, cx: &Context<Self>) -> Div {
         let store = self.store.clone();
         h_flex()
             .h(px(ROW_HEIGHT))
@@ -442,8 +457,14 @@ impl Sidebar {
 }
 
 impl Render for Sidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.list.advance(window, cx);
         let palette = Palette::of(cx);
+        let filtered = self.store.read(cx).ref_filter().is_active();
+        let filter_notice = self
+            .filter_notice
+            .sample(filtered.then_some(()), window, cx)
+            .map(|(_, appearance)| appearance);
         v_flex()
             .size_full()
             .bg(palette.panel)
@@ -460,24 +481,19 @@ impl Render for Sidebar {
                         ),
                     ),
             )
-            .when(self.store.read(cx).ref_filter().is_active(), |sidebar| {
-                sidebar.child(self.render_filter_notice(&palette, cx))
-            })
+            .children(filter_notice.map(|appearance| {
+                appearance.reveal(ROW_HEIGHT, self.render_filter_notice(&palette, cx))
+            }))
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .overflow_hidden()
                     .child(
-                        uniform_list(
-                            "sidebar-rows",
-                            self.rows.len(),
-                            cx.processor(Self::render_rows),
-                        )
-                        .track_scroll(&self.scroll_handle)
-                        .size_full(),
+                        self.list
+                            .virtual_list(cx.entity(), "sidebar-rows", Self::render_items),
                     )
-                    .vertical_scrollbar(&self.scroll_handle),
+                    .vertical_scrollbar(self.list.scroll_handle()),
             )
     }
 }
@@ -516,15 +532,6 @@ fn row_frame(
         .hover(move |row| row.bg(hover))
 }
 
-fn chevron(expanded: bool, palette: &Palette) -> impl IntoElement {
-    let icon = if expanded {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
-    Icon::new(icon).xsmall().text_color(palette.text_muted)
-}
-
 fn tracking_summary(ahead: usize, behind: usize) -> Option<SharedString> {
     let mut parts = Vec::new();
     if ahead > 0 {
@@ -534,4 +541,207 @@ fn tracking_summary(ahead: usize, behind: usize) -> Option<SharedString> {
         parts.push(format!("{behind}\u{2193}"));
     }
     (!parts.is_empty()).then(|| parts.join(" ").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui_kit::{
+        AnyWindowHandle, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+        WindowOptions, point,
+    };
+
+    use super::*;
+    use crate::git::test_support::TestRepository;
+    use crate::settings::Settings;
+    use crate::{theme, ui};
+
+    fn open_sidebar(cx: &mut TestAppContext) -> (TestRepository, AnyWindowHandle, Entity<Sidebar>) {
+        open_sidebar_with_branches(&["feature/login", "feature/search", "fix"], cx)
+    }
+
+    fn open_sidebar_with_branches(
+        branches: &[&str],
+        cx: &mut TestAppContext,
+    ) -> (TestRepository, AnyWindowHandle, Entity<Sidebar>) {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        for branch in branches {
+            test.git(&["branch", branch]);
+        }
+        let (handle, sidebar) = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            let store = cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx));
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Sidebar::new(store, window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        draw(handle, cx);
+        (test, handle, sidebar)
+    }
+
+    fn draw(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+    }
+
+    fn wait(milliseconds: u64, handle: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.executor()
+            .advance_clock(Duration::from_millis(milliseconds));
+        draw(handle, cx);
+    }
+
+    fn rows(sidebar: &Entity<Sidebar>, cx: &TestAppContext) -> usize {
+        cx.read(|cx| sidebar.read(cx).list.rows().len())
+    }
+
+    fn openness(sidebar: &Entity<Sidebar>, cx: &TestAppContext) -> Option<f32> {
+        cx.read(|cx| sidebar.read(cx).list.openness())
+    }
+
+    #[gpui_kit::test]
+    fn a_folded_section_keeps_its_rows_on_screen_until_the_fold_ends(cx: &mut TestAppContext) {
+        let (_test, handle, sidebar) = open_sidebar(cx);
+        assert_eq!(rows(&sidebar, cx), 8);
+
+        sidebar.update(cx, |sidebar, cx| sidebar.toggle("local", cx));
+        assert_eq!(rows(&sidebar, cx), 3);
+        assert_eq!(openness(&sidebar, cx), Some(1.));
+        assert_eq!(cx.read(|cx| sidebar.read(cx).list.item_count()), 4);
+
+        wait(75, handle, cx);
+        assert!(openness(&sidebar, cx).is_some_and(|openness| openness > 0. && openness < 1.));
+
+        wait(100, handle, cx);
+        assert_eq!(openness(&sidebar, cx), None);
+        assert_eq!(rows(&sidebar, cx), 3);
+    }
+
+    #[gpui_kit::test]
+    fn unfolding_midway_through_a_fold_turns_it_back_from_where_it_is(cx: &mut TestAppContext) {
+        let (_test, handle, sidebar) = open_sidebar(cx);
+
+        sidebar.update(cx, |sidebar, cx| sidebar.toggle("local/feature", cx));
+        wait(50, handle, cx);
+        let folded = openness(&sidebar, cx).unwrap();
+        sidebar.update(cx, |sidebar, cx| sidebar.toggle("local/feature", cx));
+
+        assert_eq!(rows(&sidebar, cx), 8);
+        assert_eq!(openness(&sidebar, cx), Some(folded));
+        wait(200, handle, cx);
+        assert_eq!(openness(&sidebar, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn rows_folding_away_ignore_the_pointer(cx: &mut TestAppContext) {
+        let (_test, handle, sidebar) = open_sidebar(cx);
+        let list = cx.read(|cx| sidebar.read(cx).list.scroll_handle().bounds());
+        let row = |index: usize| {
+            point(
+                list.origin.x + px(40.),
+                list.origin.y + px(ROW_HEIGHT * (index as f32 + 0.5)),
+            )
+        };
+        let collapsed =
+            |key: &str, cx: &TestAppContext| cx.read(|cx| sidebar.read(cx).collapsed.contains(key));
+
+        sidebar.update(cx, |sidebar, cx| sidebar.toggle("local", cx));
+        wait(10, handle, cx);
+        VisualTestContext::from_window(handle, cx).simulate_click(row(1), Modifiers::none());
+        assert!(!collapsed("local/feature", cx));
+        assert!(openness(&sidebar, cx).is_some());
+
+        wait(200, handle, cx);
+        VisualTestContext::from_window(handle, cx).simulate_click(row(1), Modifiers::none());
+        assert!(collapsed("remote", cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_filter_notice_grows_in_and_stays_until_its_exit_ends(cx: &mut TestAppContext) {
+        let (_test, handle, sidebar) = open_sidebar(cx);
+        let store = cx.read(|cx| sidebar.read(cx).store.clone());
+        let notice_is_shown =
+            |cx: &TestAppContext| cx.read(|cx| sidebar.read(cx).filter_notice.shown().is_some());
+        let list_top = |cx: &TestAppContext| {
+            cx.read(|cx| sidebar.read(cx).list.scroll_handle().bounds().origin.y)
+        };
+        let unfiltered_top = list_top(cx);
+        assert!(!notice_is_shown(cx));
+
+        store.update(cx, |store, cx| {
+            store.toggle_hidden_reference("refs/heads/fix", cx)
+        });
+        cx.run_until_parked();
+        draw(handle, cx);
+        assert!(notice_is_shown(cx));
+        wait(90, handle, cx);
+        assert!(list_top(cx) > unfiltered_top && list_top(cx) < unfiltered_top + px(ROW_HEIGHT));
+        wait(150, handle, cx);
+        assert_eq!(list_top(cx), unfiltered_top + px(ROW_HEIGHT));
+
+        store.update(cx, |store, cx| store.show_every_reference(cx));
+        cx.run_until_parked();
+        draw(handle, cx);
+        wait(60, handle, cx);
+        assert!(notice_is_shown(cx));
+        wait(100, handle, cx);
+        assert!(!notice_is_shown(cx));
+        assert_eq!(list_top(cx), unfiltered_top);
+    }
+
+    #[gpui_kit::test]
+    fn new_rows_end_a_running_fold_at_once(cx: &mut TestAppContext) {
+        let (_test, _handle, sidebar) = open_sidebar(cx);
+
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.toggle("local", cx);
+            sidebar.rebuild(cx);
+        });
+
+        assert_eq!(openness(&sidebar, cx), None);
+        assert_eq!(rows(&sidebar, cx), 3);
+    }
+
+    #[gpui_kit::test]
+    fn sections_fold_at_once_when_motion_is_reduced(cx: &mut TestAppContext) {
+        let (_test, _handle, sidebar) = open_sidebar(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+
+        sidebar.update(cx, |sidebar, cx| sidebar.toggle("local", cx));
+
+        assert_eq!(openness(&sidebar, cx), None);
+        assert_eq!(rows(&sidebar, cx), 3);
+    }
+
+    #[gpui_kit::test]
+    fn a_sideways_wheel_scrolls_the_rows_down_and_up(cx: &mut TestAppContext) {
+        let branches: Vec<String> = (0..80).map(|index| format!("topic-{index}")).collect();
+        let branches: Vec<&str> = branches.iter().map(String::as_str).collect();
+        let (_test, handle, sidebar) = open_sidebar_with_branches(&branches, cx);
+        let list = cx.read(|cx| sidebar.read(cx).list.scroll_handle().bounds());
+        let scrolled =
+            |cx: &TestAppContext| cx.read(|cx| sidebar.read(cx).list.scroll_handle().offset());
+        let sideways_wheel = |lines: f32, cx: &mut TestAppContext| {
+            VisualTestContext::from_window(handle, cx).simulate_event(ScrollEvent {
+                position: list.center(),
+                delta: ScrollDelta::Lines(point(lines, 0.)),
+                ..Default::default()
+            });
+            draw(handle, cx);
+        };
+
+        sideways_wheel(-3., cx);
+        let down = scrolled(cx);
+        assert!(down.y < px(0.));
+        assert_eq!(down.x, px(0.));
+
+        sideways_wheel(1., cx);
+        assert!(scrolled(cx).y > down.y);
+        assert_eq!(scrolled(cx).x, px(0.));
+    }
 }

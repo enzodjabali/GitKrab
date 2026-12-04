@@ -7,11 +7,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::diff::{
-    Diff, DiffAnnotation, DiffConflictResolution, DiffEvent, DiffFile, DiffLinePosition,
-    DiffLineRange, DiffMode, DiffSide, DiffState,
+    Diff, DiffAnnotation, DiffConflictResolution, DiffFile, DiffLinePosition, DiffLineRange,
+    DiffMode, DiffSide, DiffState,
 };
 use gpui_kit::component::input::SelectAll;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -21,6 +20,7 @@ use gpui_kit::{
 };
 
 use crate::git::{ConflictSide, FileVersion, Hunk, HunkLine, HunkSide, short_id};
+use crate::memory;
 use crate::pdf::Document;
 use crate::theme::{Palette, code_font_size};
 use crate::ui::clickable::Clickable;
@@ -37,6 +37,7 @@ use crate::ui::repository::store::{
     VersionSide, copy_support,
 };
 use crate::ui::segmented::SegmentedControl;
+use crate::ui::spinner::Spinner;
 
 const HUNK_CONTEXT_LINES: usize = 3;
 const DIFF_ROW_HEIGHT_PER_FONT_SIZE: f32 = 1.6;
@@ -201,12 +202,11 @@ impl DiffPanel {
                 .with_context_lines(None)
         });
         let subscriptions = vec![
-            cx.observe(&store, |panel, _, cx| panel.sync(cx)),
-            cx.subscribe(&state, |_, _, event: &DiffEvent, cx| {
-                if matches!(event, DiffEvent::ConflictResolved(..)) {
-                    cx.notify();
-                }
+            cx.observe(&store, |panel, _, cx| {
+                panel.sync(cx);
+                cx.notify();
             }),
+            cx.observe(&state, |_, _, cx| cx.notify()),
             cx.on_release(|panel: &mut Self, cx| {
                 for image in panel.painted_images.drain(..) {
                     cx.drop_image(image, None);
@@ -286,6 +286,9 @@ impl DiffPanel {
         };
         let file = opened.map(|opened| (opened.change.path.clone(), opened.source.clone()));
         if file != self.file {
+            if self.file.is_some() {
+                memory::return_freed_memory(cx);
+            }
             self.prefers_text = false;
             self.document_side = VersionSide::After;
             self.copied = None;
@@ -330,7 +333,6 @@ impl DiffPanel {
             });
         }
         self.refresh_after_layout = true;
-        cx.notify();
     }
 
     fn set_layout(&mut self, layout: DiffLayout, cx: &mut Context<Self>) {
@@ -432,6 +434,9 @@ impl DiffPanel {
         canvas(
             move |bounds, window, cx| {
                 let mut viewport = viewport.borrow_mut();
+                if viewport.bounds.size != bounds.size {
+                    window.request_animation_frame();
+                }
                 viewport.top = bounds.top();
                 viewport.bounds = bounds;
                 viewport.row_height = code_font_size(window, cx) * DIFF_ROW_HEIGHT_PER_FONT_SIZE;
@@ -1250,7 +1255,7 @@ impl Render for DiffPanel {
                 .justify_center()
                 .gap_2()
                 .text_color(palette.text_muted)
-                .child(Spinner::new().small())
+                .child(Spinner::new())
                 .child("Loading the diff")
                 .into_any_element(),
             DiffContent::Message(message) => h_flex()
@@ -1350,7 +1355,14 @@ fn hunk_actions(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use gpui_kit::TestAppContext;
+
     use super::*;
+    use crate::git::test_support::TestRepository;
+    use crate::settings::{Settings, SettingsStore};
+    use crate::{theme, ui};
 
     fn line(original: Option<usize>, modified: Option<usize>) -> HunkLine {
         HunkLine { original, modified }
@@ -1534,6 +1546,36 @@ mod tests {
             viewport.first_line(DiffLayout::Split),
             Some((HunkSide::Modified, 35))
         );
+    }
+
+    #[gpui_kit::test]
+    fn redraws_whenever_the_store_or_the_shown_diff_changes(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let (store, panel) = cx.update(|cx| {
+            ui::init(cx);
+            theme::init(cx);
+            SettingsStore::keep_in_memory(Settings::default(), cx);
+            let store = cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx));
+            let panel = cx.new(|cx| DiffPanel::new(store.clone(), cx));
+            (store, panel)
+        });
+        cx.run_until_parked();
+        let notified = Rc::new(Cell::new(0));
+        let _counting = cx.update(|cx| {
+            let notified = notified.clone();
+            cx.observe(&panel, move |_, _| notified.set(notified.get() + 1))
+        });
+        let revision = cx.read(|cx| store.read(cx).diff_revision());
+
+        store.update(cx, |store, cx| store.show_file_view(FileView::History, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| store.read(cx).diff_revision()), revision);
+        assert_eq!(notified.get(), 1);
+
+        let state = cx.read(|cx| panel.read(cx).state.clone());
+        state.update(cx, |state, cx| state.set_context_lines(Some(1), cx));
+        cx.run_until_parked();
+        assert_eq!(notified.get(), 2);
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod writer;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::component::ThemeMode;
 use gpui_kit::{App, BorrowAppContext, Global};
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,8 @@ pub struct Settings {
     pub profiles: Vec<Profile>,
     pub active_profile: Option<ProfileId>,
     pub preferences: Preferences,
+    #[serde(deserialize_with = "readable_window_or_none")]
+    pub window: Option<WindowPlacement>,
 }
 
 impl Default for Settings {
@@ -36,14 +39,36 @@ impl Default for Settings {
             profiles: Vec::new(),
             active_profile: None,
             preferences: Preferences::default(),
+            window: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowPlacement {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub display: Option<String>,
+}
+
+fn readable_window_or_none<'de, D>(deserializer: D) -> Result<Option<WindowPlacement>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(Option::<WindowPlacement>::deserialize(value).ok().flatten())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {
     #[default]
+    System,
     Dark,
     Light,
 }
@@ -52,6 +77,7 @@ pub enum Appearance {
 #[serde(default)]
 pub struct Preferences {
     pub appearance: Appearance,
+    pub system_appearance: Option<ThemeMode>,
     pub auto_fetch_minutes: u32,
     pub show_sidebar: bool,
     pub show_details: bool,
@@ -66,6 +92,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: Appearance::default(),
+            system_appearance: None,
             auto_fetch_minutes: 1,
             show_sidebar: true,
             show_details: true,
@@ -163,7 +190,25 @@ impl Profile {
     }
 
     pub fn has_repository(&self, repository: &Path) -> bool {
-        self.tabs.iter().any(|entry| entry.contains(repository))
+        self.tab_of(repository).is_some()
+    }
+
+    pub fn tab_of(&self, repository: &Path) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|entry| entry.contains(repository))
+    }
+
+    pub fn folder_repositories(&self, folder: &str) -> &[PathBuf] {
+        self.tabs
+            .iter()
+            .find_map(|entry| match entry {
+                TabEntry::Folder { name, repositories } if name == folder => {
+                    Some(repositories.as_slice())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     pub fn folder_names(&self) -> Vec<String> {
@@ -250,7 +295,7 @@ impl Profile {
         }
         self.detach(repository);
         let index = before
-            .and_then(|before| self.tabs.iter().position(|entry| entry.contains(before)))
+            .and_then(|before| self.tab_of(before))
             .unwrap_or(self.tabs.len());
         self.tabs.insert(
             index,
@@ -268,11 +313,7 @@ impl Profile {
         if self.folder_of(repository) == Some(folder) {
             return;
         }
-        let position = self
-            .tabs
-            .iter()
-            .position(|entry| entry.contains(repository))
-            .unwrap_or(self.tabs.len());
+        let position = self.tab_of(repository).unwrap_or(self.tabs.len());
         self.detach(repository);
         let exists = self.tabs.iter().any(|entry| entry.is_folder_named(folder));
         if !exists {
@@ -549,7 +590,7 @@ impl SettingsStore {
         }
     }
 
-    fn flush(cx: &App) {
+    pub fn flush(cx: &App) {
         if let Some(writer) = &cx.global::<Self>().writer {
             writer.flush();
         }
@@ -595,6 +636,12 @@ impl SettingsStore {
                 change(profile);
             }
         });
+    }
+
+    pub fn remember_window(cx: &mut App, placement: WindowPlacement) {
+        if Self::get(cx).window.as_ref() != Some(&placement) {
+            Self::update(cx, |settings| settings.window = Some(placement));
+        }
     }
 
     pub fn update<R>(cx: &mut App, change: impl FnOnce(&mut Settings) -> R) -> R {
@@ -818,6 +865,22 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_tab_of_a_repository_and_the_content_of_a_folder() {
+        let mut profile = profile_with(&["alpha", "beta", "gamma"]);
+        profile.move_to_folder(&path("gamma"), "Client");
+        profile.move_to_folder(&path("alpha"), "Client");
+
+        assert_eq!(profile.tab_of(&path("beta")), Some(0));
+        assert_eq!(profile.tab_of(&path("alpha")), Some(1));
+        assert_eq!(profile.tab_of(&path("delta")), None);
+        assert_eq!(
+            profile.folder_repositories("Client"),
+            [path("gamma"), path("alpha")]
+        );
+        assert!(profile.folder_repositories("Archive").is_empty());
+    }
+
+    #[test]
     fn removes_folders_once_they_are_empty() {
         let mut profile = profile_with(&["alpha", "beta"]);
         profile.move_to_folder(&path("alpha"), "Client");
@@ -1006,6 +1069,58 @@ mod tests {
     }
 
     #[test]
+    fn new_settings_follow_the_system_appearance() {
+        let preferences = Settings::default().preferences;
+
+        assert_eq!(preferences.appearance, Appearance::System);
+        assert_eq!(preferences.system_appearance, None);
+    }
+
+    #[test]
+    fn follows_the_system_appearance_when_none_was_stored() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"version":1,"preferences":{"auto_fetch_minutes":0}}"#)
+                .unwrap();
+
+        assert_eq!(settings.preferences.appearance, Appearance::System);
+        assert_eq!(settings.preferences.system_appearance, None);
+        assert_eq!(settings.preferences.auto_fetch_minutes, 0);
+    }
+
+    #[test]
+    fn keeps_the_appearance_chosen_before_the_system_one_was_offered() {
+        for (stored, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+            let settings: Settings = serde_json::from_str(&format!(
+                r#"{{"version":1,"preferences":{{"appearance":"{stored}","auto_fetch_minutes":0,"show_remote_avatars":false}}}}"#
+            ))
+            .unwrap();
+
+            assert_eq!(settings.preferences.appearance, appearance);
+            assert_eq!(settings.preferences.system_appearance, None);
+            assert_eq!(settings.preferences.auto_fetch_minutes, 0);
+        }
+    }
+
+    #[test]
+    fn saves_and_reads_back_every_appearance() {
+        for (appearance, stored) in [
+            (Appearance::System, "system"),
+            (Appearance::Dark, "dark"),
+            (Appearance::Light, "light"),
+        ] {
+            let mut settings = Settings::default();
+            settings.preferences.appearance = appearance;
+            settings.preferences.system_appearance = Some(ThemeMode::Dark);
+            let saved = serde_json::to_string(&settings).unwrap();
+            let loaded: Settings = serde_json::from_str(&saved).unwrap();
+
+            assert!(saved.contains(&format!(r#""appearance":"{stored}""#)));
+            assert!(saved.contains(r#""system_appearance":"dark""#));
+            assert_eq!(loaded, settings);
+        }
+    }
+
+    #[test]
     fn keeps_a_profile_avatar_and_hands_back_the_one_it_replaces() {
         let mut settings: Settings =
             serde_json::from_str(r#"{"profiles":[{"id":1,"name":"Work"}]}"#).unwrap();
@@ -1031,6 +1146,85 @@ mod tests {
             settings.set_profile_avatar(1, None),
             Some("b.png".to_string())
         );
+    }
+
+    #[test]
+    fn reads_settings_saved_before_the_window_was_remembered() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"version":1,"profiles":[],"active_profile":null,"preferences":{"appearance":"dark"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(settings.window, None);
+        assert_eq!(settings.preferences.appearance, Appearance::Dark);
+    }
+
+    #[test]
+    fn saves_and_reads_back_the_window_placement() {
+        let settings = Settings {
+            window: Some(WindowPlacement {
+                x: Some(-1280),
+                y: Some(40),
+                width: 1600,
+                height: 1000,
+                maximized: true,
+                fullscreen: false,
+                display: Some("2c5a9f9e-0d1b-4c7e-9a43-1f00c2b7d5e1".to_string()),
+            }),
+            ..Settings::default()
+        };
+        let saved = serde_json::to_string(&settings).unwrap();
+
+        assert_eq!(serde_json::from_str::<Settings>(&saved).unwrap(), settings);
+    }
+
+    #[test]
+    fn fills_in_the_window_fields_missing_from_the_file() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"window":{"width":1200,"height":800,"fullscreen":true}}"#)
+                .unwrap();
+
+        assert_eq!(
+            settings.window,
+            Some(WindowPlacement {
+                width: 1200,
+                height: 800,
+                fullscreen: true,
+                ..WindowPlacement::default()
+            })
+        );
+    }
+
+    #[test]
+    fn forgets_an_unreadable_window_placement_and_keeps_everything_else() {
+        let directory =
+            std::env::temp_dir().join(format!("gitkrab-window-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let windows = [
+            r#""wide""#,
+            "null",
+            r#"{"display":5}"#,
+            r#"{"width":-5}"#,
+            r#"{"x":1e12}"#,
+            r#"{"maximized":"yes"}"#,
+        ];
+        let mut outcomes = Vec::new();
+        for window in windows {
+            std::fs::write(
+                &path,
+                format!(r#"{{"profiles":[{{"id":3,"name":"Work"}}],"active_profile":3,"window":{window}}}"#),
+            )
+            .unwrap();
+            let (settings, problem) = Settings::load(&path);
+            outcomes.push((settings.window, settings.active_profile, problem));
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        for (window, outcome) in windows.iter().zip(outcomes) {
+            assert_eq!(outcome, (None, Some(3), None), "{window}");
+        }
     }
 
     #[test]

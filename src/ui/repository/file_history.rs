@@ -2,8 +2,7 @@ use std::ops::Range;
 
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Sizable, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -14,10 +13,12 @@ use gpui_kit::{
 use crate::avatars::Forge;
 use crate::git::{FileRevision, short_id};
 use crate::theme::Palette;
-use crate::time::{now, relative_time};
+use crate::time::{now, relative_time, relative_time_changes_at};
 use crate::ui::avatar::Avatar;
+use crate::ui::repository::date_refresh::{DateRefresh, is_scrolled_past};
 use crate::ui::repository::menus::show_in_file_manager;
 use crate::ui::repository::store::{DiffSource, Loadable, RepositoryStore};
+use crate::ui::spinner::Spinner;
 
 pub const FILE_HISTORY_WIDTH: f32 = 320.;
 const ROW_HEIGHT: f32 = 46.;
@@ -25,6 +26,7 @@ const ROW_HEIGHT: f32 = 46.;
 pub struct FileHistoryList {
     store: Entity<RepositoryStore>,
     scroll_handle: UniformListScrollHandle,
+    date_refresh: DateRefresh,
     _subscription: Subscription,
 }
 
@@ -34,6 +36,7 @@ impl FileHistoryList {
         Self {
             store,
             scroll_handle: UniformListScrollHandle::new(),
+            date_refresh: DateRefresh::default(),
             _subscription: subscription,
         }
     }
@@ -54,11 +57,19 @@ impl FileHistoryList {
             _ => None,
         };
         let current_time = now();
+        if !is_scrolled_past(&range, &self.scroll_handle, ROW_HEIGHT) {
+            let next_date_change = range
+                .clone()
+                .filter_map(|index| revisions.get(index))
+                .map(|revision| relative_time_changes_at(current_time, revision.commit.author_time))
+                .min();
+            self.date_refresh.notify_at(next_date_change, cx);
+        }
         let forge = Forge::of_remotes(&store.snapshot().remotes);
         range
             .filter_map(|index| {
                 let revision = revisions.get(index)?;
-                let selected = shown == Some(revision.commit.id.as_str());
+                let selected = shown == Some(&*revision.commit.id);
                 Some(self.render_row(
                     index,
                     revision,
@@ -83,7 +94,7 @@ impl FileHistoryList {
         let commit = &revision.commit;
         let hover = palette.hover;
         let store = self.store.clone();
-        let id = commit.id.clone();
+        let id = commit.id.to_string();
         let path = revision.change.path.clone();
         h_flex()
             .id(("file-revision", index))
@@ -96,7 +107,7 @@ impl FileHistoryList {
             .when(!selected, |row| row.hover(move |row| row.bg(hover)))
             .child(
                 Avatar::new(commit.author_email.clone())
-                    .commit(forge.cloned(), commit.id.clone())
+                    .commit(forge.cloned(), id.clone())
                     .diameter(px(26.)),
             )
             .child(
@@ -108,14 +119,18 @@ impl FileHistoryList {
                             .truncate()
                             .text_sm()
                             .text_color(palette.text_strong)
-                            .child(commit.summary.clone()),
+                            .child(SharedString::from(&*commit.summary)),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .text_xs()
                             .text_color(palette.text_muted)
-                            .child(div().truncate().child(commit.author_name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(SharedString::from(&commit.author_name)),
+                            )
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -172,7 +187,7 @@ impl Render for FileHistoryList {
                 .gap_2()
                 .text_sm()
                 .text_color(palette.text_muted)
-                .child(Spinner::new().small())
+                .child(Spinner::new())
                 .child("Loading the history")
                 .into_any_element(),
             Some(Loadable::Failed(error)) => message(error.clone()),

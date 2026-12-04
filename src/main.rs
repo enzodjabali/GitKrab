@@ -8,6 +8,7 @@ mod git;
 mod graph;
 mod graphics;
 mod history;
+mod memory;
 mod pdf;
 mod settings;
 #[cfg(target_os = "linux")]
@@ -19,15 +20,17 @@ mod undo;
 mod version;
 mod watcher;
 
+use gpui_kit::assets::AllAssets;
 use settings::SettingsStore;
 use ui::workspace::open_main_window;
 
 fn main() {
+    memory::configure_allocator();
     if let Some(exit_code) = git::askpass::run_as_helper() {
         std::process::exit(exit_code);
     }
     graphics::avoid_software_vulkan_on_x11();
-    let application = gpui_kit::application().with_assets(brand::Assets);
+    let application = gpui_kit::application().with_assets(AllAssets);
     application.on_reopen(|cx| {
         if cx.windows().is_empty() {
             open_main_window(cx);
@@ -39,7 +42,7 @@ fn main() {
         theme::init(cx);
         SettingsStore::init(cx);
         avatars::AvatarStore::init(cx);
-        theme::set_appearance(SettingsStore::preferences(cx).appearance, cx);
+        theme::apply_saved_appearance(cx);
         actions::init(cx);
         if let Some(prompts) = git::askpass::start() {
             ui::credential_dialog::watch(prompts, cx);

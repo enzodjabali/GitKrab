@@ -7,6 +7,7 @@ use gpui_kit::{
 
 use crate::git::{ChangeKind, FileChange};
 use crate::theme::Palette;
+use crate::ui::repository::fold::chevron;
 
 pub const FILE_ROW_HEIGHT: f32 = 26.;
 const INDENT: f32 = 14.;
@@ -95,15 +96,16 @@ pub fn folder_row(
     label: &str,
     depth: usize,
     expanded: bool,
+    openness: f32,
     palette: &Palette,
 ) -> Stateful<gpui_kit::Div> {
-    let (chevron, folder) = if expanded {
-        (IconName::ChevronDown, IconName::FolderOpen)
+    let folder = if expanded {
+        IconName::FolderOpen
     } else {
-        (IconName::ChevronRight, IconName::Folder)
+        IconName::Folder
     };
     list_row(id, depth, palette)
-        .child(Icon::new(chevron).xsmall().text_color(palette.text_muted))
+        .child(chevron(openness, palette))
         .child(Icon::new(folder).small().text_color(palette.text_muted))
         .child(div().flex_1().truncate().child(label.to_string()))
 }

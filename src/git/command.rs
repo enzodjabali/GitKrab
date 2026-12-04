@@ -117,8 +117,10 @@ impl GitCommand {
     }
 
     pub fn text(self) -> GitResult<String> {
-        self.output()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        self.output().map(|bytes| {
+            String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        })
     }
 
     pub fn output(self) -> GitResult<Vec<u8>> {
@@ -252,5 +254,20 @@ mod tests {
             error.to_string().contains(&missing.display().to_string()),
             "{error}"
         );
+    }
+
+    #[test]
+    fn reads_the_output_as_text_even_when_it_is_not_valid_utf8() {
+        let test = TestRepository::new();
+        test.write_bytes("latin.txt", b"caf\xe9\n");
+        test.write("plain.txt", "caf\u{e9}\n");
+        let text = |arguments: &[&str]| test.repository.git().args(arguments).text().unwrap();
+        let content = |path: &str| {
+            let id = text(&["hash-object", "-w", path]);
+            text(&["cat-file", "blob", id.trim()])
+        };
+
+        assert_eq!(content("latin.txt"), "caf\u{fffd}\n");
+        assert_eq!(content("plain.txt"), "caf\u{e9}\n");
     }
 }

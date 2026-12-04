@@ -35,13 +35,16 @@ impl RenderOnce for StartPage {
             .px_4()
             .gap_8()
             .child(
-                h_flex().gap_3().child(logo(px(LOGO_SIZE), window)).child(
-                    div()
-                        .text_xl()
-                        .font_semibold()
-                        .text_color(palette.text_strong)
-                        .child(APP_NAME),
-                ),
+                h_flex()
+                    .gap_3()
+                    .children(logo(px(LOGO_SIZE), window))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_semibold()
+                            .text_color(palette.text_strong)
+                            .child(APP_NAME),
+                    ),
             )
             .child(
                 v_flex()

@@ -1,9 +1,8 @@
 use std::ops::Range;
 
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex};
+use gpui_kit::component::{ActiveTheme, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
@@ -13,9 +12,11 @@ use gpui_kit::{
 
 use crate::git::{BlameCommit, short_id};
 use crate::theme::{Palette, code_font_size};
-use crate::time::{local_date_time, now, relative_time};
+use crate::time::{local_date_time, now, relative_time, relative_time_changes_at};
 use crate::ui::avatar::seed_color;
+use crate::ui::repository::date_refresh::{DateRefresh, is_scrolled_past};
 use crate::ui::repository::store::{Loadable, RepositoryStore};
+use crate::ui::spinner::Spinner;
 
 const LINE_HEIGHT: f32 = 20.;
 const GUTTER_WIDTH: f32 = 320.;
@@ -26,6 +27,7 @@ const UNCOMMITTED_SUMMARY: &str = "Not committed yet";
 pub struct BlameView {
     store: Entity<RepositoryStore>,
     scroll_handle: UniformListScrollHandle,
+    date_refresh: DateRefresh,
     _subscription: Subscription,
 }
 
@@ -35,6 +37,7 @@ impl BlameView {
         Self {
             store,
             scroll_handle: UniformListScrollHandle::new(),
+            date_refresh: DateRefresh::default(),
             _subscription: subscription,
         }
     }
@@ -52,6 +55,17 @@ impl BlameView {
             return Vec::new();
         };
         let current_time = now();
+        if !is_scrolled_past(&range, &self.scroll_handle, LINE_HEIGHT) {
+            let next_date_change = range
+                .clone()
+                .filter_map(|index| {
+                    let commit = blame.commits.get(blame.lines.get(index)?.commit)?;
+                    (blame.starts_group(index) && !commit.is_uncommitted()).then_some(commit.time)
+                })
+                .map(|time| relative_time_changes_at(current_time, time))
+                .min();
+            self.date_refresh.notify_at(next_date_change, cx);
+        }
         range
             .filter_map(|index| {
                 let line = blame.lines.get(index)?;
@@ -191,7 +205,7 @@ impl Render for BlameView {
         }
         match store.blame() {
             None | Some(Loadable::Loading) => centered()
-                .child(Spinner::new().small())
+                .child(Spinner::new())
                 .child("Loading the blame")
                 .into_any_element(),
             Some(Loadable::Failed(_)) => centered()

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use super::error::GitResult;
-use super::model::{Branch, References, Remote, RemoteBranch, Stash, Tag};
+use super::model::{Branch, References, Remote, RemoteBranch, Replacement, Stash, Tag};
 use super::repository::Repository;
 
 const FIELD_SEPARATOR: char = '\u{1f}';
@@ -10,6 +10,7 @@ const STASH_FORMAT: &str = "--format=%H%x1f%P%x1f%gs%x1f%ct";
 const LOCAL_PREFIX: &str = "refs/heads/";
 const REMOTE_PREFIX: &str = "refs/remotes/";
 const TAG_PREFIX: &str = "refs/tags/";
+const REPLACE_PREFIX: &str = "refs/replace/";
 
 impl Repository {
     pub fn references(&self, remotes: &[Remote]) -> GitResult<References> {
@@ -17,7 +18,7 @@ impl Repository {
         let output = self
             .git()
             .args(["for-each-ref", REFERENCE_FORMAT])
-            .args([LOCAL_PREFIX, REMOTE_PREFIX, TAG_PREFIX])
+            .args([LOCAL_PREFIX, REMOTE_PREFIX, TAG_PREFIX, REPLACE_PREFIX])
             .text()?;
         Ok(parse_references(&output, &remote_names))
     }
@@ -75,6 +76,11 @@ pub fn parse_references(output: &str, remotes: &[String]) -> References {
                 name: tag.to_string(),
                 target: target.to_string(),
                 annotated,
+            });
+        } else if let Some(original) = name.strip_prefix(REPLACE_PREFIX) {
+            references.replacements.push(Replacement {
+                original: original.to_string(),
+                replacement: object.to_string(),
             });
         }
     }
@@ -206,6 +212,24 @@ mod tests {
         assert_eq!(references.branches[1].name, "feature/login");
         assert_eq!(references.branches[1].upstream, None);
         assert!(references.branches[2].upstream_gone);
+    }
+
+    #[test]
+    fn reads_the_replaced_commits() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "one\n", "First");
+        let second = test.commit_file("a.txt", "two\n", "Second");
+        test.git(&["replace", "--graft", &second]);
+        let remotes = test.repository.remotes().unwrap();
+
+        let references = test.repository.references(&remotes).unwrap();
+
+        assert_eq!(references.replacements.len(), 1);
+        assert_eq!(references.replacements[0].original, second);
+        assert_ne!(references.replacements[0].replacement, second);
+        assert_ne!(references.replacements[0].replacement, first);
+        assert_eq!(references.branches.len(), 1);
+        assert!(references.tags.is_empty());
     }
 
     #[test]

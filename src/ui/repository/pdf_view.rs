@@ -2,9 +2,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::h_flex;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Sizable, h_flex};
 use gpui_kit::{
     AnyElement, Context, IntoElement, ListAlignment, ListState, ParentElement, Pixels, Render,
     RenderImage, Styled, Subscription, Task, Window, canvas, div, img, list, px, white,
@@ -12,6 +11,7 @@ use gpui_kit::{
 
 use crate::pdf::{Document, PageRenderer, PageRequest, PageResult, PageSize};
 use crate::theme::Palette;
+use crate::ui::spinner::Spinner;
 
 const PAGE_GAP: f32 = 16.;
 const LIST_OVERDRAW: f32 = 600.;
@@ -210,7 +210,7 @@ impl PdfView {
             (None, false) => h_flex()
                 .size_full()
                 .justify_center()
-                .child(Spinner::new().small())
+                .child(Spinner::new())
                 .into_any_element(),
         };
         div()

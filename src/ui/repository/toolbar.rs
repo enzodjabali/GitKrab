@@ -1,13 +1,13 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Anchor, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, relative,
+    Anchor, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    relative,
 };
 
 use crate::git::{Head, PullMode, short_id};
@@ -15,12 +15,34 @@ use crate::theme::Palette;
 use crate::ui::profile_menu::ProfileMenu;
 use crate::ui::repository::commands::RepositoryCommand;
 use crate::ui::repository::store::RepositoryStore;
+use crate::ui::spinner::Spinner;
 
 pub const TOOLBAR_HEIGHT: f32 = 50.;
 const TOOL_WIDTH: f32 = 54.;
 const CAPTION_LINE_HEIGHT: f32 = 1.25;
 
-pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoElement {
+pub struct Toolbar {
+    store: Entity<RepositoryStore>,
+    _subscription: Subscription,
+}
+
+impl Toolbar {
+    pub fn new(store: Entity<RepositoryStore>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&store, |_, _, cx| cx.notify());
+        Self {
+            store,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Render for Toolbar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_toolbar(&self.store, cx)
+    }
+}
+
+fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoElement {
     let palette = Palette::of(cx);
     let state = store.read(cx);
     let snapshot = state.snapshot();
@@ -43,8 +65,7 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
     };
 
     h_flex()
-        .h(px(TOOLBAR_HEIGHT))
-        .flex_shrink_0()
+        .size_full()
         .px_3()
         .bg(palette.toolbar)
         .border_b_1()
@@ -136,7 +157,7 @@ pub fn render_toolbar(store: &Entity<RepositoryStore>, cx: &App) -> impl IntoEle
                         .gap_2()
                         .text_sm()
                         .text_color(palette.text_muted)
-                        .child(Spinner::new().small())
+                        .child(Spinner::new())
                         .child(activity)
                 }))
                 .child(ProfileMenu),
@@ -273,5 +294,34 @@ impl Tool {
                     .on_click(move |_, window, cx| command.run(&store, window, cx))
             })
             .when(!enabled, |tool| tool.opacity(0.35))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext, TestAppContext};
+
+    use super::*;
+    use crate::git::test_support::TestRepository;
+
+    #[gpui_kit::test]
+    fn redraws_whenever_the_repository_changes(cx: &mut TestAppContext) {
+        let test = TestRepository::new();
+        let store = cx.new(|cx| RepositoryStore::new(test.repository.clone(), cx));
+        let toolbar = cx.new(|cx| Toolbar::new(store.clone(), cx));
+        cx.run_until_parked();
+        let notified = Rc::new(Cell::new(0));
+        let _counting = cx.update(|cx| {
+            let notified = notified.clone();
+            cx.observe(&toolbar, move |_, _| notified.set(notified.get() + 1))
+        });
+
+        store.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        assert_eq!(notified.get(), 1);
     }
 }

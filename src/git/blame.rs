@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::time::SystemTime;
 
 use super::error::GitResult;
 use super::repository::Repository;
@@ -43,21 +42,7 @@ impl Blame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WorkingFileStamp {
-    length: u64,
-    modified: Option<SystemTime>,
-}
-
 impl Repository {
-    pub fn working_file_stamp(&self, path: &str) -> Option<WorkingFileStamp> {
-        let metadata = std::fs::symlink_metadata(self.root().join(path)).ok()?;
-        Some(WorkingFileStamp {
-            length: metadata.len(),
-            modified: metadata.modified().ok(),
-        })
-    }
-
     pub fn blame(&self, revision: Option<&str>, path: &str) -> GitResult<Blame> {
         let output = self
             .git()
@@ -178,19 +163,6 @@ mod tests {
         assert_eq!(working.lines.len(), 3);
         assert!(working.commits[working.lines[2].commit].is_uncommitted());
         assert!(!working.commits[working.lines[0].commit].is_uncommitted());
-    }
-
-    #[test]
-    fn stamps_the_working_file_until_it_changes() {
-        let test = TestRepository::new();
-        test.commit_file("a.txt", "one\n", "Add the file");
-        let stamp = test.repository.working_file_stamp("a.txt");
-
-        assert!(stamp.is_some());
-        assert_eq!(test.repository.working_file_stamp("a.txt"), stamp);
-        test.write("a.txt", "one\ntwo\n");
-        assert_ne!(test.repository.working_file_stamp("a.txt"), stamp);
-        assert_eq!(test.repository.working_file_stamp("missing.txt"), None);
     }
 
     #[test]
