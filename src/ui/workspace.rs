@@ -187,6 +187,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(profile) = SettingsStore::active_profile(cx) {
+            self.follow_profile(profile.id);
+        }
         let path = repository.location().to_path_buf();
         if !matches!(
             self.repositories.get(&path),
@@ -245,10 +248,7 @@ impl Workspace {
             self.profile = None;
             return;
         };
-        if self.profile != Some(profile.id) {
-            self.repositories.clear();
-            self.profile = Some(profile.id);
-        }
+        self.follow_profile(profile.id);
         self.repositories
             .retain(|path, _| profile.has_repository(path));
         let active = profile.active_repository.clone();
@@ -277,6 +277,13 @@ impl Workspace {
         {
             Self::open_in_background(path.clone(), window, cx);
             self.repositories.insert(path, OpenedRepository::Opening);
+        }
+    }
+
+    fn follow_profile(&mut self, profile: ProfileId) {
+        if self.profile != Some(profile) {
+            self.repositories.clear();
+            self.profile = Some(profile);
         }
     }
 
@@ -680,6 +687,36 @@ mod tests {
         assert_eq!(
             title_of(handle, cx),
             Some(window_title(Some(home_tab)).to_string())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn keeps_a_repository_opened_while_switching_to_the_profile_that_takes_it(
+        cx: &mut TestAppContext,
+    ) {
+        let work = TestRepository::new();
+        let home = TestRepository::new();
+        let (work_tab, home_tab) = (work.repository.location(), home.repository.location());
+        let mut settings = settings_with_tabs(&[work_tab]);
+        let other = settings.add_profile(&draft("Home"));
+        let (handle, workspace) = open_workspace(settings, cx);
+
+        cx.update_window(handle, |_, window, cx| {
+            SettingsStore::update(cx, |settings| {
+                settings.active_profile = Some(other);
+                if let Some(profile) = settings.profile_mut(other) {
+                    profile.open_repository(home_tab);
+                }
+            });
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_opened(home.repository.clone(), window, cx)
+            });
+        })
+        .unwrap();
+
+        assert_eq!(
+            states_of(&workspace, [work_tab, home_tab], cx),
+            ["absent", "ready"]
         );
     }
 

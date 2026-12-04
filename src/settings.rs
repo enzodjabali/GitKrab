@@ -1,5 +1,6 @@
 mod writer;
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -545,8 +546,7 @@ impl Global for SettingsStore {}
 
 impl SettingsStore {
     pub fn init(cx: &mut App) {
-        carry_over_previous_settings();
-        let path = settings_path();
+        let path = prepare_config_directory().join(SETTINGS_FILE);
         let (settings, problem) = Settings::load(&path);
         let writable = !matches!(problem, Some(LoadProblem::Unreadable(_)));
         let writer = writable.then(|| Self::start_writer(path, cx));
@@ -683,27 +683,37 @@ fn set_aside(path: &Path, reason: String) -> LoadProblem {
 }
 
 pub fn config_directory() -> PathBuf {
-    std::env::var_os(CONFIG_DIRECTORY_VARIABLE)
+    directory_from(
+        std::env::var_os(CONFIG_DIRECTORY_VARIABLE),
+        dirs::config_dir(),
+    )
+}
+
+fn directory_from(chosen: Option<OsString>, config_parent: Option<PathBuf>) -> PathBuf {
+    chosen
         .map(PathBuf::from)
-        .or_else(|| dirs::config_dir().map(|directory| directory.join(SETTINGS_DIRECTORY)))
+        .or_else(|| config_parent.map(|parent| parent.join(SETTINGS_DIRECTORY)))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn settings_path() -> PathBuf {
-    config_directory().join(SETTINGS_FILE)
+pub fn prepare_config_directory() -> PathBuf {
+    prepared_directory(
+        std::env::var_os(CONFIG_DIRECTORY_VARIABLE),
+        dirs::config_dir(),
+    )
 }
 
-fn carry_over_previous_settings() {
-    if std::env::var_os(CONFIG_DIRECTORY_VARIABLE).is_some() {
-        return;
-    }
-    if let Some(parent) = dirs::config_dir() {
+fn prepared_directory(chosen: Option<OsString>, config_parent: Option<PathBuf>) -> PathBuf {
+    if chosen.is_none()
+        && let Some(parent) = &config_parent
+    {
         carry_over(
             &parent.join(PREVIOUS_SETTINGS_DIRECTORY),
             &parent.join(SETTINGS_DIRECTORY),
         )
         .ok();
     }
+    directory_from(chosen, config_parent)
 }
 
 fn carry_over(previous: &Path, current: &Path) -> std::io::Result<bool> {
@@ -1321,6 +1331,48 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, [SETTINGS_DIRECTORY, PREVIOUS_SETTINGS_DIRECTORY]);
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn claiming_the_running_instance_keeps_the_settings_carried_over_from_the_previous_folder() {
+        use crate::command_line::OpenRequest;
+        use crate::instance::{Channel, Claim};
+
+        let parent = config_parent("carried-over-before-claiming");
+        let mut settings = Settings::default();
+        settings.add_profile(&draft("Work"));
+        settings
+            .save(&parent.join(PREVIOUS_SETTINGS_DIRECTORY).join(SETTINGS_FILE))
+            .unwrap();
+
+        let directory = prepared_directory(None, Some(parent.clone()));
+        let claimed = Channel::for_config_directory(&directory).claim(&OpenRequest::default());
+        let next_start = prepared_directory(None, Some(parent.clone()));
+
+        assert!(matches!(claimed, Ok(Claim::Owned(_))));
+        assert_eq!(directory, parent.join(SETTINGS_DIRECTORY));
+        assert_eq!(next_start, directory);
+        assert_eq!(
+            Settings::load(&directory.join(SETTINGS_FILE)),
+            (settings, None)
+        );
+        drop(claimed);
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn leaves_the_previous_settings_alone_for_a_chosen_settings_folder() {
+        let parent = config_parent("chosen-settings-folder");
+        let chosen = parent.join("chosen");
+        Settings::default()
+            .save(&parent.join(PREVIOUS_SETTINGS_DIRECTORY).join(SETTINGS_FILE))
+            .unwrap();
+
+        let directory = prepared_directory(Some(chosen.clone().into()), Some(parent.clone()));
+
+        assert_eq!(directory, chosen);
+        assert!(!parent.join(SETTINGS_DIRECTORY).exists());
         std::fs::remove_dir_all(&parent).unwrap();
     }
 

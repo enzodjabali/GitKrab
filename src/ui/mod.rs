@@ -5,6 +5,7 @@ pub mod credential_dialog;
 pub mod dialog;
 pub mod folder_browser;
 pub mod onboarding;
+pub mod open_request;
 pub mod profile_form;
 pub mod profile_menu;
 pub mod repository;
@@ -21,6 +22,7 @@ use gpui_kit::App;
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     dialog::init(cx);
+    open_request::init(cx);
     cx.on_app_quit(|_| {
         repository::forget_opened_files();
         async {}
