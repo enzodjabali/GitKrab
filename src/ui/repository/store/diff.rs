@@ -65,6 +65,10 @@ pub struct ParsedPatch {
 }
 
 impl ParsedPatch {
+    pub fn text(&self) -> &Arc<str> {
+        &self.text
+    }
+
     fn parse(text: String, conflicted_path: Option<String>) -> Self {
         let files = match &conflicted_path {
             Some(path) => DiffFile::parse_conflicts(path.clone(), &text).map(|file| vec![file]),
