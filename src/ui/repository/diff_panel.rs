@@ -19,7 +19,7 @@ use gpui_kit::{
     Render, RenderImage, SharedString, Styled, Subscription, Task, Window, canvas, div, px,
 };
 
-use crate::git::{ConflictSide, FileVersion, Hunk, HunkLine, HunkSide, short_id};
+use crate::git::{ConflictSide, FileVersion, Hunk, HunkLine, HunkSide, MergeText, short_id};
 use crate::memory;
 use crate::pdf::Document;
 use crate::theme::{Palette, code_font_size};
@@ -31,6 +31,7 @@ use crate::ui::repository::file_list::{change_color, change_icon};
 use crate::ui::repository::file_preview::{
     VERSION_LABELS, VersionLabels, notice, render_file_preview, side_caption,
 };
+use crate::ui::repository::merge_tool::MergeTool;
 use crate::ui::repository::pdf_view::PdfView;
 use crate::ui::repository::store::{
     ClipboardForm, DiffSource, FilePreview, FileView, PreviewContent, PreviewSide, RepositoryStore,
@@ -49,6 +50,18 @@ enum DiffLayout {
     Hunks,
     Inline,
     Split,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictView {
+    MergeTool,
+    Inline,
+}
+
+struct MergeToolSlot {
+    path: String,
+    source: Arc<str>,
+    tool: Option<Entity<MergeTool>>,
 }
 
 enum DiffContent {
@@ -191,6 +204,8 @@ pub struct DiffPanel {
     viewport: Rc<RefCell<DiffViewport>>,
     shown_revision: usize,
     refresh_after_layout: bool,
+    conflict_view: ConflictView,
+    merge_tool: Option<MergeToolSlot>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -234,6 +249,8 @@ impl DiffPanel {
             viewport: Rc::default(),
             shown_revision: usize::MAX,
             refresh_after_layout: false,
+            conflict_view: ConflictView::MergeTool,
+            merge_tool: None,
             _subscriptions: subscriptions,
         };
         panel.sync(cx);
@@ -484,6 +501,94 @@ impl DiffPanel {
         });
     }
 
+    fn sync_merge_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self
+            .store
+            .read(cx)
+            .opened_diff()
+            .filter(|opened| {
+                opened.source == DiffSource::Conflict
+                    && !opened.not_text
+                    && opened.deleting_side.is_none()
+            })
+            .and_then(|opened| {
+                let parsed = opened.parsed.as_ref()?;
+                let language = parsed
+                    .files
+                    .as_ref()
+                    .ok()
+                    .and_then(|files| files.first())
+                    .map(DiffFile::language);
+                Some((opened.change.path.clone(), parsed.text().clone(), language))
+            });
+        let Some((path, source, language)) = wanted else {
+            self.merge_tool = None;
+            return;
+        };
+        if self
+            .merge_tool
+            .as_ref()
+            .is_some_and(|slot| slot.path == path && *slot.source == *source)
+        {
+            return;
+        }
+        let tool = MergeText::parse(&source).map(|merge| {
+            let store = self.store.clone();
+            let path = path.clone();
+            cx.new(|cx| {
+                MergeTool::new(
+                    store,
+                    path,
+                    merge,
+                    language.unwrap_or_else(|| "text".into()),
+                    window,
+                    cx,
+                )
+            })
+        });
+        self.merge_tool = Some(MergeToolSlot { path, source, tool });
+    }
+
+    fn shown_merge_tool(&self) -> Option<&Entity<MergeTool>> {
+        self.merge_tool
+            .as_ref()
+            .and_then(|slot| slot.tool.as_ref())
+            .filter(|_| self.conflict_view == ConflictView::MergeTool)
+    }
+
+    fn editing_output(&self, window: &Window, cx: &App) -> bool {
+        self.shown_merge_tool()
+            .is_some_and(|tool| tool.read(cx).is_editing(window, cx))
+    }
+
+    fn render_conflict_switch(&self, cx: &Context<Self>) -> Option<SegmentedControl> {
+        self.merge_tool.as_ref()?.tool.as_ref()?;
+        let choose = |view: ConflictView| {
+            cx.listener(move |panel: &mut Self, _: &ClickEvent, _, cx| {
+                panel.conflict_view = view;
+                panel.refresh_after_layout = true;
+                cx.notify();
+            })
+        };
+        Some(
+            SegmentedControl::new()
+                .segment(
+                    "merge-tool-view",
+                    IconName::GitMerge,
+                    "Merge tool",
+                    self.conflict_view == ConflictView::MergeTool,
+                    choose(ConflictView::MergeTool),
+                )
+                .segment(
+                    "inline-conflict-view",
+                    IconName::TextAlignJustify,
+                    "Inline",
+                    self.conflict_view == ConflictView::Inline,
+                    choose(ConflictView::Inline),
+                ),
+        )
+    }
+
     fn conflicted_path(&self, cx: &Context<Self>) -> Option<String> {
         self.store
             .read(cx)
@@ -719,6 +824,7 @@ impl DiffPanel {
                     .child(origin),
             )
             .children(self.render_view_switch(cx))
+            .children(self.render_conflict_switch(cx))
             .child(
                 Button::new("close-diff")
                     .cursor_pointer()
@@ -1240,6 +1346,7 @@ impl Render for DiffPanel {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
         self.release_hidden_images(window);
+        self.sync_merge_tool(window, cx);
         {
             let mut viewport = self.viewport.borrow_mut();
             viewport.first_hunk = None;
@@ -1290,7 +1397,10 @@ impl Render for DiffPanel {
                     .child(self.track_viewport()),
             );
         let content = match view {
-            FileView::Diff => diff.into_any_element(),
+            FileView::Diff => match self.shown_merge_tool() {
+                Some(tool) => tool.clone().into_any_element(),
+                None => diff.into_any_element(),
+            },
             FileView::History => h_flex()
                 .size_full()
                 .child(self.history.clone())
@@ -1303,8 +1413,8 @@ impl Render for DiffPanel {
             .track_focus(&focus_handle)
             .size_full()
             .bg(palette.canvas)
-            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
+            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !panel.editing_output(window, cx) {
                     panel.close(cx);
                 }
             }))

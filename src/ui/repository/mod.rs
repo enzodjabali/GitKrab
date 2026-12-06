@@ -16,6 +16,7 @@ mod graph_view;
 mod label_list;
 mod menu_entries;
 mod menus;
+mod merge_tool;
 mod pdf_view;
 mod pending_banner;
 mod presence;
