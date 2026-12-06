@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::input::Position;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
@@ -28,6 +27,7 @@ const MARK_WIDTH: f32 = 24.;
 const BAR_HEIGHT: f32 = 36.;
 const CAPTION_HEIGHT: f32 = 28.;
 const TAB_REPLACEMENT: &str = "    ";
+const OUTPUT_CONTEXT_LINES: usize = 3;
 
 #[derive(Clone)]
 enum PaneRow {
@@ -167,6 +167,7 @@ impl MergeTool {
             EditorState::new(window, cx)
                 .language(language)
                 .folding(false)
+                .soft_wrap(false)
                 .default_value(generated.clone())
         });
         let highlights = output.update(cx, |state, cx| {
@@ -275,6 +276,7 @@ impl MergeTool {
             change(choice);
             self.focused = conflict;
             self.regenerate(window, cx);
+            self.reveal_in_output(conflict, cx);
         }
     }
 
@@ -303,25 +305,33 @@ impl MergeTool {
         self.regenerate(window, cx);
     }
 
-    fn go_to(&mut self, conflict: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn go_to(&mut self, conflict: usize, cx: &mut Context<Self>) {
         if conflict >= self.conflict_count() {
             return;
         }
         self.focused = conflict;
         for pane in &self.panes {
             if let Some(row) = pane.headers.get(conflict) {
-                pane.scroll.scroll_to_item(*row, ScrollStrategy::Top);
+                pane.scroll.scroll_to_item(*row, ScrollStrategy::Center);
             }
         }
-        if !self.edited
-            && let Some(lines) = self.conflict_lines.get(conflict)
-        {
-            let line = lines.start as u32;
-            self.output.update(cx, |state, cx| {
-                state.set_cursor_position(Position::new(line, 0), window, cx)
-            });
-        }
+        self.reveal_in_output(conflict, cx);
         cx.notify();
+    }
+
+    fn reveal_in_output(&self, conflict: usize, cx: &mut Context<Self>) {
+        if self.edited {
+            return;
+        }
+        let Some(lines) = self.conflict_lines.get(conflict) else {
+            return;
+        };
+        let above = lines.start.saturating_sub(OUTPUT_CONTEXT_LINES) as f64;
+        self.output.update(cx, |state, cx| {
+            if let Some(height) = state.line_height() {
+                state.set_scroll_y_f64(-above * f64::from(f32::from(height)), cx);
+            }
+        });
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -385,9 +395,11 @@ impl MergeTool {
                     .icon(IconName::ChevronUp)
                     .tooltip("Previous conflict")
                     .clickable_when(focused > 0)
-                    .on_click(cx.listener(move |tool, _, window, cx| {
-                        tool.go_to(focused.saturating_sub(1), window, cx)
-                    })),
+                    .on_click(
+                        cx.listener(move |tool, _, _, cx| {
+                            tool.go_to(focused.saturating_sub(1), cx)
+                        }),
+                    ),
             )
             .child(
                 Button::new("next-conflict")
@@ -396,9 +408,7 @@ impl MergeTool {
                     .icon(IconName::ChevronDown)
                     .tooltip("Next conflict")
                     .clickable_when(focused + 1 < total)
-                    .on_click(
-                        cx.listener(move |tool, _, window, cx| tool.go_to(focused + 1, window, cx)),
-                    ),
+                    .on_click(cx.listener(move |tool, _, _, cx| tool.go_to(focused + 1, cx))),
             )
             .child(
                 div()
