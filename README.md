@@ -1,7 +1,7 @@
 # GitKrab
 
 <p align="center">
-  <img src="assets/brand/gitkrab-256.png" alt="GitKrab logo" width="160">
+  <img src="assets/brand/mark/gitkrab-256.png" alt="GitKrab logo" width="160">
 </p>
 
 GitKrab is a fast desktop Git client with a visual commit graph, built with Rust and GPUI.
