@@ -5,6 +5,7 @@ mod boundary;
 mod branch;
 mod changes;
 mod command;
+mod config_repair;
 mod conflict;
 mod diff;
 mod directories;
