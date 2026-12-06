@@ -35,8 +35,8 @@ lipo "$app/Contents/MacOS/gitkrab" -verify_arch arm64 x86_64
 iconset="$work/GitKrab.iconset"
 mkdir "$iconset"
 for size in 16 32 128 256 512; do
-  cp "$root/assets/brand/gitkrab-$size.png" "$iconset/icon_${size}x${size}.png"
-  cp "$root/assets/brand/gitkrab-$((size * 2)).png" "$iconset/icon_${size}x${size}@2x.png"
+  cp "$root/assets/brand/macos/gitkrab-$size.png" "$iconset/icon_${size}x${size}.png"
+  cp "$root/assets/brand/macos/gitkrab-$((size * 2)).png" "$iconset/icon_${size}x${size}@2x.png"
 done
 iconutil --convert icns --output "$app/Contents/Resources/GitKrab.icns" "$iconset"
 

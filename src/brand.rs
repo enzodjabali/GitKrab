@@ -42,11 +42,11 @@ impl Logo {
 }
 
 static LOGOS: [Logo; 3] = [
-    Logo::new(64., include_bytes!("../assets/brand/gitkrab-64.png")),
-    Logo::new(128., include_bytes!("../assets/brand/gitkrab-128.png")),
-    Logo::new(256., include_bytes!("../assets/brand/gitkrab-256.png")),
+    Logo::new(64., include_bytes!("../assets/brand/mark/gitkrab-64.png")),
+    Logo::new(128., include_bytes!("../assets/brand/mark/gitkrab-128.png")),
+    Logo::new(256., include_bytes!("../assets/brand/mark/gitkrab-256.png")),
 ];
-static WINDOW_ICON: &Logo = &LOGOS[1];
+static WINDOW_ICON: Logo = Logo::new(128., include_bytes!("../assets/brand/gitkrab-128.png"));
 
 fn logo_covering(pixels: f32) -> &'static Logo {
     LOGOS
