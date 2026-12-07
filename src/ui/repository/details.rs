@@ -451,51 +451,51 @@ impl DetailsPanel {
             )
             .child(self.render_message(commit, cx))
             .child(
-                h_flex()
+                v_flex()
                     .px_3()
                     .py_2()
-                    .gap_3()
-                    .items_start()
+                    .gap_1p5()
+                    .text_sm()
+                    .text_color(palette.text_muted)
                     .child(
-                        Avatar::new(commit.author_email.clone())
-                            .commit(forge, commit.id.to_string())
-                            .diameter(px(36.)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
+                        h_flex()
+                            .gap_3()
                             .child(
-                                div()
-                                    .truncate()
-                                    .text_color(palette.text_strong)
-                                    .child(SharedString::from(&commit.author_name)),
+                                Avatar::new(commit.author_email.clone())
+                                    .commit(forge, commit.id.to_string())
+                                    .diameter(px(36.)),
                             )
                             .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.text_muted)
-                                    .child(format!(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_base()
+                                            .text_color(palette.text_strong)
+                                            .child(SharedString::from(&commit.author_name)),
+                                    )
+                                    .child(div().truncate().child(format!(
                                         "authored {}",
                                         local_date_time(commit.author_time)
-                                    )),
-                            )
-                            .when(commit.committer_name != commit.author_name, |people| {
-                                people.child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(palette.text_muted)
-                                        .child(format!("committed by {}", commit.committer_name)),
-                                )
-                            }),
+                                    ))),
+                            ),
                     )
-                    .when(!parents.is_empty(), |row| {
-                        row.child(
+                    .when(commit.committer_name != commit.author_name, |details| {
+                        details.child(
+                            div()
+                                .id("committer")
+                                .truncate()
+                                .child(format!("committed by {}", commit.committer_name)),
+                        )
+                    })
+                    .when(!parents.is_empty(), |details| {
+                        details.child(
                             h_flex()
-                                .flex_shrink_0()
-                                .gap_1()
-                                .text_sm()
-                                .text_color(palette.text_muted)
+                                .id("parents")
+                                .flex_wrap()
+                                .gap_x_1()
                                 .child("parent:")
                                 .children(parents.into_iter().enumerate().map(
                                     |(index, parent)| {

@@ -1,7 +1,7 @@
 # GitKrab
 
 <p align="center">
-  <img src="assets/brand/gitkrab-256.png" alt="GitKrab logo" width="160">
+  <img src="assets/brand/mark/gitkrab-256.png" alt="GitKrab logo" width="160">
 </p>
 
 GitKrab is a fast desktop Git client with a visual commit graph, built with Rust and GPUI.
@@ -10,17 +10,16 @@ GitKrab is a fast desktop Git client with a visual commit graph, built with Rust
 
 ## Features
 
-- A commit graph that shows branches, merges, tags and remotes at a glance
-- Stage files or hunks, commit, amend and undo
-- Diffs, blame and file history, with image and PDF previews
-- Branch, merge, rebase (also interactively), cherry-pick, revert, stash and tag
-- Fetch, pull and push, with automatic fetching and credential prompts
-- Profiles, each with its own Git identity and open repositories
-- Dark and light themes
+- A commit graph with branches, tags and remotes
+- Staging by file or by hunk, commit and amend
+- A merge tool that resolves conflicts side by side
+- Branch, merge, rebase (also interactively), cherry-pick, stash and tag
+- Fetch, pull and push
+- Diffs, blame and file history
 
-| Diff | Image preview | Changes |
+| Merge conflicts | Staging and commit | Interactive rebase |
 | --- | --- | --- |
-| ![A side by side diff of a commit](docs/images/diff.png) | ![The versions of an image before and after a commit](docs/images/image-preview.png) | ![Unstaged and staged changes ready to commit](docs/images/changes.png) |
+| ![Both versions of a conflicted file side by side, with the merged result below](docs/images/merge-tool.png) | ![A diff with its hunk actions, next to the staged files and the commit form](docs/images/commit.png) | ![Commits picked, squashed and reworded before a rebase](docs/images/rebase.png) |
 
 ## Install
 

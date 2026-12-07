@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use super::askpass;
+use super::config_repair;
 use super::error::{GitError, GitResult};
 
-const GIT_PROGRAM: &str = "git";
+pub(super) const GIT_PROGRAM: &str = "git";
 const BASE_ARGUMENTS: [&str; 6] = [
     "-c",
     "core.quotepath=false",
@@ -124,11 +125,33 @@ impl GitCommand {
     }
 
     pub fn output(self) -> GitResult<Vec<u8>> {
-        let description = self.describe();
+        self.attempt(None)
+            .or_else(|error| self.retry_after_repair(error, None))
+    }
+
+    pub fn write_output(self, file: File) -> GitResult<()> {
+        self.attempt(Some(file.try_clone()?))
+            .or_else(|error| self.retry_after_repair(error, Some(file)))
+            .map(|_| ())
+    }
+
+    fn retry_after_repair(&self, error: GitError, stdout: Option<File>) -> GitResult<Vec<u8>> {
+        if config_repair::remove_empty_values(&error, self.directory.as_deref(), &self.environment)
+        {
+            self.attempt(stdout)
+        } else {
+            Err(error)
+        }
+    }
+
+    fn attempt(&self, stdout: Option<File>) -> GitResult<Vec<u8>> {
         let mut command = self.build();
+        if let Some(file) = stdout {
+            command.stdout(Stdio::from(file));
+        }
         let mut child = command.spawn().map_err(|error| self.spawn_error(error))?;
 
-        let writer = self.input.and_then(|input| {
+        let writer = self.input.clone().and_then(|input| {
             child.stdin.take().map(|mut stdin| {
                 std::thread::spawn(move || {
                     let _ = stdin.write_all(&input);
@@ -141,16 +164,7 @@ impl GitCommand {
             let _ = writer.join();
         }
 
-        finish(&self.accepted_exit_codes, description, output)
-    }
-
-    pub fn write_output(self, file: File) -> GitResult<()> {
-        let description = self.describe();
-        let mut command = self.build();
-        command.stdout(Stdio::from(file));
-        let child = command.spawn().map_err(|error| self.spawn_error(error))?;
-        let output = child.wait_with_output()?;
-        finish(&self.accepted_exit_codes, description, output).map(|_| ())
+        finish(&self.accepted_exit_codes, self.describe(), output)
     }
 
     fn spawn_error(&self, error: std::io::Error) -> GitError {
@@ -224,14 +238,14 @@ fn finish(accepted_exit_codes: &[i32], description: String, output: Output) -> G
 }
 
 #[cfg(windows)]
-fn hide_console_window(command: &mut Command) {
+pub(super) fn hide_console_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-fn hide_console_window(_command: &mut Command) {}
+pub(super) fn hide_console_window(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
@@ -269,5 +283,60 @@ mod tests {
 
         assert_eq!(content("latin.txt"), "caf\u{fffd}\n");
         assert_eq!(content("plain.txt"), "caf\u{e9}\n");
+    }
+
+    #[test]
+    fn removes_empty_config_values_that_stop_git_and_runs_the_command_again() {
+        let test = TestRepository::new();
+        let global = test.repository.root().join(".git").join("global-config");
+        std::fs::write(
+            &global,
+            "[user]\n\tname = Kept\n[gpg]\n\tformat =\n\tformat\n[core]\n\tabbrev = 9\n",
+        )
+        .unwrap();
+        let global_path = global.display().to_string();
+
+        let read = test
+            .repository
+            .git()
+            .env("GIT_CONFIG_GLOBAL", &global_path)
+            .args(["config", "--get", "user.name"])
+            .text()
+            .unwrap();
+        assert_eq!(read.trim(), "Kept");
+
+        let signed = test
+            .repository
+            .git()
+            .env("GIT_CONFIG_GLOBAL", &global_path)
+            .args(["commit", "--allow-empty", "-S", "-m", "signed"])
+            .run();
+        if let Err(error) = signed {
+            assert!(!error.to_string().contains("gpg.format"), "{error}");
+        }
+
+        let repaired = std::fs::read_to_string(&global).unwrap();
+        assert!(!repaired.contains("format"), "{repaired}");
+        assert!(repaired.contains("name = Kept"), "{repaired}");
+        assert!(repaired.contains("abbrev = 9"), "{repaired}");
+    }
+
+    #[test]
+    fn leaves_the_config_alone_when_a_value_is_wrong_but_not_empty() {
+        let test = TestRepository::new();
+        let global = test.repository.root().join(".git").join("global-config");
+        let content = "[gpg]\n\tformat = pgp\n";
+        std::fs::write(&global, content).unwrap();
+
+        let error = test
+            .repository
+            .git()
+            .env("GIT_CONFIG_GLOBAL", &global.display().to_string())
+            .args(["commit", "--allow-empty", "-S", "-m", "signed"])
+            .run()
+            .unwrap_err();
+
+        assert!(error.to_string().contains("gpg.format"), "{error}");
+        assert_eq!(std::fs::read_to_string(&global).unwrap(), content);
     }
 }
