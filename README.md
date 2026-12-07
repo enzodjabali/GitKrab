@@ -43,17 +43,6 @@ sudo apt install ./gitkrab_<version>_<architecture>.deb
 docker compose up --build
 ```
 
-## Open a repository from a terminal
-
-```bash
-gitkrab .
-gitkrab ~/code/some/repository
-```
-
-GitKrab shows the repository in the profile that already has it open. Otherwise it asks in which profile to open it, or opens it right away when there is only one profile. A GitKrab that is already running takes the request and comes to the front, and the terminal is free again at once.
-
-The `.deb` installs `gitkrab` in `/usr/bin` and the Windows installer adds GitKrab to the PATH (an option checked by default, for terminals opened after the installation). On macOS, link `/Applications/GitKrab.app/Contents/MacOS/gitkrab` into a folder of your PATH. On Windows, a GitKrab running as administrator cannot take requests from a terminal that is not, so a second GitKrab starts.
-
 ## Build from source
 
 With a recent stable [Rust](https://rustup.rs) and, on Debian or Ubuntu, these libraries:
