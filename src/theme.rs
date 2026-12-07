@@ -18,6 +18,8 @@ const SYSTEM_APPEARANCE_ARRIVES_LATE: bool = !cfg!(any(target_os = "macos", targ
 const APPEARANCE_BEFORE_THE_SYSTEM_ANSWERS: ThemeMode = ThemeMode::Light;
 const SYSTEM_ANSWER_WAIT: Duration = Duration::from_secs(2);
 const DIALOG_RISE: Rems = rems(0.5);
+const DANGER_TEXT: u32 = 0xffffff;
+const DANGER_SHADE: u32 = 0x000000;
 const LANE_COLORS: [u32; 10] = [
     0x15a0bf, 0x0669f7, 0x8e00c2, 0xc517b6, 0xd90171, 0xcd0101, 0xf25d2e, 0xf2ca33, 0x7bd938,
     0x2ece9d,
@@ -103,6 +105,15 @@ impl Global for SystemAnswered {}
 impl Palette {
     pub fn of(cx: &App) -> Palette {
         *cx.global::<Palette>()
+    }
+
+    pub fn danger_button(&self, cx: &App) -> ButtonCustomVariant {
+        let shade: Hsla = rgb(DANGER_SHADE).into();
+        ButtonCustomVariant::new(cx)
+            .color(self.danger)
+            .foreground(rgb(DANGER_TEXT).into())
+            .hover(mix(self.danger, shade, 0.15))
+            .active(mix(self.danger, shade, 0.3))
     }
 
     pub fn lane(&self, lane: usize) -> Hsla {

@@ -481,7 +481,8 @@ impl ChangesPanel {
             )
             .child(
                 Button::new("discard-all")
-                    .ghost()
+                    .custom(palette.danger_button(cx))
+                    .when(count > 0, |button| button.bg(palette.danger))
                     .small()
                     .icon(IconName::Trash)
                     .tooltip("Discard all changes")
