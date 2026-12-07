@@ -126,7 +126,12 @@ impl Repository {
             self.discard_without_snapshot(changes)?;
             return Ok(DiscardSnapshot::default());
         }
-        let (new_files, tracked) = new_and_tracked_paths(changes);
+        let (new_entries, tracked) = new_and_tracked_paths(changes);
+        let new_files: Vec<&str> = new_entries
+            .iter()
+            .copied()
+            .filter(|path| !is_folder_entry(path))
+            .collect();
         if let Some(parent) = tracked
             .iter()
             .find_map(|path| self.non_folder_parent_of(path))
@@ -162,7 +167,7 @@ impl Repository {
                 .args(&intent_to_add)
                 .run()?;
         }
-        for path in new_files {
+        for path in new_entries {
             self.delete_with_emptied_folders(path)?;
         }
         Ok(snapshot)
@@ -173,7 +178,8 @@ impl Repository {
         snapshot: &DiscardSnapshot,
         changes: &[FileChange],
     ) -> GitResult<()> {
-        let (new_files, tracked) = new_and_tracked_paths(changes);
+        let (mut new_files, tracked) = new_and_tracked_paths(changes);
+        new_files.retain(|path| !is_folder_entry(path));
         let nothing_tracked = HashSet::new();
         let tracked_edited = snapshot.tracked.is_some()
             && self.snapshot_into_tree(&ADD_OR_REMOVE, &tracked)? != snapshot.tracked_after;
@@ -245,9 +251,7 @@ impl Repository {
                     .run()?;
             } else {
                 self.unstage_all()?;
-                self.git()
-                    .args(["clean", "--force", "-d", "--quiet"])
-                    .run()?;
+                self.delete_untracked_entries()?;
             }
             return Ok(None);
         }
@@ -256,7 +260,17 @@ impl Repository {
         } else {
             &["--include-untracked"]
         };
-        self.snapshot_into_dropped_stash(options)
+        let snapshot = self.snapshot_into_dropped_stash(options)?;
+        if !hides_untracked_files {
+            self.delete_untracked_entries()?;
+        }
+        Ok(snapshot)
+    }
+
+    fn delete_untracked_entries(&self) -> GitResult<()> {
+        self.git()
+            .args(["clean", "--force", "--force", "-d", "--quiet"])
+            .run()
     }
 
     pub fn snapshot_changes_overwritten_by(&self, commit: &str) -> GitResult<DiscardSnapshot> {
@@ -418,7 +432,7 @@ impl Repository {
     fn discard_without_snapshot(&self, changes: &[FileChange]) -> GitResult<()> {
         for change in changes {
             if change.kind == ChangeKind::Untracked {
-                std::fs::remove_file(self.root().join(&change.path))?;
+                self.delete_with_emptied_folders(&change.path)?;
             } else {
                 self.git()
                     .args(["checkout", "--quiet"])
@@ -606,9 +620,15 @@ impl Repository {
     }
 
     fn delete_with_emptied_folders(&self, path: &str) -> GitResult<()> {
-        std::fs::remove_file(self.root().join(path))?;
-        for (end, _) in path.rmatch_indices('/') {
-            if std::fs::remove_dir(self.root().join(&path[..end])).is_err() {
+        let entry = path.trim_end_matches('/');
+        let location = self.root().join(entry);
+        if std::fs::symlink_metadata(&location).is_ok_and(|metadata| metadata.is_dir()) {
+            std::fs::remove_dir_all(&location)?;
+        } else {
+            std::fs::remove_file(&location)?;
+        }
+        for (end, _) in entry.rmatch_indices('/') {
+            if std::fs::remove_dir(self.root().join(&entry[..end])).is_err() {
                 break;
             }
         }
@@ -652,6 +672,10 @@ fn is_within(path: &str, chosen: &[String]) -> bool {
         path.strip_prefix(chosen.trim_end_matches('/'))
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
+}
+
+pub fn is_folder_entry(path: &str) -> bool {
+    path.ends_with('/')
 }
 
 fn is_intent_to_add(change: &FileChange) -> bool {
@@ -1321,6 +1345,61 @@ mod tests {
         assert!(test.repository.has_staged_changes().unwrap());
         test.repository.commit("First", None).unwrap();
         assert!(!test.repository.has_staged_changes().unwrap());
+    }
+
+    fn add_nested_repository(test: &TestRepository, folder: &str) {
+        let nested = test.repository.root().join(folder);
+        std::fs::create_dir_all(&nested).unwrap();
+        test.git(&["-C", folder, "init", "--quiet"]);
+        test.write(&format!("{folder}/notes.txt"), "nested\n");
+    }
+
+    #[test]
+    fn discards_a_folder_holding_its_own_repository() {
+        let test = repository_with_changes();
+        add_nested_repository(&test, "tools/chk");
+        let chosen = status(&test).unstaged;
+        assert!(paths(&chosen).contains(&"tools/chk/"));
+
+        let snapshot = test.repository.discard(&chosen).unwrap();
+
+        assert!(!test.repository.root().join("tools").exists());
+        assert!(!test.repository.root().join("new.txt").exists());
+        assert!(status(&test).is_clean());
+        test.repository
+            .restore_discarded(&snapshot, &chosen)
+            .unwrap();
+        assert_eq!(test.read("new.txt"), "new\n");
+        assert_eq!(test.read("a.txt"), "a changed\n");
+    }
+
+    #[test]
+    fn discards_everything_with_a_folder_holding_its_own_repository() {
+        let test = repository_with_changes();
+        add_nested_repository(&test, "chk");
+
+        let snapshot = test.repository.discard_all().unwrap().unwrap();
+
+        assert!(!test.repository.root().join("chk").exists());
+        assert!(status(&test).is_clean());
+        test.repository.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(test.read("new.txt"), "new\n");
+        assert_eq!(test.read("b.txt"), "b changed\n");
+    }
+
+    #[test]
+    fn discards_a_folder_holding_its_own_repository_before_the_first_commit() {
+        let test = TestRepository::new();
+        add_nested_repository(&test, "chk");
+        test.write("draft.txt", "draft\n");
+
+        test.repository.discard(&status(&test).unstaged).unwrap();
+        assert!(!test.repository.root().join("chk").exists());
+
+        add_nested_repository(&test, "chk");
+        assert_eq!(test.repository.discard_all().unwrap(), None);
+        assert!(!test.repository.root().join("chk").exists());
+        assert!(status(&test).is_clean());
     }
 
     #[test]
