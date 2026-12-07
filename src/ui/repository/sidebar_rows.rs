@@ -70,6 +70,14 @@ impl SidebarReference {
         })
     }
 
+    pub fn key(&self) -> String {
+        match self {
+            SidebarReference::Stash(stash) => format!("stash:{}", stash.id),
+            SidebarReference::Submodule(submodule) => format!("submodule:{}", submodule.path),
+            reference => reference.reference().unwrap_or_default(),
+        }
+    }
+
     pub fn reference(&self) -> Option<String> {
         match self {
             SidebarReference::Branch(branch) => Some(branch.reference()),

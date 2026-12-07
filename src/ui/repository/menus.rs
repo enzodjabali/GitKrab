@@ -18,9 +18,12 @@ use crate::ui::repository::menu_entries::{
     tag_sections,
 };
 use crate::ui::repository::rebase_dialog::open_rebase_dialog;
+use crate::ui::repository::sidebar_rows::SidebarReference;
 use crate::ui::repository::store::{DiffSource, FileView, RepositoryStore};
 
 type Store = Entity<RepositoryStore>;
+
+const NAMED_PICKS: usize = 5;
 
 fn run(
     label: impl Into<SharedString>,
@@ -108,6 +111,190 @@ pub fn visibility_items(menu: PopupMenu, store: &Store, reference: &str, cx: &Ap
         .item(run(solo_label, store, move |store, cx| {
             store.toggle_solo_reference(&solo, cx)
         }))
+}
+
+#[derive(Default)]
+struct PickedKinds {
+    branches: Vec<String>,
+    checked_out: Option<String>,
+    remote_branches: Vec<RemoteBranch>,
+    tags: Vec<String>,
+    stashes: Vec<String>,
+    references: Vec<String>,
+}
+
+impl PickedKinds {
+    fn of(picked: &[SidebarReference]) -> Self {
+        let mut kinds = Self::default();
+        for reference in picked {
+            match reference {
+                SidebarReference::Branch(branch) if branch.is_head => {
+                    kinds.checked_out = Some(branch.name.clone());
+                    continue;
+                }
+                SidebarReference::Branch(branch) => kinds.branches.push(branch.name.clone()),
+                SidebarReference::RemoteBranch(branch) => {
+                    kinds.remote_branches.push(branch.clone())
+                }
+                SidebarReference::Tag(tag) => kinds.tags.push(tag.name.clone()),
+                SidebarReference::Stash(stash) => kinds.stashes.push(stash.id.clone()),
+                SidebarReference::Submodule(_) => {}
+            }
+            kinds.references.extend(reference.reference());
+        }
+        kinds
+    }
+}
+
+pub fn picked_menu(
+    menu: PopupMenu,
+    store: &Store,
+    picked: &[SidebarReference],
+    cx: &App,
+) -> PopupMenu {
+    let kinds = PickedKinds::of(picked);
+    let filter = store.read(cx).ref_filter();
+    let any_shown = kinds.references.iter().any(|key| filter.shows(key));
+    let any_hidden = kinds.references.iter().any(|key| !filter.shows(key));
+    let PickedKinds {
+        branches,
+        checked_out,
+        remote_branches,
+        tags,
+        stashes,
+        references,
+    } = kinds;
+    let hidden = references.clone();
+    menu.label(format!("{} selected", picked.len()))
+        .when(!branches.is_empty(), |menu| {
+            let label = format!("Delete {}", counted(branches.len(), "branch", "branches"));
+            menu.item(open(label, store, move |store, window, cx| {
+                let kept = checked_out
+                    .as_ref()
+                    .map(|name| format!(" {name} is checked out and is kept."))
+                    .unwrap_or_default();
+                let branches = branches.clone();
+                confirm(
+                    "Delete the branches",
+                    format!(
+                        "Delete the local {} {}?{kept}",
+                        plural(branches.len(), "branch", "branches"),
+                        listed_names(&branches)
+                    ),
+                    "Delete",
+                    window,
+                    cx,
+                    move |cx| {
+                        let branches = branches.clone();
+                        store.update(cx, |store, cx| store.delete_branches(branches, cx));
+                    },
+                );
+            }))
+        })
+        .when(!remote_branches.is_empty(), |menu| {
+            let label = format!(
+                "Delete {}",
+                counted(remote_branches.len(), "remote branch", "remote branches")
+            );
+            menu.item(open(label, store, move |store, window, cx| {
+                let names: Vec<String> = remote_branches
+                    .iter()
+                    .map(RemoteBranch::full_name)
+                    .collect();
+                let branches = remote_branches.clone();
+                confirm(
+                    "Delete the remote branches",
+                    format!(
+                        "Delete {} from {}? This cannot be undone.",
+                        listed_names(&names),
+                        plural(names.len(), "its remote", "their remotes")
+                    ),
+                    "Delete",
+                    window,
+                    cx,
+                    move |cx| {
+                        let branches = branches.clone();
+                        store.update(cx, |store, cx| store.delete_remote_branches(branches, cx));
+                    },
+                );
+            }))
+        })
+        .when(!tags.is_empty(), |menu| {
+            let label = format!("Delete {}", counted(tags.len(), "tag", "tags"));
+            menu.item(open(label, store, move |store, window, cx| {
+                let tags = tags.clone();
+                confirm(
+                    "Delete the tags",
+                    format!(
+                        "Delete the {} {}?",
+                        plural(tags.len(), "tag", "tags"),
+                        listed_names(&tags)
+                    ),
+                    "Delete",
+                    window,
+                    cx,
+                    move |cx| {
+                        let tags = tags.clone();
+                        store.update(cx, |store, cx| store.delete_tags(tags, cx));
+                    },
+                );
+            }))
+        })
+        .when(!stashes.is_empty(), |menu| {
+            let label = format!("Delete {}", counted(stashes.len(), "stash", "stashes"));
+            menu.item(open(label, store, move |store, window, cx| {
+                let stashes = stashes.clone();
+                confirm(
+                    "Delete the stashes",
+                    format!(
+                        "Delete {}? This cannot be undone.",
+                        counted(stashes.len(), "stash", "stashes")
+                    ),
+                    "Delete",
+                    window,
+                    cx,
+                    move |cx| {
+                        let stashes = stashes.clone();
+                        store.update(cx, |store, cx| store.drop_stashes(stashes, cx));
+                    },
+                );
+            }))
+        })
+        .when(any_shown || any_hidden, |menu| menu.separator())
+        .when(any_shown, |menu| {
+            menu.item(run("Hide in the graph", store, move |store, cx| {
+                store.hide_references(hidden.clone(), cx)
+            }))
+        })
+        .when(any_hidden, |menu| {
+            menu.item(run("Show in the graph", store, move |store, cx| {
+                store.show_references(references.clone(), cx)
+            }))
+        })
+}
+
+fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
+    if count == 1 { one } else { many }
+}
+
+fn counted(count: usize, one: &'static str, many: &'static str) -> String {
+    format!("{count} {}", plural(count, one, many))
+}
+
+fn listed_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [name] => name.clone(),
+        names if names.len() <= NAMED_PICKS => {
+            let (last, first) = names.split_last().unwrap_or((&names[0], &[]));
+            format!("{} and {last}", first.join(", "))
+        }
+        names => format!(
+            "{} and {} more",
+            names[..NAMED_PICKS - 1].join(", "),
+            names.len() - (NAMED_PICKS - 1)
+        ),
+    }
 }
 
 pub fn file_view_items(
@@ -511,4 +698,29 @@ pub fn working_tree_menu(menu: PopupMenu, store: &Store) -> PopupMenu {
         store.stage_all(cx)
     }))
     .item(run("Stash all changes", store, |store, cx| store.stash(cx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn lists_a_few_names_and_counts_the_rest() {
+        assert_eq!(listed_names(&names(&["fix"])), "fix");
+        assert_eq!(listed_names(&names(&["a", "b", "c"])), "a, b and c");
+        assert_eq!(
+            listed_names(&names(&["a", "b", "c", "d", "e"])),
+            "a, b, c, d and e"
+        );
+        assert_eq!(
+            listed_names(&names(&["a", "b", "c", "d", "e", "f", "g"])),
+            "a, b, c, d and 3 more"
+        );
+        assert_eq!(counted(1, "branch", "branches"), "1 branch");
+        assert_eq!(counted(4, "branch", "branches"), "4 branches");
+    }
 }

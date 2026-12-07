@@ -213,11 +213,11 @@ mod windows {
 mod tests {
     use std::ffi::{OsStr, OsString};
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use super::freedesktop::{Launch, launches, locate, open_with};
+    use crate::test_program::install_program;
 
     struct Scratch(PathBuf);
 
@@ -232,8 +232,7 @@ mod tests {
 
         fn program(&self, name: &str, script: &str) -> PathBuf {
             let program = self.0.join(name);
-            fs::write(&program, script).unwrap();
-            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            install_program(&program, script);
             program
         }
     }

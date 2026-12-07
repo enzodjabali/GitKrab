@@ -71,6 +71,7 @@ pub enum UndoableAction {
         before: String,
         after: String,
     },
+    Group(Vec<UndoableAction>),
 }
 
 impl UndoableAction {
@@ -89,6 +90,7 @@ impl UndoableAction {
             UndoableAction::Reword { .. } => "message change",
             UndoableAction::FastForward { .. } => "fast-forward",
             UndoableAction::CheckoutAndFastForward { .. } => "checkout and fast-forward",
+            UndoableAction::Group(actions) => actions.first().map_or("changes", Self::label),
         }
     }
 
@@ -165,6 +167,9 @@ impl UndoableAction {
                         Err(kept) => GitError::Io(format!("{error}\n{kept}")),
                     });
                 }
+            }
+            UndoableAction::Group(actions) => {
+                return undo_all(repository, actions.clone()).map(UndoableAction::Group);
             }
         }
         Ok(self)
@@ -260,6 +265,9 @@ impl UndoableAction {
                 repository.switch_keeping_changes(Some(branch), after)?;
                 Ok(self)
             }
+            UndoableAction::Group(actions) => {
+                redo_all(repository, actions).map(UndoableAction::Group)
+            }
         }
     }
 }
@@ -329,6 +337,84 @@ pub fn delete_branch(repository: &Repository, name: &str) -> GitResult<UndoableA
     };
     repository.delete_branch(name, true)?;
     Ok(action)
+}
+
+pub fn delete_branches(repository: &Repository, names: &[String]) -> GitResult<UndoableAction> {
+    each_undoable(repository, names, |name| delete_branch(repository, name))
+}
+
+pub fn delete_tags(repository: &Repository, names: &[String]) -> GitResult<UndoableAction> {
+    each_undoable(repository, names, |name| {
+        let object = repository.tag_object(name)?;
+        repository.delete_tag(name)?;
+        Ok(UndoableAction::DeleteTag {
+            name: name.clone(),
+            object,
+        })
+    })
+}
+
+fn each_undoable(
+    repository: &Repository,
+    names: &[String],
+    mut act: impl FnMut(&String) -> GitResult<UndoableAction>,
+) -> GitResult<UndoableAction> {
+    let mut done = Vec::new();
+    for name in names {
+        match act(name) {
+            Ok(action) => done.push(action),
+            Err(error) => {
+                let rolled_back = undo_all(repository, done).map(drop);
+                return Err(joined(error, rolled_back));
+            }
+        }
+    }
+    Ok(UndoableAction::Group(done))
+}
+
+fn undo_all(
+    repository: &Repository,
+    actions: Vec<UndoableAction>,
+) -> GitResult<Vec<UndoableAction>> {
+    let mut undone = Vec::new();
+    for action in actions.into_iter().rev() {
+        match action.undo(repository) {
+            Ok(action) => undone.push(action),
+            Err(error) => {
+                let restored = undone
+                    .into_iter()
+                    .rev()
+                    .try_for_each(|action| action.redo(repository).map(drop));
+                return Err(joined(error, restored));
+            }
+        }
+    }
+    undone.reverse();
+    Ok(undone)
+}
+
+fn redo_all(
+    repository: &Repository,
+    actions: Vec<UndoableAction>,
+) -> GitResult<Vec<UndoableAction>> {
+    let mut redone = Vec::new();
+    for action in actions {
+        match action.redo(repository) {
+            Ok(action) => redone.push(action),
+            Err(error) => {
+                let restored = undo_all(repository, redone).map(drop);
+                return Err(joined(error, restored));
+            }
+        }
+    }
+    Ok(redone)
+}
+
+fn joined(error: GitError, cleanup: GitResult<()>) -> GitError {
+    match cleanup {
+        Ok(()) => error,
+        Err(kept) => GitError::Io(format!("{error}\n{kept}")),
+    }
 }
 
 pub fn delete_branch_and_remote(
@@ -620,6 +706,61 @@ mod tests {
 
         action.redo(&test.repository).unwrap();
         assert!(test.repository.resolve("feature").is_err());
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn deletes_several_branches_as_one_undoable_step() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        for branch in ["one", "two", "three"] {
+            test.repository
+                .create_branch(branch, "HEAD", false)
+                .unwrap();
+        }
+
+        let action = delete_branches(&test.repository, &names(&["one", "two", "three"])).unwrap();
+        assert_eq!(action.label(), "branch deletion");
+        assert!(test.repository.resolve("two").is_err());
+
+        let action = action.undo(&test.repository).unwrap();
+        for branch in ["one", "two", "three"] {
+            assert_eq!(test.repository.resolve(branch).unwrap(), first);
+        }
+        action.redo(&test.repository).unwrap();
+        assert!(test.repository.resolve("one").is_err());
+        assert!(test.repository.resolve("three").is_err());
+    }
+
+    #[test]
+    fn keeps_every_branch_when_one_of_them_cannot_be_deleted() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.repository.create_branch("one", "HEAD", false).unwrap();
+
+        assert!(delete_branches(&test.repository, &names(&["one", "missing"])).is_err());
+        assert_eq!(test.repository.resolve("one").unwrap(), first);
+    }
+
+    #[test]
+    fn deletes_several_tags_as_one_undoable_step() {
+        let test = TestRepository::new();
+        test.commit_file("a.txt", "a\n", "First");
+        test.repository
+            .create_tag("1.0.0", "HEAD", "First release")
+            .unwrap();
+        test.repository.create_tag("1.0.1", "HEAD", "").unwrap();
+        let annotated = test.repository.tag_object("1.0.0").unwrap();
+
+        let action = delete_tags(&test.repository, &names(&["1.0.0", "1.0.1"])).unwrap();
+        assert!(test.repository.tag_object("1.0.1").is_err());
+
+        action.undo(&test.repository).unwrap();
+        assert_eq!(test.repository.tag_object("1.0.0").unwrap(), annotated);
+        assert!(test.repository.tag_object("1.0.1").is_ok());
     }
 
     #[test]

@@ -110,7 +110,6 @@ impl<R: Foldable> FoldingList<R> {
         list.overflow_x_hidden()
     }
 
-    #[cfg(test)]
     pub fn rows(&self) -> &[R] {
         &self.rows
     }
