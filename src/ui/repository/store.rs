@@ -274,6 +274,16 @@ impl RepositoryStore {
         self.refresh(cx);
     }
 
+    pub fn hide_references(&mut self, references: Vec<String>, cx: &mut Context<Self>) {
+        self.ref_filter.hide_all(&references);
+        self.refresh(cx);
+    }
+
+    pub fn show_references(&mut self, references: Vec<String>, cx: &mut Context<Self>) {
+        self.ref_filter.show_all(&references);
+        self.refresh(cx);
+    }
+
     pub fn hide_all_tags(&mut self, cx: &mut Context<Self>) {
         let tags = self.tag_references();
         self.ref_filter.hide_all(&tags);
