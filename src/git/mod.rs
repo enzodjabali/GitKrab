@@ -34,7 +34,7 @@ pub use blame::{Blame, BlameCommit};
 pub use blob::{FileVersion, SaveTarget, VersionBytes};
 pub use boundary::HistoryBoundary;
 pub use branch::{RemoteBranchCheckout, ResetMode};
-pub use changes::DiscardSnapshot;
+pub use changes::{DiscardSnapshot, is_folder_entry};
 pub use conflict::{ConflictSide, PendingOperation};
 pub use error::{GitError, GitResult};
 pub use file_history::FileRevision;

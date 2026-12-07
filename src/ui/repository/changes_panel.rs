@@ -15,7 +15,7 @@ use gpui_kit::{
     Window, div, px,
 };
 
-use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus};
+use crate::git::{ChangeKind, ConflictSide, FileChange, Head, WorkingStatus, is_folder_entry};
 use crate::theme::Palette;
 use crate::ui::clickable::Clickable;
 use crate::ui::dialog::{destructive_footer, open_alert_dialog};
@@ -776,13 +776,40 @@ fn permanence_note(store: &Entity<RepositoryStore>, cx: &App) -> &'static str {
     }
 }
 
+fn nested_repository_note<'a>(
+    store: &Entity<RepositoryStore>,
+    changes: impl IntoIterator<Item = &'a FileChange>,
+    cx: &App,
+) -> String {
+    if store.read(cx).snapshot().head_id.is_none() {
+        return String::new();
+    }
+    let folders: Vec<&str> = changes
+        .into_iter()
+        .filter(|change| change.kind == ChangeKind::Untracked && is_folder_entry(&change.path))
+        .map(|change| change.path.as_str())
+        .collect();
+    match folders.as_slice() {
+        [] => String::new(),
+        [folder] => format!(" {folder} holds a repository of its own and is deleted for good."),
+        folders => format!(
+            " {} hold repositories of their own and are deleted for good.",
+            folders.join(", ")
+        ),
+    }
+}
+
 fn confirm_discard(
     store: Entity<RepositoryStore>,
     change: FileChange,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let note = permanence_note(&store, cx);
+    let note = format!(
+        "{}{}",
+        permanence_note(&store, cx),
+        nested_repository_note(&store, [&change], cx)
+    );
     open_alert_dialog(window, cx, move |alert, _, _| {
         let store = store.clone();
         let change = change.clone();
@@ -802,7 +829,12 @@ fn confirm_discard(
 }
 
 fn confirm_discard_all(store: Entity<RepositoryStore>, window: &mut Window, cx: &mut App) {
-    let note = permanence_note(&store, cx);
+    let unstaged = store.read(cx).snapshot().status.unstaged.clone();
+    let note = format!(
+        "{}{}",
+        permanence_note(&store, cx),
+        nested_repository_note(&store, &unstaged, cx)
+    );
     open_alert_dialog(window, cx, move |alert, _, _| {
         let store = store.clone();
         alert
