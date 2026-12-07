@@ -264,15 +264,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn keeps_a_rejected_reword_pending_until_it_succeeds() {
-        use std::os::unix::fs::PermissionsExt;
         let test = TestRepository::new();
         let base = test.commit_file("a.txt", "a", "feat: first");
         let second = test.commit_file("b.txt", "b", "feat: second");
         let third = test.commit_file("c.txt", "c", "feat: third");
         let hook = test.repository.git_directory().join("hooks/commit-msg");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\ngrep -q '^feat:' \"$1\"\n").unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::install_program(&hook, "#!/bin/sh\ngrep -q '^feat:' \"$1\"\n");
         let reworded = RebaseStep {
             commit: second,
             action: RebaseAction::Reword,

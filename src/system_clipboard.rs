@@ -288,6 +288,7 @@ fn encode(image: &DynamicImage) -> image::ImageResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_program::install_program;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -311,8 +312,7 @@ mod tests {
 
     fn install(folder: &Path, name: &str, script: &str) -> PathBuf {
         let program = folder.join(name);
-        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_program(&program, &format!("#!/bin/sh\n{script}\n"));
         program
     }
 

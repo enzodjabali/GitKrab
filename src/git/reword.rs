@@ -466,19 +466,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn passes_the_new_message_through_the_commit_message_hook() {
-        use std::os::unix::fs::PermissionsExt;
         let test = TestRepository::new();
         let first = test.commit_file("a.txt", "a", "feat: first");
         test.commit_file("b.txt", "b", "feat: second");
         let tip = test.repository.head_id().unwrap();
         let hook = test.repository.git_directory().join("hooks/commit-msg");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(
+        crate::test_program::install_program(
             &hook,
             "#!/bin/sh\ngrep -q '^feat:' \"$1\" || { echo 'Start with feat:' >&2; exit 1; }\nprintf '\\nChecked-by: hook\\n' >> \"$1\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let rejected = test
             .repository
