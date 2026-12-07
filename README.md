@@ -1,4 +1,6 @@
-<h3 align="center">GitKrab</h3>
+<p align="center">
+  <img src="docs/images/title.svg" alt="GitKrab" height="64">
+</p>
 
 <p align="center">
   <img src="assets/brand/mark/gitkrab-256.png" alt="GitKrab logo" width="160">
