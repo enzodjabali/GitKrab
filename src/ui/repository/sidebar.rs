@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -20,11 +21,12 @@ use crate::theme::Palette;
 use crate::ui::repository::dialogs::open_add_remote_dialog;
 use crate::ui::repository::fold::{FoldingList, chevron};
 use crate::ui::repository::menus::{
-    branch_menu, remote_branch_menu, remote_menu, stash_menu, submodule_menu, tag_menu,
-    visibility_items,
+    branch_menu, picked_menu, remote_branch_menu, remote_menu, stash_menu, submodule_menu,
+    tag_menu, visibility_items,
 };
 use crate::ui::repository::presence::Presented;
 use crate::ui::repository::reference_drop::with_reference_drop;
+use crate::ui::repository::sidebar_picks::Picks;
 use crate::ui::repository::sidebar_rows::{
     Section, SidebarIndex, SidebarReference, SidebarRow, SidebarSource,
 };
@@ -43,6 +45,9 @@ pub struct Sidebar {
     indexed_revision: usize,
     list: FoldingList<SidebarRow>,
     filter_notice: Presented<()>,
+    picks: Picks,
+    picked: Rc<[SidebarReference]>,
+    seen_selection: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -71,6 +76,9 @@ impl Sidebar {
             indexed_revision,
             list: FoldingList::new(ROW_HEIGHT),
             filter_notice: Presented::default(),
+            picks: Picks::default(),
+            picked: Rc::from([]),
+            seen_selection: None,
             _subscriptions: subscriptions,
         };
         sidebar.rebuild(cx);
@@ -81,7 +89,71 @@ impl Sidebar {
         let revision = self.store.read(cx).snapshot_revisions().references;
         if revision != self.indexed_revision {
             (self.index, self.indexed_revision) = index_of(&self.store, cx);
+            self.resolve_picks();
             self.rebuild(cx);
+        }
+        let selection = selected_commit(&self.store, cx);
+        if selection != self.seen_selection {
+            let picked_target = selection.as_deref().is_some_and(|selected| {
+                self.picked
+                    .iter()
+                    .any(|reference| reference.target() == Some(selected))
+            });
+            if !picked_target {
+                self.picks.clear();
+                self.picked = Rc::from([]);
+            }
+            self.seen_selection = selection;
+        }
+        cx.notify();
+    }
+
+    fn resolve_picks(&mut self) {
+        let every_reference: HashMap<String, SidebarReference> = self
+            .index
+            .rows("", &HashSet::new())
+            .into_iter()
+            .filter_map(|row| match row {
+                SidebarRow::Reference { reference, .. } => Some((reference.key(), reference)),
+                _ => None,
+            })
+            .collect();
+        let existing = every_reference.keys().cloned().collect();
+        self.picks.keep_only(&existing);
+        self.picked = self
+            .picks
+            .keys()
+            .iter()
+            .filter_map(|key| every_reference.get(key).cloned())
+            .collect();
+    }
+
+    fn pick(&mut self, reference: &SidebarReference, event: &ClickEvent, cx: &mut Context<Self>) {
+        let key = reference.key();
+        let modifiers = event.modifiers();
+        let revealed = if modifiers.shift {
+            let listed: Vec<String> = self
+                .list
+                .rows()
+                .iter()
+                .filter_map(|row| match row {
+                    SidebarRow::Reference { reference, .. } => Some(reference.key()),
+                    _ => None,
+                })
+                .collect();
+            self.picks.extend_to(&key, &listed);
+            true
+        } else if modifiers.secondary(cx) {
+            self.picks.toggle(&key);
+            self.picks.contains(&key)
+        } else {
+            self.picks.pick_only(&key);
+            true
+        };
+        self.resolve_picks();
+        if revealed {
+            self.seen_selection = reference.target().map(str::to_string);
+            self.reveal(reference, cx);
         }
         cx.notify();
     }
@@ -164,6 +236,7 @@ impl Sidebar {
         palette: &Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let in_group = self.picks.is_group();
         match row {
             SidebarRow::Section {
                 section,
@@ -185,9 +258,13 @@ impl Sidebar {
                 label,
                 depth,
             } => {
-                let is_selected = reference
-                    .target()
-                    .is_some_and(|target| selected == Some(target));
+                let is_selected = if in_group {
+                    self.picks.contains(&reference.key())
+                } else {
+                    reference
+                        .target()
+                        .is_some_and(|target| selected == Some(target))
+                };
                 self.render_reference(index, reference, label, *depth, is_selected, palette, cx)
             }
         }
@@ -338,9 +415,11 @@ impl Sidebar {
                 submodule.state.label().map(SharedString::from),
             ),
         };
-        let revealed = reference.clone();
+        let picked_reference = reference.clone();
         let activated = reference.clone();
         let menu_reference = reference.clone();
+        let group = (self.picks.is_group() && self.picks.contains(&reference.key()))
+            .then(|| self.picked.clone());
         let store = self.store.clone();
         let filter = self.store.read(cx).ref_filter();
         let key = reference.reference().filter(|_| !is_current);
@@ -369,13 +448,17 @@ impl Sidebar {
             }))
             .children(key.map(|key| self.render_visibility_toggle(index, key, is_shown)))
             .on_click(cx.listener(move |sidebar, event: &ClickEvent, _, cx| {
-                if event.click_count() > 1 {
+                let modified = event.modifiers().shift || event.modifiers().secondary(cx);
+                if event.click_count() > 1 && !modified {
                     sidebar.activate(&activated, cx);
                 } else {
-                    sidebar.reveal(&revealed, cx);
+                    sidebar.pick(&picked_reference, event, cx);
                 }
             }))
             .context_menu(move |menu, window, cx| {
+                if let Some(group) = &group {
+                    return picked_menu(menu, &store, group, cx);
+                }
                 let menu = match &menu_reference {
                     SidebarReference::Branch(branch) => {
                         branch_menu(menu, &store, branch, window, cx)
@@ -495,6 +578,13 @@ impl Render for Sidebar {
                     )
                     .vertical_scrollbar(self.list.scroll_handle()),
             )
+    }
+}
+
+fn selected_commit(store: &Entity<RepositoryStore>, cx: &App) -> Option<String> {
+    match store.read(cx).selection() {
+        Selection::Commit(id) => Some(id.clone()),
+        _ => None,
     }
 }
 
@@ -692,6 +782,48 @@ mod tests {
         wait(100, handle, cx);
         assert!(!notice_is_shown(cx));
         assert_eq!(list_top(cx), unfiltered_top);
+    }
+
+    fn picked(sidebar: &Entity<Sidebar>, cx: &TestAppContext) -> Vec<String> {
+        cx.read(|cx| sidebar.read(cx).picks.keys().to_vec())
+    }
+
+    #[gpui_kit::test]
+    fn picks_rows_with_the_control_and_shift_keys(cx: &mut TestAppContext) {
+        let (_test, handle, sidebar) = open_sidebar(cx);
+        let list = cx.read(|cx| sidebar.read(cx).list.scroll_handle().bounds());
+        let click = |index: usize, modifiers: Modifiers, cx: &mut TestAppContext| {
+            let row = point(
+                list.origin.x + px(60.),
+                list.origin.y + px(ROW_HEIGHT * (index as f32 + 0.5)),
+            );
+            VisualTestContext::from_window(handle, cx).simulate_click(row, modifiers);
+            cx.run_until_parked();
+            draw(handle, cx);
+        };
+
+        click(2, Modifiers::none(), cx);
+        assert_eq!(picked(&sidebar, cx), ["refs/heads/feature/login"]);
+        click(4, Modifiers::control(), cx);
+        assert_eq!(
+            picked(&sidebar, cx),
+            ["refs/heads/feature/login", "refs/heads/fix"]
+        );
+        click(3, Modifiers::shift(), cx);
+        assert_eq!(
+            picked(&sidebar, cx),
+            ["refs/heads/feature/search", "refs/heads/fix"]
+        );
+        let group = cx.read(|cx| sidebar.read(cx).picked.len());
+        assert_eq!(group, 2);
+
+        let store = cx.read(|cx| sidebar.read(cx).store.clone());
+        store.update(cx, |store, cx| {
+            store.delete_branches(vec!["feature/search".to_string()], cx)
+        });
+        cx.run_until_parked();
+        draw(handle, cx);
+        assert_eq!(picked(&sidebar, cx), ["refs/heads/fix"]);
     }
 
     #[gpui_kit::test]

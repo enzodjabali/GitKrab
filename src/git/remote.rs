@@ -166,9 +166,13 @@ impl Repository {
     }
 
     pub fn delete_remote_branch(&self, remote: &str, branch: &str) -> GitResult<()> {
+        self.delete_remote_branches(remote, &[branch])
+    }
+
+    pub fn delete_remote_branches(&self, remote: &str, branches: &[&str]) -> GitResult<()> {
         self.git()
             .args(["push", "--quiet", remote, "--delete"])
-            .arg(format!("refs/heads/{branch}"))
+            .args(branches.iter().map(|branch| format!("refs/heads/{branch}")))
             .run()
     }
 

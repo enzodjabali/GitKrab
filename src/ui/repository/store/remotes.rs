@@ -218,6 +218,26 @@ impl RepositoryStore {
         });
     }
 
+    pub fn delete_remote_branches(&mut self, branches: Vec<RemoteBranch>, cx: &mut Context<Self>) {
+        self.enqueue_remote("Deleting the remote branches", cx, move |repository| {
+            let mut remotes: Vec<&str> = branches
+                .iter()
+                .map(|branch| branch.remote.as_str())
+                .collect();
+            remotes.sort_unstable();
+            remotes.dedup();
+            for remote in remotes {
+                let names: Vec<&str> = branches
+                    .iter()
+                    .filter(|branch| branch.remote == remote)
+                    .map(|branch| branch.name.as_str())
+                    .collect();
+                repository.delete_remote_branches(remote, &names)?;
+            }
+            Ok(Effect::Nothing)
+        });
+    }
+
     pub fn push_tag(&mut self, remote: String, name: String, cx: &mut Context<Self>) {
         self.enqueue_remote_announced("Pushing the tag", "Pushed the tag", cx, move |repository| {
             repository.push_tag(&remote, &name)?;

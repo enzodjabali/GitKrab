@@ -4,8 +4,8 @@ use crate::git::{
     Branch, GitError, Head, RebaseStep, RemoteBranch, RemoteBranchCheckout, ResetMode,
 };
 use crate::undo::{
-    CheckoutTarget, UndoableAction, delete_branch, delete_branch_and_remote,
-    remote_checkout_action, reset_with_snapshot,
+    CheckoutTarget, UndoableAction, delete_branch, delete_branch_and_remote, delete_branches,
+    delete_tags, remote_checkout_action, reset_with_snapshot,
 };
 
 use super::operations::Effect;
@@ -185,6 +185,25 @@ impl RepositoryStore {
     pub fn delete_branch(&mut self, branch: Branch, cx: &mut Context<Self>) {
         self.enqueue_recorded("Deleting the branch", cx, move |repository| {
             delete_branch(repository, &branch.name)
+        });
+    }
+
+    pub fn delete_branches(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.enqueue_recorded("Deleting the branches", cx, move |repository| {
+            delete_branches(repository, &names)
+        });
+    }
+
+    pub fn delete_tags(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        self.enqueue_recorded("Deleting the tags", cx, move |repository| {
+            delete_tags(repository, &names)
+        });
+    }
+
+    pub fn drop_stashes(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        self.enqueue("Deleting the stashes", cx, move |repository| {
+            ids.iter()
+                .try_for_each(|id| repository.stash_drop(&repository.stash_reference(id)?))
         });
     }
 
