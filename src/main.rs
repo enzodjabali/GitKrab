@@ -16,6 +16,8 @@ mod settings;
 #[cfg(target_os = "linux")]
 mod system_clipboard;
 mod terminal;
+#[cfg(all(test, unix))]
+mod test_program;
 mod theme;
 mod time;
 mod ui;
