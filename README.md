@@ -6,7 +6,7 @@
   <img src="assets/brand/mark/gitkrab-256.png" alt="GitKrab logo" width="160">
 </p>
 
-<p align="center">GitKrab is a fast desktop Git client with a visual commit graph, built with Rust and GPUI.</p>
+<p align="center">GitKrab is a desktop Git client with a visual commit graph, built with Rust and GPUI.</p>
 
 ![The commit graph with its branches and tags, and every label of a commit listed on hover](docs/images/graph.png)
 
