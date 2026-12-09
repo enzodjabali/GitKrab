@@ -165,6 +165,41 @@ fn shown_line(side: HunkSide, line: usize, hunks: &[Hunk]) -> Option<usize> {
         .or_else(|| spans.last().map(|span| *span.end()))
 }
 
+fn first_change(patch: &str) -> Option<(HunkSide, usize)> {
+    let mut original = 0;
+    let mut modified = 0;
+    let mut in_hunk = false;
+    for line in patch.lines() {
+        if let Some(header) = line.strip_prefix("@@ ") {
+            (original, modified) = hunk_starts(header)?;
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b'+') => return Some((HunkSide::Modified, modified)),
+            Some(b'-') => return Some((HunkSide::Original, original)),
+            Some(b' ') | None => {
+                original += 1;
+                modified += 1;
+            }
+            Some(b'\\') => {}
+            Some(_) => in_hunk = false,
+        }
+    }
+    None
+}
+
+fn hunk_starts(header: &str) -> Option<(usize, usize)> {
+    let mut ranges = header.split(' ');
+    let start = |range: &str| range.split(',').next()?.parse().ok();
+    let original = start(ranges.next()?.strip_prefix('-')?)?;
+    let modified = start(ranges.next()?.strip_prefix('+')?)?;
+    Some((original, modified))
+}
+
 fn side_under(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<DiffSide> {
     if !bounds.contains(&position) {
         return None;
@@ -204,6 +239,7 @@ pub struct DiffPanel {
     viewport: Rc<RefCell<DiffViewport>>,
     shown_revision: usize,
     refresh_after_layout: bool,
+    pending_change: Option<(HunkSide, usize)>,
     conflict_view: ConflictView,
     merge_tool: Option<MergeToolSlot>,
     _subscriptions: Vec<Subscription>,
@@ -249,6 +285,7 @@ impl DiffPanel {
             viewport: Rc::default(),
             shown_revision: usize::MAX,
             refresh_after_layout: false,
+            pending_change: None,
             conflict_view: ConflictView::MergeTool,
             merge_tool: None,
             _subscriptions: subscriptions,
@@ -314,6 +351,9 @@ impl DiffPanel {
             self.file = file.clone();
         }
         let shown = file.filter(|_| matches!(content, DiffContent::Ready));
+        let first = opened
+            .and_then(|opened| opened.parsed.as_ref())
+            .and_then(|parsed| first_change(parsed.text()));
         let hunks: Rc<[Hunk]> =
             opened.map_or_else(|| Rc::from([]), |opened| opened.hunks.clone().into());
         let kept_line = if shown.is_some() && shown == self.shown {
@@ -327,6 +367,11 @@ impl DiffPanel {
         } else {
             None
         };
+        if shown.is_none() {
+            self.pending_change = None;
+        } else if shown != self.shown && !is_conflict {
+            self.pending_change = first;
+        }
         self.shown = shown;
         self.hunks = hunks;
         self.content = content;
@@ -444,6 +489,40 @@ impl DiffPanel {
                     )
             })
             .into_any_element()
+    }
+
+    fn center_first_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((side, line)) = self.pending_change else {
+            return;
+        };
+        let (rows, measured) = {
+            let viewport = self.viewport.borrow();
+            let height = viewport.bounds.size.height;
+            let measured = viewport.row_height > px(0.) && height > px(0.);
+            let rows = if measured {
+                (height / viewport.row_height).floor() as usize
+            } else {
+                0
+            };
+            (rows, measured)
+        };
+        if !measured {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+            return;
+        }
+        self.pending_change = None;
+        let top = line.saturating_sub(rows / 2).max(1);
+        self.state.update(cx, |state, cx| {
+            let Some(path) = state.files().first().map(|file| file.path().clone()) else {
+                return;
+            };
+            let target = (top..=line)
+                .map(|line| DiffLinePosition::new(path.clone(), diff_side(side), line))
+                .find(|position| state.has_line(position));
+            if let Some(position) = target {
+                state.scroll_to_line(position, cx);
+            }
+        });
     }
 
     fn track_viewport(&self) -> impl IntoElement + use<> {
@@ -1347,6 +1426,9 @@ impl Render for DiffPanel {
         }
         self.release_hidden_images(window);
         self.sync_merge_tool(window, cx);
+        if matches!(self.content, DiffContent::Ready) && !self.shows_preview() {
+            self.center_first_change(window, cx);
+        }
         {
             let mut viewport = self.viewport.borrow_mut();
             viewport.first_hunk = None;
@@ -1514,6 +1596,32 @@ mod tests {
             first_hunk: None,
             bounds: Bounds::default(),
         }
+    }
+
+    #[test]
+    fn finds_the_first_changed_line_of_a_patch() {
+        let added = concat!(
+            "diff --git a/a.txt b/a.txt\n",
+            "--- a/a.txt\n",
+            "+++ b/a.txt\n",
+            "@@ -1,5 +1,6 @@\n",
+            " one\n",
+            "\n",
+            " three\n",
+            "+inserted\n",
+            " four\n",
+            "@@ -40,2 +41,2 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        assert_eq!(first_change(added), Some((HunkSide::Modified, 4)));
+
+        let removed =
+            "--- a/a.txt\n+++ b/a.txt\n@@ -97,3 +97,2 @@ fn main()\n kept\n-gone\n kept\n";
+        assert_eq!(first_change(removed), Some((HunkSide::Original, 98)));
+
+        assert_eq!(first_change("@@ -1 +1 @@\n same\n"), None);
+        assert_eq!(first_change("not a patch"), None);
     }
 
     #[test]
