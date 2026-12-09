@@ -108,7 +108,7 @@ impl RepositoryStore {
 
     pub fn merge(&mut self, reference: String, cx: &mut Context<Self>) {
         self.enqueue_history_change("Merging", cx, move |repository| {
-            repository.merge(&reference, true)
+            repository.merge(&reference)
         });
     }
 
@@ -121,7 +121,7 @@ impl RepositoryStore {
             if repository.current_branch().as_deref() != Some(target.as_str()) {
                 repository.checkout(&target)?;
             }
-            repository.merge(&source, true)
+            repository.merge(&source)
         });
     }
 

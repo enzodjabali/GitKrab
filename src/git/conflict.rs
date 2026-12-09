@@ -186,7 +186,7 @@ mod tests {
         test.commit_file("a.txt", "incoming\n", "Feature change");
         test.git(&["checkout", "--quiet", "main"]);
         test.commit_file("a.txt", "current\n", "Main change");
-        assert!(test.repository.merge("feature", true).is_err());
+        assert!(test.repository.merge("feature").is_err());
         test
     }
 
@@ -268,7 +268,7 @@ mod tests {
         test.commit_file("c[1].txt", "incoming\n", "Feature change");
         test.git(&["checkout", "--quiet", "main"]);
         test.commit_file("c[1].txt", "current\n", "Main change");
-        assert!(test.repository.merge("feature", true).is_err());
+        assert!(test.repository.merge("feature").is_err());
         test.write("c1.txt", "local edit\n");
 
         test.repository
@@ -317,7 +317,7 @@ mod tests {
         move_dependency(&incoming, "Feature dependency");
         test.git(&["checkout", "--quiet", "main"]);
         move_dependency(&current, "Main dependency");
-        assert!(test.repository.merge("feature", true).is_err());
+        assert!(test.repository.merge("feature").is_err());
         assert_eq!(conflicted_paths(&test), vec!["libs/dep"]);
         (test, current, incoming)
     }
@@ -371,7 +371,7 @@ mod tests {
             "current\n",
             "Main change",
         );
-        assert!(test.repository.merge("feature", true).is_err());
+        assert!(test.repository.merge("feature").is_err());
         assert_eq!(conflicted_paths(&test), vec!["a.txt"]);
         test
     }
