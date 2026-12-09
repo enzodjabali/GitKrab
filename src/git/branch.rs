@@ -237,8 +237,12 @@ impl Repository {
             .run()
     }
 
-    pub fn merge(&self, reference: &str, fast_forward: bool) -> GitResult<()> {
-        let strategy = if fast_forward { "--ff" } else { "--no-ff" };
+    pub fn merge(&self, reference: &str) -> GitResult<()> {
+        let strategy = if self.head_id().is_some() {
+            "--no-ff"
+        } else {
+            "--ff"
+        };
         let name = self.shortest_unambiguous_name(reference);
         self.git()
             .args(["merge", "--no-edit", strategy, &name])
@@ -639,26 +643,43 @@ mod tests {
     }
 
     #[test]
-    fn merges_with_and_without_fast_forward() {
-        let test = TestRepository::new();
-        test.commit_file("a.txt", "a\n", "First");
+    fn merges_with_a_merge_commit_even_when_it_could_fast_forward() {
+        let test = TestRepository::with_remote();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["push", "--quiet", "origin", "main"]);
         test.repository
             .create_branch("feature", "HEAD", true)
             .unwrap();
         let tip = test.commit_file("b.txt", "b\n", "Feature");
+        test.git(&["push", "--quiet", "origin", "feature"]);
         test.repository.checkout("main").unwrap();
+        let last_message = || test.git(&["log", "-1", "--format=%s"]).trim().to_string();
 
-        test.repository.merge("feature", true).unwrap();
-        assert_eq!(test.repository.head_id(), Some(tip.clone()));
+        test.repository.merge("feature").unwrap();
+        assert_ne!(test.repository.head_id(), Some(tip.clone()));
+        assert_eq!(test.git(&["rev-parse", "HEAD^2"]).trim(), tip);
+        assert_eq!(last_message(), "Merge branch 'feature'");
 
-        test.repository.reset("HEAD~1", ResetMode::Hard).unwrap();
-        test.repository.merge("feature", false).unwrap();
-        assert_ne!(test.repository.head_id(), Some(tip));
+        test.repository.reset(&first, ResetMode::Hard).unwrap();
+        test.repository
+            .merge("refs/remotes/origin/feature")
+            .unwrap();
         assert_eq!(
-            test.git(&["rev-list", "--count", "--merges", "HEAD"])
-                .trim(),
-            "1"
+            last_message(),
+            "Merge remote-tracking branch 'origin/feature'"
         );
+    }
+
+    #[test]
+    fn merging_into_an_unborn_branch_takes_the_merged_commit() {
+        let test = TestRepository::new();
+        let first = test.commit_file("a.txt", "a\n", "First");
+        test.git(&["checkout", "--quiet", "--orphan", "fresh"]);
+        test.git(&["rm", "--quiet", "-r", "--force", "."]);
+
+        test.repository.merge("main").unwrap();
+
+        assert_eq!(test.repository.head_id(), Some(first));
     }
 
     #[test]
@@ -714,9 +735,9 @@ mod tests {
         test.commit_file("d.txt", "d\n", "Main work");
         let last_message = || test.git(&["log", "-1", "--format=%s"]).trim().to_string();
 
-        test.repository.merge("refs/heads/feature", false).unwrap();
+        test.repository.merge("refs/heads/feature").unwrap();
         assert_eq!(last_message(), "Merge branch 'feature'");
-        test.repository.merge("refs/heads/release", false).unwrap();
+        test.repository.merge("refs/heads/release").unwrap();
         assert_eq!(last_message(), "Merge branch 'heads/release'");
         assert_eq!(test.git(&["rev-parse", "HEAD^2"]).trim(), release);
 
@@ -770,7 +791,7 @@ mod tests {
         test.commit_file("b.txt", "b\n", "Feature");
         test.repository.checkout("main").unwrap();
         test.commit_file("c.txt", "c\n", "Main work");
-        test.repository.merge("feature", false).unwrap();
+        test.repository.merge("feature").unwrap();
         let merge = test.repository.head_id().unwrap();
 
         test.repository.revert(&merge).unwrap();

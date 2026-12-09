@@ -836,7 +836,7 @@ mod tests {
         test.git(&["checkout", "--quiet", "main"]);
         test.write("src/conflict.txt", "current\n");
         test.commit_file("conflict.txt", "current\n", "Current");
-        assert!(test.repository.merge("feature", true).is_err());
+        assert!(test.repository.merge("feature").is_err());
         test
     }
 
